@@ -930,8 +930,8 @@ class SendBar(QWidget):
             d = d[:e] + crc_b + d[e:]
         return self._append_newline(d)
 
-    def _build_data_for_preset(self, raw_data: bytes):
-        """Apply current checksum rules to preset data"""
+    def _build_data_for_preset(self, raw_data: bytes, hex_mode=False):
+        """Apply current checksum and text line-ending rules to preset data."""
         ct = self.cb_checksum.currentText()
         if ct != "None":
             s = self.sp_start.value() - 1
@@ -943,6 +943,8 @@ class SendBar(QWidget):
                 return None
             crc_b = checksum_to_bytes(ct, v)
             raw_data = raw_data[:e] + crc_b + raw_data[e:]
+        if not hex_mode and self.chk_crlf.isChecked():
+            raw_data += b"\r\n"
         return raw_data
 
     def _calc_checksum(self):
@@ -1083,7 +1085,7 @@ LOOP_MIN_INTERVAL = MIN_INTERVAL_MS
 
 class PresetPanel(QWidget):
     """命令预设面板 -- 类SSCOM风格: 直接编辑, 数据列自动拉伸"""
-    send_preset = Signal(bytes)
+    send_preset = Signal(bytes, bool)
 
     def __init__(self):
         super().__init__()
@@ -1591,7 +1593,7 @@ class PresetPanel(QWidget):
         p = self._presets[idx]
         d = _build_preset(p)
         if d:
-            self.send_preset.emit(d)
+            self.send_preset.emit(d, bool(p.get("hex_mode", False)))
         elif p.get("data", "").strip():
             self._warn_build_fail()
 
@@ -1631,7 +1633,8 @@ class PresetPanel(QWidget):
             d = _build_preset(cur)
             interval = _loop_interval(cur)
             if d:
-                self.send_preset.emit(d)
+                self.send_preset.emit(
+                    d, bool(cur.get("hex_mode", False)))
             elif cur.get("data", "").strip():
                 # 构建失败(HEX 长度奇数)：提示并自动取消该条循环，避免反复弹窗
                 self._warn_build_fail()

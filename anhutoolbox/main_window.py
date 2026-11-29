@@ -3105,16 +3105,16 @@ class MainWindow(QMainWindow):
         self._lbl_stats.setText("Rx:{} | Tx:{}".format(
             page.log_panel._rx_total, page.log_panel._tx_total))
 
-    @Slot(bytes)
-    def _on_send_preset(self, data: bytes):
+    @Slot(bytes, bool)
+    def _on_send_preset(self, data: bytes, hex_mode=False):
         # 未连接时直接丢弃, 不记录日志/统计 (预设循环 tick 每 100ms 会走到这里)
         mode, index = self._active_stream_context()
         worker = self._stream_worker_for(mode, index)
         if not self._can_send_for(worker, notify=False):
             return
         page = self._stream_page_for(mode, index)
-        # Apply current checksum rules from send bar
-        data = page.send_bar._build_data_for_preset(data)
+        # Apply current checksum, text line-ending and HEX rules.
+        data = page.send_bar._build_data_for_preset(data, hex_mode)
         if data and self._send_raw_for(worker, data):
             self._record_tx_for(mode, index, data)
 

@@ -2855,13 +2855,15 @@ class ProtocolProjectTests(unittest.TestCase):
             for item in panel._presets:
                 item["enabled"] = True
             sent = []
-            panel.send_preset.connect(sent.append)
+            panel.send_preset.connect(
+                lambda data, hex_mode:
+                sent.append((data, hex_mode)))
             panel._loop_pos = 0
             panel._loop_due = time.monotonic() * 1000.0 - 1
             with mock.patch.object(panel, "_arm_loop"):
                 panel._tick()
             wait_ms = panel._loop_due - time.monotonic() * 1000.0
-            self.assertEqual(sent, [b"A"])
+            self.assertEqual(sent, [(b"A", False)])
             self.assertGreaterEqual(wait_ms, 800)
             self.assertLessEqual(wait_ms, 1200)
         finally:

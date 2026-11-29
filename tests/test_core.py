@@ -181,6 +181,51 @@ class ToolTests(unittest.TestCase):
                     archive.namelist(), ["003.png", "002.png"])
         self.assertEqual(tool._lines, ["003", "002"])
 
+    def test_preset_text_send_uses_crlf_but_hex_send_does_not(self):
+        send_bar = SendBar()
+        try:
+            send_bar.cb_checksum.setCurrentText("None")
+            send_bar.chk_crlf.setChecked(True)
+            self.assertEqual(
+                send_bar._build_data_for_preset(
+                    b"C95CABA835ED 1234", hex_mode=False),
+                b"C95CABA835ED 1234\r\n",
+            )
+            self.assertEqual(
+                send_bar._build_data_for_preset(
+                    b"\x01\x02", hex_mode=True),
+                b"\x01\x02",
+            )
+            send_bar.chk_crlf.setChecked(False)
+            self.assertEqual(
+                send_bar._build_data_for_preset(
+                    b"C95CABA835ED 1234", hex_mode=False),
+                b"C95CABA835ED 1234",
+            )
+        finally:
+            send_bar.close()
+
+    def test_preset_panel_reports_text_and_hex_modes(self):
+        panel = PresetPanel()
+        sent = []
+        panel.send_preset.connect(
+            lambda data, hex_mode:
+            sent.append((data, hex_mode)))
+        try:
+            panel.load_from_project([
+                {"name": "文本", "data": "1234", "hex_mode": False},
+                {"name": "HEX", "data": "01 02 03 04", "hex_mode": True},
+            ])
+            panel._send_one(0)
+            panel._send_one(1)
+            self.assertEqual(
+                sent,
+                [(b"1234", False), (b"\x01\x02\x03\x04", True)],
+            )
+        finally:
+            panel.stop_timer()
+            panel.close()
+
     def test_barcode_page_reuses_qr_layout_and_selects_format(self):
         tool = BarcodeTool()
         try:
