@@ -1,0 +1,485 @@
+# -*- coding: utf-8 -*-
+"""百宝箱内置桌宠、托盘和关闭行为的回归测试。"""
+
+import copy
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QPoint, QRect, QSize
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (
+    QApplication, QLabel, QMenu, QPushButton, QSystemTrayIcon,
+)
+
+from anhutoolbox import settings as cfg
+from anhutoolbox import version as toolbox_version
+from anhutoolbox.desktop_pet import config as pet_config
+from anhutoolbox.desktop_pet import assets as pet_assets
+from anhutoolbox.desktop_pet import pet as pet_runtime
+from anhutoolbox.desktop_pet.app import PetApp
+from anhutoolbox.desktop_pet.panels import SettingsDialog
+from anhutoolbox.desktop_pet.pluginapi import KNOWN_PLUGINS, PluginManager
+from anhutoolbox.desktop_pet_controller import ToolboxSettingsDialog
+from anhutoolbox.main_window import MainWindow
+from anhutoolbox import tray_visibility
+
+
+APP = QApplication.instance() or QApplication([])
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def close_window(window):
+    window.close()
+    window.deleteLater()
+    APP.processEvents()
+
+
+class DesktopPetSettingsTests(unittest.TestCase):
+    def test_defaults_are_pet_off_and_close_to_tray(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cfg.init(str(Path(temp, "data", "settings.json")))
+            self.assertFalse(cfg.get("desktop_pet.enabled"))
+            self.assertEqual(cfg.get("window.close_behavior"), "tray")
+
+    def test_toolbox_dialog_persists_pet_and_close_preferences(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings_path = Path(temp, "data", "settings.json")
+            cfg.init(str(settings_path))
+            dialog = ToolboxSettingsDialog()
+            try:
+                labels = [
+                    label.text() for label in dialog.findChildren(QLabel)
+                ]
+                self.assertNotIn("系统托盘图标", labels)
+                self.assertFalse(dialog.enable_pet.isChecked())
+                self.assertEqual(dialog.close_behavior.currentData(), "tray")
+                dialog.enable_pet.setChecked(True)
+                dialog.close_behavior.setCurrentIndex(
+                    dialog.close_behavior.findData("exit"))
+                dialog.apply()
+            finally:
+                dialog.deleteLater()
+                APP.processEvents()
+
+            saved = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["desktop_pet"]["enabled"])
+            self.assertEqual(saved["window"]["close_behavior"], "exit")
+
+    def test_toolbox_settings_about_is_left_of_save(self):
+        dialog = ToolboxSettingsDialog()
+        try:
+            dialog.show()
+            APP.processEvents()
+            about_pos = dialog.about_button.mapTo(
+                dialog, QPoint(0, 0))
+            save_pos = dialog.save_button.mapTo(dialog, QPoint(0, 0))
+            self.assertEqual(dialog.about_button.text(), "关于")
+            self.assertLess(about_pos.x(), save_pos.x())
+            self.assertEqual(about_pos.y(), save_pos.y())
+
+            dialog.about_button.click()
+            self.assertTrue(dialog.open_about)
+        finally:
+            dialog.deleteLater()
+            APP.processEvents()
+
+
+class DesktopPetTrayTests(unittest.TestCase):
+    def test_toolbox_settings_about_opens_existing_about_flow(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = MainWindow(temp)
+            controller = window._pet_controller
+            dialog = mock.MagicMock()
+            dialog.exec.return_value = 0
+            dialog.open_about = True
+            try:
+                with mock.patch.object(
+                        controller, "show_window"), mock.patch(
+                            "anhutoolbox.desktop_pet_controller."
+                            "ToolboxSettingsDialog",
+                            return_value=dialog), mock.patch.object(
+                                window, "_show_about") as show_about:
+                    controller.open_toolbox_settings()
+                show_about.assert_called_once_with()
+                dialog.apply.assert_not_called()
+            finally:
+                close_window(window)
+
+    def test_startup_restores_last_enabled_choice(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings_path = Path(temp, "data", "settings.json")
+            cfg.init(str(settings_path))
+            cfg.set("desktop_pet.enabled", True)
+            cfg.save()
+            window = MainWindow(temp)
+            controller = window._pet_controller
+            try:
+                with mock.patch.object(
+                        QSystemTrayIcon, "isSystemTrayAvailable",
+                        return_value=True), mock.patch.object(
+                            controller, "_start_pet") as start_pet:
+                    controller.initialize()
+                start_pet.assert_called_once_with()
+            finally:
+                close_window(window)
+
+    def test_host_owns_one_tray_with_pet_settings_and_enable_action(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = MainWindow(temp)
+            controller = window._pet_controller
+            try:
+                with mock.patch.object(
+                        QSystemTrayIcon, "isSystemTrayAvailable",
+                        return_value=True):
+                    self.assertTrue(controller._ensure_tray())
+                texts = [
+                    action.text() for action in controller._tray_menu.actions()
+                ]
+                self.assertIn("显示百宝箱", texts)
+                self.assertIn("百宝箱设置…", texts)
+                self.assertIn("启用桌宠", texts)
+                self.assertIn("退出百宝箱", texts)
+                self.assertNotIn("桌宠设置…", texts)
+                self.assertIsNone(controller._pet_app)
+            finally:
+                close_window(window)
+
+    def test_enabling_pet_attaches_pet_menu_to_host_tray_action(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = MainWindow(temp)
+            controller = window._pet_controller
+            pet_menu = QMenu(window)
+            fake_pet = SimpleNamespace(
+                pet_menu=pet_menu,
+                shutdown=mock.Mock(),
+                deleteLater=mock.Mock(),
+            )
+            try:
+                with mock.patch.object(
+                        QSystemTrayIcon, "isSystemTrayAvailable",
+                        return_value=True):
+                    controller._ensure_tray()
+                    with mock.patch.object(
+                            controller, "_start_pet",
+                            side_effect=lambda: setattr(
+                                controller, "_pet_app", fake_pet)):
+                        controller.set_pet_enabled(True)
+                    self.assertIs(
+                        controller._action_pet_menu.menu(), pet_menu)
+                    self.assertTrue(controller._action_enable.isChecked())
+
+                    controller.set_pet_enabled(False)
+                fake_pet.shutdown.assert_called_once()
+                self.assertIsNone(controller._action_pet_menu.menu())
+                self.assertFalse(controller._action_enable.isChecked())
+            finally:
+                close_window(window)
+
+    def test_close_button_uses_tray_without_tearing_down_services(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = MainWindow(temp)
+            event = mock.Mock()
+            event.spontaneous.return_value = True
+            try:
+                cfg.set("window.close_behavior", "tray")
+                with mock.patch.object(
+                        window._pet_controller, "hide_to_tray",
+                        return_value=True) as hide:
+                    window.closeEvent(event)
+                hide.assert_called_once()
+                event.ignore.assert_called_once()
+                event.accept.assert_not_called()
+                self.assertFalse(window._close_authorized)
+            finally:
+                close_window(window)
+
+    def test_direct_exit_skips_confirmation_when_idle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = MainWindow(temp)
+            try:
+                with mock.patch.object(
+                        window, "_running_modules",
+                        return_value=[]), mock.patch(
+                            "anhutoolbox.main_window.ask_yes_no"
+                        ) as ask:
+                    self.assertTrue(window._confirm_exit())
+                ask.assert_not_called()
+            finally:
+                close_window(window)
+
+
+class TrayVisibilityTests(unittest.TestCase):
+    class FakeRegistry:
+        def __init__(self, entries):
+            self.entries = entries
+            self.promoted = []
+
+        def matching_entries(self, _executable_path):
+            return self.entries
+
+        def set_promoted(self, subkey):
+            self.promoted.append(subkey)
+            return True
+
+    def test_windows11_promotes_only_entries_without_user_choice(self):
+        registry = self.FakeRegistry([
+            tray_visibility.NotifyIconEntry(
+                "new", r"C:\Apps\Anhu.exe", None),
+        ])
+        status = tray_visibility.promote_registered_icon(
+            r"C:\Apps\Anhu.exe", registry)
+        self.assertEqual(status, "promoted")
+        self.assertEqual(registry.promoted, ["new"])
+
+    def test_windows11_never_overrides_explicit_hidden_choice(self):
+        registry = self.FakeRegistry([
+            tray_visibility.NotifyIconEntry(
+                "hidden", r"C:\Apps\Anhu.exe", False),
+        ])
+        status = tray_visibility.promote_registered_icon(
+            r"C:\Apps\Anhu.exe", registry)
+        self.assertEqual(status, "user-hidden")
+        self.assertEqual(registry.promoted, [])
+
+    def test_visibility_build_detection(self):
+        with mock.patch.object(
+                tray_visibility, "windows_build_number",
+                return_value=19045):
+            self.assertFalse(tray_visibility.is_windows_11())
+        with mock.patch.object(
+                tray_visibility, "windows_build_number",
+                return_value=22631):
+            self.assertTrue(tray_visibility.is_windows_11())
+
+    def test_controller_checks_promotion_asynchronously(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = MainWindow(temp)
+            controller = window._pet_controller
+            try:
+                with mock.patch.object(
+                        QSystemTrayIcon, "isSystemTrayAvailable",
+                        return_value=True), mock.patch.object(
+                            tray_visibility, "can_auto_promote",
+                            return_value=True), mock.patch.object(
+                                tray_visibility,
+                                "promote_default_tray_icon",
+                                side_effect=[
+                                    "not-found", "already-visible"]):
+                    controller._ensure_tray()
+                    controller._schedule_tray_visibility()
+                    self.assertTrue(
+                        controller._tray_visibility_timer.isActive())
+                    controller._try_promote_tray_icon()
+                    self.assertTrue(
+                        controller._tray_visibility_timer.isActive())
+                    controller._try_promote_tray_icon()
+                self.assertFalse(controller._tray_visibility_running)
+                self.assertFalse(
+                    controller._tray_visibility_timer.isActive())
+            finally:
+                controller._tray_visibility_timer.stop()
+                close_window(window)
+
+
+class EmbeddedPetRuntimeTests(unittest.TestCase):
+    def test_virtual_desktop_allows_seamless_two_screen_movement(self):
+        screens = [
+            SimpleNamespace(
+                availableGeometry=lambda: QRect(0, 0, 1000, 800)),
+            SimpleNamespace(
+                availableGeometry=lambda: QRect(1000, 0, 1200, 900)),
+        ]
+        self.assertEqual(
+            pet_runtime.virtual_desktop_geometry(screens),
+            QRect(0, 0, 2200, 900),
+        )
+        # 窗口可以跨在两块屏幕的接缝上，不会吸附回鼠标所在单屏。
+        self.assertEqual(
+            pet_runtime.clamp_to_virtual_desktop(
+                960, 760, 120, 120, screens),
+            (960, 760),
+        )
+        self.assertEqual(
+            pet_runtime.clamp_to_virtual_desktop(
+                -30, 920, 120, 120, screens),
+            (0, 780),
+        )
+        self.assertEqual(
+            pet_runtime.nearest_screen_geometry(
+                QPoint(1100, 850), screens),
+            screens[1].availableGeometry(),
+        )
+
+    def test_first_run_defaults_to_duo_character_and_smooth_fps(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            loaded = pet_config.load_config()
+            self.assertEqual(loaded["character"], "duo")
+            self.assertEqual(loaded["fps_mode"], "smooth")
+            self.assertEqual(loaded["follow_mode"], "sticky")
+            self.assertEqual(loaded["size"], 100)
+
+    def test_pet_about_uses_toolbox_version_without_license_notice(self):
+        dialog = SettingsDialog(copy.deepcopy(pet_config.DEFAULT_CONFIG))
+        try:
+            labels = [
+                label.text() for label in dialog.findChildren(QLabel)
+            ]
+            self.assertTrue(any(
+                f"版本 v{toolbox_version.__version__}" in text
+                for text in labels
+            ))
+            self.assertEqual(
+                pet_config.APP_VERSION, toolbox_version.__version__)
+            self.assertFalse(any(
+                "Apache-2.0 开源项目改写" in text for text in labels
+            ))
+        finally:
+            dialog.deleteLater()
+            APP.processEvents()
+
+    def test_pet_runtime_reuses_host_tray_and_shuts_down_cleanly(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            self.assertTrue(
+                pet_assets.user_pets_dir().startswith(
+                    str(Path(temp, "assets"))))
+            self.assertTrue(
+                pet_assets.sounds_dir().startswith(
+                    str(Path(temp, "assets"))))
+            self.assertTrue(
+                pet_assets.cursor_dir().startswith(
+                    str(Path(temp, "assets"))))
+            tray = QSystemTrayIcon(QIcon(), None)
+            closed = []
+            with mock.patch(
+                    "anhutoolbox.desktop_pet.app.QTimer.singleShot"), \
+                    mock.patch(
+                        "anhutoolbox.desktop_pet.app.winapi.register_hotkey",
+                        return_value=True), \
+                    mock.patch(
+                        "anhutoolbox.desktop_pet.app.winapi.unregister_hotkey"):
+                pet = PetApp(
+                    APP,
+                    host_tray=tray,
+                    host_window=None,
+                    on_close=lambda: closed.append(True),
+                )
+                try:
+                    APP.processEvents()
+                    self.assertIs(pet.tray, tray)
+                    self.assertIsNone(tray.contextMenu())
+                    self.assertIsNotNone(pet.pet_menu)
+                    self.assertIsNotNone(pet._hotkey_filter)
+                    two_screens = [
+                        QRect(0, 0, 800, 600),
+                        QRect(800, 0, 1024, 700),
+                    ]
+                    with mock.patch.object(
+                            pet, "_available_screen_geometries",
+                            return_value=two_screens):
+                        spots = pet._blank_candidates([], pet.pet)
+                    self.assertTrue(any(x >= 800 for x, _y in spots))
+                    self.assertTrue(pet.observe._timer.isActive())
+                    self.assertTrue(pet.music._timer.isActive())
+                    self.assertTrue(pet.night._timer.isActive())
+                    pet._rebuild_extra_pets(2)
+                    extra = pet.extra_pets[0]
+                    extra._play("idle")
+                    self.assertIsNotNone(extra.movie)
+                    pet._rebuild_extra_pets(1)
+                    self.assertTrue(extra._shutting_down)
+                    self.assertIsNone(extra.movie)
+                    self.assertFalse(extra._movies)
+                    pet._request_close()
+                    self.assertEqual(closed, [True])
+                finally:
+                    pet.shutdown()
+                    APP.processEvents()
+                self.assertIsNone(pet._hotkey_filter)
+                self.assertFalse(pet.observe._timer.isActive())
+                self.assertFalse(pet.music._timer.isActive())
+                self.assertFalse(pet.night._timer.isActive())
+                self.assertIsNone(pet.pet.movie)
+                self.assertFalse(pet.pet._movies)
+            tray.deleteLater()
+            APP.processEvents()
+
+    def test_installer_spec_bundles_pet_assets_and_license(self):
+        spec = (ROOT / "AnhuToolbox.spec").read_text(encoding="utf-8")
+        self.assertIn("anhutoolbox/desktop_pet/pets", spec)
+        self.assertIn("anhutoolbox/desktop_pet/plugin_packages", spec)
+        self.assertIn("anhutoolbox/desktop_pet/UPSTREAM_LICENSE", spec)
+
+    def test_bundled_farm_game_installs_and_exposes_pet_menu_entry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            manager = PluginManager(
+                copy.deepcopy(pet_config.DEFAULT_CONFIG), {})
+            farm = next(
+                item for item in KNOWN_PLUGINS
+                if item.get("id") == "farm_game")
+            self.assertEqual(farm["version"], "2.0.0")
+            package = manager.bundled_package_path("farm_game")
+            self.assertTrue(package)
+            self.assertTrue(Path(package).is_file())
+            with zipfile.ZipFile(package) as bundled:
+                for name in bundled.namelist():
+                    if name.endswith(".py"):
+                        self.assertNotIn(b"PyQt6", bundled.read(name))
+
+            info = manager.install_from_path(package)
+            try:
+                self.assertIsNotNone(info)
+                self.assertEqual(info.version, "2.0.0")
+                self.assertEqual(
+                    manager.menu_entries(),
+                    [("farm_game", "🥕 玩种菜小游戏")],
+                )
+            finally:
+                manager.close_all()
+                APP.processEvents()
+
+    def test_plugin_tab_exposes_bundled_game_one_click_install(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            manager = PluginManager(
+                copy.deepcopy(pet_config.DEFAULT_CONFIG), {})
+            dialog = SettingsDialog(
+                copy.deepcopy(pet_config.DEFAULT_CONFIG),
+                plugins=manager,
+            )
+            try:
+                texts = [
+                    button.text()
+                    for button in dialog.findChildren(QPushButton)
+                ]
+                self.assertIn("📦 安装并打开", texts)
+                self.assertNotIn("⬇ 安装插件…", texts)
+                self.assertNotIn("📤 发布插件…", texts)
+                self.assertNotIn("更多 ▾", texts)
+                self.assertNotIn("从本地安装", texts)
+            finally:
+                dialog.deleteLater()
+                APP.processEvents()
+
+    def test_app_icon_exposes_high_resolution_about_image(self):
+        icon = QIcon(pet_config.app_icon_path())
+        self.assertIn(QSize(128, 128), icon.availableSizes())
+        self.assertIn(QSize(256, 256), icon.availableSizes())
+        self.assertGreaterEqual(
+            icon.pixmap(QSize(80, 80), 2.0).width(),
+            160,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

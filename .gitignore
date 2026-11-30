@@ -20,6 +20,7 @@ installer/
 data/settings.json
 data/presets.json
 data/projects/
+data/desktop_pet/
 data/__pycache__/
 data/amount_migration_preview.png
 

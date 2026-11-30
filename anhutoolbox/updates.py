@@ -176,10 +176,26 @@ def cleanup_update_cache():
 
 
 def _read_manifest(url):
+    parsed = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    query.append(("_anhu_ts", str(int(time.time() * 1000))))
+    request_url = urllib.parse.urlunsplit((
+        parsed.scheme,
+        parsed.netloc,
+        parsed.path,
+        urllib.parse.urlencode(query),
+        parsed.fragment,
+    ))
     chunks = []
     total = 0
     with httpx.stream(
-        "GET", url, headers={"User-Agent": USER_AGENT},
+        "GET",
+        request_url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Cache-Control": "no-cache, no-store, max-age=0",
+            "Pragma": "no-cache",
+        },
         follow_redirects=True, timeout=httpx.Timeout(10.0, connect=5.0),
     ) as response:
         response.raise_for_status()

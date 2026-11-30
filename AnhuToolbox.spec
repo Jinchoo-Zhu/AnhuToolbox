@@ -109,6 +109,12 @@ a = Analysis(
            ('anhutoolbox/assets/dialog_question.png', 'anhutoolbox/assets'),
            # Qt 中文翻译: 让「新建项目」这类内置对话框的按钮显示 确定/取消
            ('anhutoolbox/assets/qtbase_zh_CN.qm', 'anhutoolbox/assets'),
+           # 内置桌宠的动画素材与开源许可随包分发。
+           ('anhutoolbox/desktop_pet/pets', 'anhutoolbox/desktop_pet/pets'),
+           ('anhutoolbox/desktop_pet/plugin_packages',
+            'anhutoolbox/desktop_pet/plugin_packages'),
+           ('anhutoolbox/desktop_pet/UPSTREAM_LICENSE',
+            'anhutoolbox/desktop_pet'),
            # 抓包页面使用内置 TShark 引擎；最终位于 lib\capture\engine。
            ('capture/engine', 'capture/engine'),
            # Npcap 安装资源；最终位于 lib\capture\npcap。

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -19,7 +20,8 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from anhutoolbox.about_dialog import AboutDialog
 from anhutoolbox.main_window import (
-    MainWindow, UPDATE_RECHECK_INTERVAL_MS,
+    MainWindow, UPDATE_PENDING_RECHECK_INTERVAL_MS,
+    UPDATE_RECHECK_INTERVAL_MS,
 )
 from anhutoolbox.update_ui import (
     UpdateAvailableDialog, UpdateDownloadDialog,
@@ -28,6 +30,7 @@ from anhutoolbox.updates import (
     ReleaseInfo, UpdateCheckWorker, UpdateDownloadWorker,
     is_newer_version, parse_manifest, version_tuple,
 )
+import anhutoolbox.updates as updates
 from anhutoolbox.version import (
     UPDATE_MANIFEST_URL, UPDATE_MANIFEST_URLS, __version__,
 )
@@ -92,7 +95,7 @@ class _RangeDownloadHandler(BaseHTTPRequestHandler):
 
 
 class UpdateTests(unittest.TestCase):
-    def test_header_keeps_about_after_update_notice(self):
+    def test_header_keeps_settings_after_update_notice(self):
         release = ReleaseInfo(
             version="1.0.4",
             installer_url=(
@@ -111,16 +114,17 @@ class UpdateTests(unittest.TestCase):
                 window.resize(1600, 900)
                 window.show()
                 APP.processEvents()
-                about_before = window._btn_about.mapTo(
+                settings_before = window._btn_settings.mapTo(
                     window, QPoint(0, 0))
                 window._on_update_available(release)
                 APP.processEvents()
-                about_after = window._btn_about.mapTo(
+                settings_after = window._btn_settings.mapTo(
                     window, QPoint(0, 0))
                 update_pos = window._btn_update_available.mapTo(
                     window, QPoint(0, 0))
-                self.assertEqual(about_before.x(), about_after.x())
-                self.assertLess(update_pos.x(), about_after.x())
+                self.assertEqual(settings_before.x(), settings_after.x())
+                self.assertLess(update_pos.x(), settings_after.x())
+                self.assertFalse(hasattr(window, "_btn_about"))
             finally:
                 window.close()
                 window.deleteLater()
@@ -196,6 +200,56 @@ class UpdateTests(unittest.TestCase):
             dialog.close()
             dialog.deleteLater()
             APP.processEvents()
+
+    def test_about_dialog_refresh_keeps_or_clears_stale_release(self):
+        release = ReleaseInfo(
+            version="1.0.6",
+            installer_url=(
+                "https://mcsgzy.online:8443/anhutoolbox/"
+                "releases/v1.0.6/AnhuToolbox_Setup_1.0.6.exe"
+            ),
+            sha256="d" * 64,
+            size=1024,
+        )
+        dialog = AboutDialog()
+        try:
+            dialog.set_update_available(release)
+            dialog.set_refreshing()
+            self.assertFalse(dialog.check_button.isEnabled())
+            self.assertEqual(dialog.check_button.text(), "正在检查...")
+
+            dialog.set_result("检查更新失败", error=True)
+            self.assertTrue(dialog.check_button.isEnabled())
+            self.assertEqual(
+                dialog.check_button.text(), "更新到 V1.0.6")
+
+            dialog.set_result("当前已是最新版本", clear_update=True)
+            self.assertEqual(
+                dialog.check_button.text(), "检查更新")
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+            APP.processEvents()
+
+    def test_manifest_request_bypasses_http_cache(self):
+        response = mock.MagicMock()
+        response.iter_bytes.return_value = [b"{}"]
+        context = mock.MagicMock()
+        context.__enter__.return_value = response
+        with mock.patch(
+                "anhutoolbox.updates.httpx.stream",
+                return_value=context) as stream:
+            payload = updates._read_manifest(
+                "https://example.com/latest.json?channel=stable")
+        self.assertEqual(payload, b"{}")
+        request_url = stream.call_args.args[1]
+        parsed = urllib.parse.urlsplit(request_url)
+        query = dict(urllib.parse.parse_qsl(parsed.query))
+        self.assertEqual(query["channel"], "stable")
+        self.assertTrue(query["_anhu_ts"].isdigit())
+        headers = stream.call_args.kwargs["headers"]
+        self.assertIn("no-cache", headers["Cache-Control"])
+        self.assertEqual(headers["Pragma"], "no-cache")
 
     def test_update_prompt_explains_automatic_restart(self):
         release = ReleaseInfo(
@@ -339,6 +393,95 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual(window._pending_update, release)
             finally:
                 window._about_dialog = None
+                window.close()
+                window.deleteLater()
+                APP.processEvents()
+
+    def test_main_window_refreshes_release_when_about_opens(self):
+        release = ReleaseInfo(
+            version="1.0.6",
+            installer_url=(
+                "https://mcsgzy.online:8443/anhutoolbox/"
+                "releases/v1.0.6/AnhuToolbox_Setup_1.0.6.exe"
+            ),
+            sha256="d" * 64,
+            size=1024,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch(
+                    "anhutoolbox.hardware.collect_hardware_info",
+                    return_value={}):
+                window = MainWindow(temp)
+            try:
+                window._pending_update = release
+                with mock.patch(
+                        "anhutoolbox.main_window.AboutDialog") as dialog_cls, \
+                        mock.patch.object(
+                            window, "_start_update_check",
+                            return_value=True) as start_check:
+                    dialog = dialog_cls.return_value
+                    window._show_about()
+                dialog.set_update_available.assert_called_once_with(release)
+                dialog.set_refreshing.assert_called_once_with()
+                start_check.assert_called_once_with(manual=False)
+                self.assertIsNone(window._about_dialog)
+            finally:
+                window.close()
+                window.deleteLater()
+                APP.processEvents()
+
+    def test_update_prompt_checks_again_before_showing_dialog(self):
+        old_release = ReleaseInfo(
+            version="9.9.8",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.8/AnhuToolbox_Setup_9.9.8.exe"
+            ),
+            sha256="b" * 64,
+            size=100,
+        )
+        new_release = ReleaseInfo(
+            version="9.9.9",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.9/AnhuToolbox_Setup_9.9.9.exe"
+            ),
+            sha256="a" * 64,
+            size=100,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch(
+                    "anhutoolbox.hardware.collect_hardware_info",
+                    return_value={}):
+                window = MainWindow(temp)
+            try:
+                window._pending_update = old_release
+                with mock.patch.object(
+                        window, "_start_update_check",
+                        return_value=True) as start_check, mock.patch(
+                            "anhutoolbox.main_window.UpdateAvailableDialog"
+                        ) as prompt_cls:
+                    window._prompt_for_update()
+                start_check.assert_called_once_with(manual=False)
+                prompt_cls.assert_not_called()
+                self.assertTrue(window._update_prompt_after_check)
+                self.assertEqual(
+                    window._btn_update_available.text(),
+                    "正在确认最新版本...")
+
+                window._on_update_available(new_release)
+                with mock.patch.object(
+                        window, "_show_update_prompt") as show_prompt, \
+                        mock.patch(
+                            "anhutoolbox.main_window.QTimer.singleShot",
+                            side_effect=lambda _delay, callback: callback()):
+                    window._clear_update_check_worker()
+                show_prompt.assert_called_once_with()
+                self.assertEqual(
+                    window._pending_update.version, new_release.version)
+                self.assertFalse(window._update_prompt_after_check)
+            finally:
+                window._update_prompt_after_check = False
                 window.close()
                 window.deleteLater()
                 APP.processEvents()
@@ -848,6 +991,38 @@ class UpdateTests(unittest.TestCase):
                     window._update_check_timer.interval(),
                     UPDATE_RECHECK_INTERVAL_MS)
                 self.assertFalse(window._update_check_timer.isSingleShot())
+            finally:
+                window.close()
+                window.deleteLater()
+                APP.processEvents()
+
+    def test_pending_update_uses_faster_recheck_interval(self):
+        release = ReleaseInfo(
+            version="9.9.9",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.9/AnhuToolbox_Setup_9.9.9.exe"
+            ),
+            sha256="d" * 64,
+            size=100,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch(
+                    "anhutoolbox.hardware.collect_hardware_info",
+                    return_value={}):
+                window = MainWindow(temp)
+            try:
+                window._on_update_available(release)
+                self.assertEqual(
+                    window._update_check_timer.interval(),
+                    UPDATE_PENDING_RECHECK_INTERVAL_MS)
+                self.assertTrue(window._update_check_timer.isActive())
+
+                window._on_update_up_to_date()
+                self.assertEqual(
+                    window._update_check_timer.interval(),
+                    UPDATE_RECHECK_INTERVAL_MS)
+                self.assertTrue(window._update_check_timer.isActive())
             finally:
                 window.close()
                 window.deleteLater()

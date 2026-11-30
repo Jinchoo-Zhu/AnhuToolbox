@@ -11,6 +11,12 @@ DEFAULTS = {
     "preset_visible": False,
     "preset_splitter": None,
     "update_skipped_version": "",
+    "desktop_pet": {
+        "enabled": False,
+    },
+    "window": {
+        "close_behavior": "tray",
+    },
     "mode": "serial",
     "serial": {
         "port": "COM1", "baud": "115200", "data": "8",

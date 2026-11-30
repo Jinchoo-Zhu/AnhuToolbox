@@ -12,6 +12,7 @@ SENSITIVE_KEYS = {
     "refresh_token",
     "api_key",
     "apikey",
+    "ai_key",
     "x-api-key",
     "client_secret",
     "secret",

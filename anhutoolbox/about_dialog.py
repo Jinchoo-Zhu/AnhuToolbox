@@ -168,6 +168,13 @@ class AboutDialog(QDialog):
         self.check_button.setEnabled(False)
         self.check_button.setText("正在检查...")
 
+    def set_refreshing(self):
+        self.status.setStyleSheet("")
+        self.status.setText("正在确认最新版本...")
+        self.status.show()
+        self.check_button.setEnabled(False)
+        self.check_button.setText("正在检查...")
+
     def set_update_available(self, release):
         self._available_release = release
         self.check_button.setEnabled(True)
@@ -178,9 +185,14 @@ class AboutDialog(QDialog):
             "发现新版本 V{}，可直接在此处更新".format(release.version))
         self.status.show()
 
-    def set_result(self, message, error=False):
+    def set_result(self, message, error=False, clear_update=False):
+        if clear_update:
+            self._available_release = None
         self.check_button.setEnabled(True)
-        if self._available_release is None:
+        if self._available_release is not None:
+            self.check_button.setText(
+                "更新到 V{}".format(self._available_release.version))
+        else:
             self.check_button.setText("检查更新")
         if error:
             self.status.setStyleSheet(

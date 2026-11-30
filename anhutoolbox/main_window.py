@@ -41,6 +41,7 @@ from .updates import (
 )
 from .update_ui import UpdateAvailableDialog, UpdateDownloadDialog
 from .about_dialog import AboutDialog
+from .desktop_pet_controller import DesktopPetController
 from .version import __version__
 from .app_paths import choose_data_root
 from .dialogs import (
@@ -91,6 +92,7 @@ COMM_MODE_INDEX = {
 
 UPDATE_INITIAL_DELAY_MS = 2500
 UPDATE_RECHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
+UPDATE_PENDING_RECHECK_INTERVAL_MS = 15 * 60 * 1000
 
 
 def _profile_int(value, default, minimum=None, maximum=None):
@@ -212,10 +214,13 @@ class MainWindow(QMainWindow):
         self._has_dtr_rts = False       # 当前项目是否记录了 DTR/RTS 状态
         self._extra_tabs_built = False
         self._pending_update = None
+        self._update_prompt_after_check = False
+        self._update_check_succeeded = False
         self._downloaded_update = None
         self._downloaded_toolbox = None
         self._download_purpose = None
         self._about_dialog = None
+        self._pet_controller = DesktopPetController(self)
 
         self._build_ui()
         self._reset_stream_workspace_state()
@@ -438,11 +443,12 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 1, 6, 1)
         layout.setSpacing(2)
 
-        self._btn_about = QPushButton("关于")
-        self._btn_about.setObjectName("aboutLinkButton")
-        self._btn_about.setCursor(
+        self._btn_settings = QPushButton("设置")
+        self._btn_settings.setObjectName("aboutLinkButton")
+        self._btn_settings.setCursor(
             Qt.CursorShape.PointingHandCursor)
-        self._btn_about.setStyleSheet(
+        self._btn_settings.setToolTip("百宝箱设置")
+        self._btn_settings.setStyleSheet(
             "QPushButton#aboutLinkButton{"
             "background:transparent;color:#555;border:1px solid #9CC7EA;"
             "border-radius:4px;padding:0 9px;font-size:12px;"
@@ -450,8 +456,8 @@ class MainWindow(QMainWindow):
             "QPushButton#aboutLinkButton:hover{color:#0067B8;"
             "background:#EAF4FF;border-color:#0078D4;}"
         )
-        self._btn_about.setFixedHeight(24)
-        self._btn_about.setFixedWidth(48)
+        self._btn_settings.setFixedHeight(24)
+        self._btn_settings.setFixedWidth(48)
 
         self._btn_update_available = QPushButton("发现新版本")
         self._btn_update_available.setObjectName("updateAvailableButton")
@@ -474,7 +480,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(
             self._btn_update_available, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(
-            self._btn_about, 0, Qt.AlignmentFlag.AlignVCenter)
+            self._btn_settings, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._tab_widget.setCornerWidget(
             actions, Qt.Corner.TopRightCorner)
@@ -773,6 +779,8 @@ class MainWindow(QMainWindow):
         dialog.update_requested.connect(self._start_update_from_about)
         dialog.install_toolbox_requested.connect(
             self._request_toolbox_install)
+        if self._start_update_check(manual=False):
+            dialog.set_refreshing()
         try:
             dialog.exec()
         finally:
@@ -854,13 +862,13 @@ class MainWindow(QMainWindow):
                 if self._about_dialog is not None:
                     self._about_dialog.set_result(
                         "当前运行方式不执行在线更新检查")
-            return
+            return False
         if self._update_download_dialog is not None:
             if manual:
                 self.status_bar.showMessage("更新包正在下载中...", 3000)
                 if self._about_dialog is not None:
                     self._about_dialog.set_result("更新包正在下载中...")
-            return
+            return False
         if self._downloaded_update is not None:
             if manual:
                 self.status_bar.showMessage(
@@ -868,7 +876,7 @@ class MainWindow(QMainWindow):
                 if self._about_dialog is not None:
                     self._about_dialog.set_result(
                         "更新包已下载，请点击顶部提示安装")
-            return
+            return False
         if self._downloaded_toolbox is not None:
             if manual:
                 self.status_bar.showMessage(
@@ -876,7 +884,7 @@ class MainWindow(QMainWindow):
                 if self._about_dialog is not None:
                     self._about_dialog.set_result(
                         "工具箱安装包已下载，请点击顶部提示安装")
-            return
+            return False
         if (self._update_check_worker is not None
                 and self._update_check_worker.isRunning()):
             if manual:
@@ -884,8 +892,9 @@ class MainWindow(QMainWindow):
                 if self._about_dialog is not None:
                     self._about_dialog.set_result(
                         "正在检查更新，请稍候...")
-            return
+            return False
         cleanup_update_cache()
+        self._update_check_succeeded = False
         worker = UpdateCheckWorker(__version__, self)
         worker.available.connect(
             lambda release: self._on_update_available(release, manual))
@@ -896,15 +905,26 @@ class MainWindow(QMainWindow):
         worker.finished.connect(self._clear_update_check_worker)
         self._update_check_worker = worker
         worker.start()
+        return True
 
     def _clear_update_check_worker(self):
         worker, self._update_check_worker = self._update_check_worker, None
         if worker is not None:
             worker.deleteLater()
+        if not self._update_prompt_after_check:
+            return
+        self._update_prompt_after_check = False
+        if self._update_check_succeeded and self._pending_update is not None:
+            QTimer.singleShot(0, self._show_update_prompt)
+        else:
+            self._restore_update_notice()
 
     def _on_update_available(self, release, manual=False):
+        self._update_check_succeeded = True
         if self._update_download_dialog is not None:
             return
+        if self._about_dialog is not None:
+            self._about_dialog.set_update_available(release)
         if (not manual
                 and cfg.get("update_skipped_version", "") == release.version):
             self._clear_update_notice()
@@ -913,6 +933,7 @@ class MainWindow(QMainWindow):
         self._btn_update_available.setText(
             "发现新版本 V{}".format(release.version))
         self._btn_update_available.show()
+        self._set_update_recheck_interval(pending=True)
         if manual:
             if self._about_dialog is not None:
                 message = (
@@ -923,19 +944,21 @@ class MainWindow(QMainWindow):
                     "发现新版本 V{}，请点击顶部提示查看".format(
                         release.version))
             self.status_bar.showMessage(message, 5000)
-        if self._about_dialog is not None:
-            self._about_dialog.set_update_available(release)
 
     def _on_update_up_to_date(self, manual=False):
+        self._update_check_succeeded = True
+        self._set_update_recheck_interval(pending=False)
         if (self._pending_update is not None
                 and self._update_download_dialog is None):
             self._clear_update_notice()
         if manual:
             self.status_bar.showMessage("当前已是最新版本", 4000)
         if self._about_dialog is not None:
-            self._about_dialog.set_result("当前已是最新版本")
+            self._about_dialog.set_result(
+                "当前已是最新版本", clear_update=True)
 
     def _on_update_check_failed(self, _message, manual=False):
+        self._update_check_succeeded = False
         if manual:
             self.status_bar.showMessage(
                 "检查更新失败，请检查网络连接后重试", 5000)
@@ -946,6 +969,22 @@ class MainWindow(QMainWindow):
     def _clear_update_notice(self):
         self._pending_update = None
         self._btn_update_available.hide()
+        self._set_update_recheck_interval(pending=False)
+
+    def _set_update_recheck_interval(self, pending):
+        interval = (UPDATE_PENDING_RECHECK_INTERVAL_MS if pending
+                    else UPDATE_RECHECK_INTERVAL_MS)
+        if self._update_check_timer.interval() != interval:
+            self._update_check_timer.setInterval(interval)
+
+    def _restore_update_notice(self):
+        release = self._pending_update
+        if release is None:
+            self._btn_update_available.hide()
+            return
+        self._btn_update_available.setText(
+            "发现新版本 V{}".format(release.version))
+        self._btn_update_available.show()
 
     @Slot()
     def _prompt_for_update(self):
@@ -961,6 +1000,22 @@ class MainWindow(QMainWindow):
             dialog.raise_()
             dialog.activateWindow()
             return
+        release = self._pending_update
+        if release is None:
+            return
+        self._update_prompt_after_check = True
+        self._btn_update_available.setText("正在确认最新版本...")
+        self._btn_update_available.show()
+        if (self._update_check_worker is not None
+                and self._update_check_worker.isRunning()):
+            return
+        if self._start_update_check(manual=False):
+            return
+        self._update_prompt_after_check = False
+        self._restore_update_notice()
+        self._show_update_prompt()
+
+    def _show_update_prompt(self):
         release = self._pending_update
         if release is None:
             return
@@ -1146,7 +1201,8 @@ class MainWindow(QMainWindow):
         cfg.save()
 
     def _connect_signals(self):
-        self._btn_about.clicked.connect(self._show_about)
+        self._btn_settings.clicked.connect(
+            self._pet_controller.open_toolbox_settings)
         self._btn_update_available.clicked.connect(self._prompt_for_update)
         self.sidebar.mode_changing.connect(self._on_mode_changing)
         self.sidebar.mode_changed.connect(self._on_mode_changed)
@@ -3282,20 +3338,36 @@ class MainWindow(QMainWindow):
 
     def _confirm_exit(self):
         modules = self._running_modules()
-        if modules:
-            message = (
-                "以下模块正在运行：\n\n"
-                + "\n".join("• " + name for name in modules)
-                + "\n\n退出程序将停止这些模块，是否继续？"
-            )
-        else:
-            message = "确定退出 Anhu 百宝箱吗？"
+        if not modules:
+            return True
+        message = (
+            "以下模块正在运行：\n\n"
+            + "\n".join("• " + name for name in modules)
+            + "\n\n退出程序将停止这些模块，是否继续？"
+        )
         return ask_yes_no(
             self, "退出 Anhu 百宝箱", message,
             confirm_text="退出", danger=True,
         )
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._pet_controller.initialize)
+
+    def request_quit(self):
+        self._close_authorized = True
+        self.close()
+
     def closeEvent(self, event):
+        if (
+            not self._close_authorized
+            and event.spontaneous()
+            and cfg.get("window.close_behavior", "tray") == "tray"
+        ):
+            self._save_global()
+            if self._pet_controller.hide_to_tray():
+                event.ignore()
+                return
         if not self._close_authorized and event.spontaneous():
             if not self._confirm_exit():
                 event.ignore()
@@ -3328,6 +3400,8 @@ class MainWindow(QMainWindow):
             self._close_authorized = False
             event.ignore()
             return
+        # 桌宠包含大量顶层窗口和独立 QMovie 定时回调，必须最先停止。
+        self._pet_controller.shutdown()
         self._sync_timer.stop(); self._port_timer.stop()
         self._resource_timer.stop()
         self._extra_tabs_timer.stop()
