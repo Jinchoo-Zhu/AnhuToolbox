@@ -986,7 +986,7 @@ class Sidebar(QWidget):
             session_id = str(session_id or "")
             project_name = str(project_name or "")
             project_item = project_items.get(project_name)
-            if project_item is None:
+            if project_item is None and project_name:
                 continue
             session_item = QTreeWidgetItem(
                 [str(title or "新对话")])
@@ -998,7 +998,10 @@ class Sidebar(QWidget):
                 0, Qt.ItemDataRole.UserRole + 2, session_id)
             session_item.setToolTip(
                 0, str(title or "新对话"))
-            project_item.addChild(session_item)
+            if project_item is None:
+                self._ai_project_tree.addTopLevelItem(session_item)
+            else:
+                project_item.addChild(session_item)
             if (
                 project_name == current_project
                 and session_id == current_session

@@ -215,6 +215,53 @@ def attachment_summary(attachments):
     return "\n".join(lines)
 
 
+def attachment_display_items(attachments, request_content=None):
+    """返回可持久化、可重建界面的附件元数据。"""
+    attachments = [
+        item for item in list(attachments or [])
+        if isinstance(item, dict)
+    ]
+    image_urls = []
+    if isinstance(request_content, list):
+        for part in request_content:
+            if not isinstance(part, dict):
+                continue
+            image_url = part.get("image_url")
+            if not isinstance(image_url, dict):
+                continue
+            url = image_url.get("url")
+            if isinstance(url, str) and url.startswith("data:image/"):
+                image_urls.append(url)
+
+    items = []
+    image_index = 0
+    for item in attachments:
+        kind = str(item.get("kind") or "file")
+        display = {
+            "kind": kind,
+            "name": str(item.get("name") or "未命名附件"),
+            "path": str(item.get("path") or ""),
+            "mime": str(item.get("mime") or ""),
+            "size": max(0, int(item.get("size") or 0)),
+        }
+        if kind == "folder":
+            display["entry_count"] = max(
+                0, int(item.get("entry_count") or 0))
+            display["source_size"] = max(
+                0, int(item.get("source_size") or 0))
+        if kind == "image":
+            if (
+                item.get("data_url")
+                and str(item["data_url"]).startswith("data:image/")
+            ):
+                display["data_url"] = str(item["data_url"])
+            elif image_index < len(image_urls):
+                display["data_url"] = image_urls[image_index]
+            image_index += 1
+        items.append(display)
+    return items
+
+
 def build_user_content(text, attachments):
     text = str(text or "").strip()
     attachments = list(attachments or [])

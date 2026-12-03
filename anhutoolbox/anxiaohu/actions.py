@@ -31,6 +31,7 @@ class ProposedAction:
             "open_toolbox_tool": "启动外部工具",
             "open_custom_library": "打开自定义库",
             "browser_open": "打开网页",
+            "browser_download": "直接下载文件",
             "browser_read": "读取当前网页",
             "browser_click": "点击网页元素",
             "browser_fill": "填写网页表单",
@@ -42,8 +43,6 @@ class ProposedAction:
             "start_tcp_server",
             "stop_tcp_server",
             "open_toolbox_tool",
-            "browser_click",
-            "browser_fill",
         )
 
     @property
@@ -82,6 +81,8 @@ class ProposedAction:
             return "打开自定义库。"
         if self.name == "browser_open":
             return "网址：{}".format(self.arguments["url"])
+        if self.name == "browser_download":
+            return "下载地址：{}".format(self.arguments["url"])
         if self.name == "browser_read":
             return "读取安小护浏览器当前可见页面。"
         if self.name == "browser_click":
@@ -272,6 +273,8 @@ TOOL_DEFINITIONS = [
             "name": "browser_open",
             "description": (
                 "在安小护内嵌浏览器中打开一个公网 HTTP(S) 网页。"
+                "默认在后台加载且不显示窗口；只有用户明确要求查看"
+                "浏览器界面时才将 visible 设为 true。"
                 "普通打开网页前不需要反复询问用户，"
                 "但仅应在当前任务确实需要查看网页时调用。"
             ),
@@ -282,6 +285,14 @@ TOOL_DEFINITIONS = [
                         "type": "string",
                         "description": "完整公网 HTTP(S) 网址。",
                     },
+                        "visible": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "是否显示浏览器窗口。默认 false；只有用户"
+                                "明确要求显示或查看浏览器界面时才设为 true。"
+                            ),
+                        },
                 },
                 "required": ["url"],
                 "additionalProperties": False,
@@ -307,10 +318,34 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "browser_download",
+            "description": (
+                "直接从明确的公网 HTTP(S) 地址后台下载文件，"
+                "不打开或显示浏览器窗口。下载完成后返回文件名、"
+                "来源地址和保存路径。只有用户给出下载直链或明确要求"
+                "下载该直链时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "文件的完整公网 HTTP(S) 地址。",
+                    },
+                },
+                "required": ["url"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "browser_click",
             "description": (
                 "点击当前网页 snapshot 中带有 eN 引用的元素。"
-                "执行前必须由用户确认。"
+                "确认用户任务后可直接执行并继续读取结果；"
+                "点击可能触发页面跳转或下载。"
             ),
             "parameters": {
                 "type": "object",
@@ -331,7 +366,7 @@ TOOL_DEFINITIONS = [
             "name": "browser_fill",
             "description": (
                 "把文本填入当前网页 snapshot 中带有 eN 引用的输入框。"
-                "不会自动提交；执行前必须由用户确认。"
+                "不会自动提交；确认用户任务后可直接填写并继续后续操作。"
             ),
             "parameters": {
                 "type": "object",
@@ -475,7 +510,7 @@ def parse_tool_calls(calls):
                     "打开自定义库不接受参数。")
             checked = {}
         elif name == "browser_open":
-            unknown = set(arguments) - {"url"}
+            unknown = set(arguments) - {"url", "visible"}
             if unknown:
                 raise ActionValidationError(
                     "打开网页包含未知参数：{}".format(
@@ -484,12 +519,29 @@ def parse_tool_calls(calls):
                 url = normalize_agent_url(arguments.get("url"))
             except BrowserPolicyError as exc:
                 raise ActionValidationError(str(exc)) from exc
+            visible = arguments.get("visible", False)
+            if not isinstance(visible, bool):
+                raise ActionValidationError(
+                    "打开网页的 visible 参数必须是布尔值。")
             checked = {"url": url}
+            if visible:
+                checked["visible"] = True
         elif name == "browser_read":
             if arguments:
                 raise ActionValidationError(
                     "读取网页不接受参数。")
             checked = {}
+        elif name == "browser_download":
+            unknown = set(arguments) - {"url"}
+            if unknown:
+                raise ActionValidationError(
+                    "直接下载包含未知参数：{}".format(
+                        "、".join(sorted(unknown))))
+            try:
+                url = normalize_agent_url(arguments.get("url"))
+            except BrowserPolicyError as exc:
+                raise ActionValidationError(str(exc)) from exc
+            checked = {"url": url}
         elif name == "browser_click":
             unknown = set(arguments) - {"ref"}
             if unknown:

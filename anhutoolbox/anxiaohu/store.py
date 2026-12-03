@@ -9,6 +9,9 @@ import time
 import uuid
 
 
+_PROJECTS_INITIALIZED_KEY = "projects_initialized"
+
+
 @dataclass(frozen=True)
 class ChatSession:
     id: str
@@ -26,6 +29,7 @@ class ChatMessage:
     content: str
     created_at: float
     request_content: object = None
+    attachments: object = None
 
 
 class AIChatStore:
@@ -76,6 +80,7 @@ class AIChatStore:
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 request_content TEXT NOT NULL DEFAULT '',
+                attachments TEXT NOT NULL DEFAULT '[]',
                 created_at REAL NOT NULL,
                 FOREIGN KEY(session_id) REFERENCES sessions(id)
                     ON DELETE CASCADE
@@ -86,6 +91,14 @@ class AIChatStore:
             "CREATE INDEX IF NOT EXISTS idx_ai_messages_session "
             "ON messages(session_id, id)"
         )
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
         message_columns = {
             row["name"]
             for row in self._db.execute(
@@ -95,6 +108,10 @@ class AIChatStore:
             self._db.execute(
                 "ALTER TABLE messages ADD COLUMN "
                 "request_content TEXT NOT NULL DEFAULT ''")
+        if "attachments" not in message_columns:
+            self._db.execute(
+                "ALTER TABLE messages ADD COLUMN "
+                "attachments TEXT NOT NULL DEFAULT '[]'")
         self._db.execute(
             "INSERT OR IGNORE INTO projects(name, created_at, updated_at) "
             "SELECT DISTINCT project_name, ?, ? FROM sessions "
@@ -103,12 +120,40 @@ class AIChatStore:
         )
         self._db.commit()
 
+    def _meta_value(self, key):
+        row = self._db.execute(
+            "SELECT value FROM app_meta WHERE key = ?",
+            (str(key or ""),),
+        ).fetchone()
+        return str(row["value"]) if row is not None else ""
+
+    def _set_meta_value(self, key, value):
+        with self._db:
+            self._db.execute(
+                "INSERT INTO app_meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(key or ""), str(value or "")),
+            )
+
     def projects(self):
         rows = self._db.execute(
             "SELECT name FROM projects "
             "ORDER BY updated_at DESC, name COLLATE NOCASE"
         ).fetchall()
         return [row["name"] for row in rows]
+
+    def bootstrap_project(self, default_name):
+        """返回启动项目；仅在首次使用时自动创建默认项目。"""
+        projects = self.projects()
+        if projects:
+            self._set_meta_value(_PROJECTS_INITIALIZED_KEY, "1")
+            return projects[0]
+        if self._meta_value(_PROJECTS_INITIALIZED_KEY) == "1":
+            return ""
+        project_name = self.create_project(default_name)
+        if project_name:
+            self._set_meta_value(_PROJECTS_INITIALIZED_KEY, "1")
+        return project_name
 
     def create_project(self, name):
         name = str(name or "").strip()
@@ -289,7 +334,7 @@ class AIChatStore:
         return cursor.rowcount > 0
 
     def add_message(self, session_id, role, content,
-                    request_content=None):
+                    request_content=None, attachments=None):
         role = str(role or "")
         if role not in ("user", "assistant"):
             raise ValueError("unsupported message role")
@@ -299,13 +344,20 @@ class AIChatStore:
         request_json = (
             json.dumps(request_content, ensure_ascii=False)
             if request_content is not None else "")
+        attachment_list = (
+            list(attachments)
+            if isinstance(attachments, (list, tuple)) else [])
+        attachment_json = json.dumps(attachment_list, ensure_ascii=False)
         now = time.time()
         with self._db:
             cursor = self._db.execute(
                 "INSERT INTO messages("
-                "session_id, role, content, request_content, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (str(session_id or ""), role, content, request_json, now),
+                "session_id, role, content, request_content, attachments, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    str(session_id or ""), role, content, request_json,
+                    attachment_json, now,
+                ),
             )
             self._db.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?",
@@ -323,16 +375,18 @@ class AIChatStore:
             content=content,
             created_at=now,
             request_content=request_content,
+            attachments=attachment_list,
         )
 
     def messages(self, session_id, limit=200):
         limit = max(1, min(1000, int(limit)))
         rows = self._db.execute(
             """
-            SELECT id, session_id, role, content, request_content, created_at
+            SELECT id, session_id, role, content, request_content,
+                   attachments, created_at
             FROM (
                 SELECT id, session_id, role, content, request_content,
-                       created_at
+                       attachments, created_at
                 FROM messages
                 WHERE session_id = ?
                 ORDER BY id DESC
@@ -350,6 +404,14 @@ class AIChatStore:
                     request_content = json.loads(row["request_content"])
                 except (TypeError, ValueError):
                     request_content = None
+            attachments = []
+            if row["attachments"]:
+                try:
+                    decoded = json.loads(row["attachments"])
+                    if isinstance(decoded, list):
+                        attachments = decoded
+                except (TypeError, ValueError):
+                    attachments = []
             messages.append(ChatMessage(
                 id=int(row["id"]),
                 session_id=row["session_id"],
@@ -357,6 +419,7 @@ class AIChatStore:
                 content=row["content"],
                 created_at=float(row["created_at"]),
                 request_content=request_content,
+                attachments=attachments,
             ))
         return messages
 

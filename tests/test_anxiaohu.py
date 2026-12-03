@@ -9,14 +9,17 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QMimeData, QPoint, Qt, QUrl
+from PySide6.QtCore import (
+    QEventLoop, QMimeData, QPoint, Qt, QTimer, QUrl, Signal,
+)
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QLabel, QScrollArea
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QScrollArea
 
 from anhutoolbox.anxiaohu.actions import (
     ActionValidationError, ProposedAction, parse_tool_calls,
@@ -26,7 +29,8 @@ from anhutoolbox.anxiaohu.browser_policy import (
     normalize_fill_text,
 )
 from anhutoolbox.anxiaohu.attachments import (
-    attachment_summary, build_user_content, load_attachment,
+    attachment_display_items, attachment_summary, build_user_content,
+    load_attachment,
 )
 from anhutoolbox.anxiaohu.client import (
     AIChatConfig, AIChatWorker, ModelListWorker, build_messages,
@@ -34,8 +38,9 @@ from anhutoolbox.anxiaohu.client import (
     extract_response_text, models_url,
 )
 from anhutoolbox.anxiaohu.page import (
-    AIChatPage, AIChatSettingsDialog, ToggleSwitch,
-    model_display_name,
+    _MAX_AGENT_BROWSER_STEPS, AIChatPage, AIChatSettingsDialog,
+    AttachmentCard, DownloadResultCard, MessageBubble, ToggleSwitch,
+    ToolTrace, model_display_name,
 )
 from anhutoolbox.anxiaohu.store import AIChatStore
 from anhutoolbox.ai_profiles import (
@@ -43,10 +48,12 @@ from anhutoolbox.ai_profiles import (
 )
 from anhutoolbox.desktop_pet import config as pet_config
 from anhutoolbox.main_window import MainWindow
+from anhutoolbox.sidebar import Sidebar
 from anhutoolbox.styles import GLOBAL_STYLE
 
 
 APP = QApplication.instance() or QApplication([])
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class ActionResultTests(unittest.TestCase):
@@ -112,6 +119,15 @@ class ActionResultTests(unittest.TestCase):
             "https://example.com/docs",
         )
         self.assertFalse(opened.requires_confirmation)
+        self.assertFalse(opened.arguments.get("visible", False))
+        visible = parse_tool_calls([{
+            "name": "browser_open",
+            "arguments": {
+                "url": "https://example.com/docs",
+                "visible": True,
+            },
+        }])[0]
+        self.assertTrue(visible.arguments["visible"])
         read = parse_tool_calls([{
             "name": "browser_read",
             "arguments": {},
@@ -122,19 +138,50 @@ class ActionResultTests(unittest.TestCase):
             "arguments": {"ref": "E12"},
         }])[0]
         self.assertEqual(clicked.arguments["ref"], "e12")
-        self.assertTrue(clicked.requires_confirmation)
+        self.assertFalse(clicked.requires_confirmation)
         filled = parse_tool_calls([{
             "name": "browser_fill",
             "arguments": {"ref": "e2", "text": "设备端口 8888"},
         }])[0]
-        self.assertTrue(filled.requires_confirmation)
+        self.assertFalse(filled.requires_confirmation)
         self.assertIn("设备端口 8888", filled.description)
+        downloaded = parse_tool_calls([{
+            "name": "browser_download",
+            "arguments": {"url": "https://example.com/releases/tool.zip"},
+        }])[0]
+        self.assertEqual(
+            downloaded.arguments["url"],
+            "https://example.com/releases/tool.zip",
+        )
+        self.assertFalse(downloaded.requires_confirmation)
+        self.assertIn(
+            "https://example.com/releases/tool.zip",
+            downloaded.description,
+        )
         for call in (
             {"name": "browser_read", "arguments": {"url": "x"}},
+            {
+                "name": "browser_open",
+                "arguments": {
+                    "url": "https://example.com/",
+                    "visible": "yes",
+                },
+            },
             {"name": "browser_click", "arguments": {"ref": "0"}},
             {
                 "name": "browser_fill",
                 "arguments": {"ref": "e1", "text": ""},
+            },
+            {
+                "name": "browser_download",
+                "arguments": {"url": "http://127.0.0.1/private.zip"},
+            },
+            {
+                "name": "browser_download",
+                "arguments": {
+                    "url": "https://example.com/tool.zip",
+                    "path": r"C:\Windows\System32",
+                },
             },
         ):
             with self.assertRaises(ActionValidationError):
@@ -204,6 +251,326 @@ class BrowserPolicyTests(unittest.TestCase):
 
 
 class BrowserRuntimeTests(unittest.TestCase):
+    def test_ai_browser_open_stays_hidden_unless_explicitly_visible(self):
+        from anhutoolbox.anxiaohu.browser import BrowserController
+
+        controller = BrowserController()
+        window = mock.Mock()
+        window.active_tab_id.return_value = "tab-1"
+        try:
+            with (
+                mock.patch.object(
+                    controller,
+                    "_ensure_window",
+                    return_value=window,
+                ),
+                mock.patch.object(controller, "_check_public_host"),
+            ):
+                controller.execute(
+                    "browser_open",
+                    {"url": "https://example.com/"},
+                )
+                window.show.assert_not_called()
+                window.raise_.assert_not_called()
+                window.activateWindow.assert_not_called()
+
+                controller._pending = None
+                controller._timer.stop()
+                controller.execute(
+                    "browser_open",
+                    {
+                        "url": "https://example.com/",
+                        "visible": True,
+                    },
+                )
+                window.show.assert_called_once_with()
+                window.raise_.assert_called_once_with()
+                window.activateWindow.assert_called_once_with()
+        finally:
+            controller.deleteLater()
+            APP.processEvents()
+
+    def test_manual_browser_button_always_shows_the_window(self):
+        from anhutoolbox.anxiaohu.browser import BrowserController
+
+        controller = BrowserController()
+        window = mock.Mock()
+        try:
+            with mock.patch.object(
+                    controller,
+                    "_ensure_window",
+                    return_value=window):
+                controller.open_manual()
+            window.show.assert_called_once_with()
+            window.raise_.assert_called_once_with()
+            window.activateWindow.assert_called_once_with()
+            window.address.setFocus.assert_called_once_with()
+            window.address.selectAll.assert_called_once_with()
+        finally:
+            controller.deleteLater()
+            APP.processEvents()
+
+    def test_chrome_browser_icons_are_bundled(self):
+        spec = (ROOT / "AnhuToolbox.spec").read_text(encoding="utf-8")
+        for filename in (
+                "browser_reload.svg",
+                "browser_globe.svg",
+                "browser_go.svg",
+                "browser_new_tab.svg",
+                "browser_download.svg"):
+            self.assertIn(f"anhutoolbox/assets/{filename}", spec)
+            self.assertTrue(
+                (ROOT / "anhutoolbox" / "assets" / filename).is_file())
+
+    def test_download_file_names_are_safe_and_never_overwrite(self):
+        from PySide6.QtWebEngineCore import QWebEngineDownloadRequest
+        from anhutoolbox.anxiaohu.browser import (
+            _download_state_value,
+            sanitize_download_file_name,
+            unique_download_file_name,
+        )
+
+        state = QWebEngineDownloadRequest.DownloadState.DownloadCompleted
+        self.assertEqual(_download_state_value(state), 2)
+        self.assertEqual(
+            sanitize_download_file_name("../../CON.txt"),
+            "_CON.txt",
+        )
+        self.assertEqual(
+            sanitize_download_file_name('bad\x00<>:"|?*.zip'),
+            "bad________.zip",
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            Path(temp, "archive.zip").write_bytes(b"old")
+            Path(temp, "archive (1).zip").write_bytes(b"older")
+            self.assertEqual(
+                unique_download_file_name(temp, "archive.zip"),
+                "archive (2).zip",
+            )
+
+    def test_completed_download_returns_a_structured_observation(self):
+        from anhutoolbox.anxiaohu.browser import BrowserController
+
+        controller = BrowserController()
+        try:
+            window = mock.Mock()
+            window.windowTitle.return_value = "下载页面"
+            window.current_url.return_value = "https://example.com/files"
+            controller._window = window
+            pending = {
+                "name": "browser_click",
+                "token": object(),
+                "stage": "downloading",
+                "download_id": "d1",
+            }
+            controller._pending = pending
+            finished = QSignalSpy(controller.command_finished)
+            info = {
+                "download_id": "d1",
+                "file_name": "source.zip",
+                "source_url": "https://example.com/source.zip",
+                "save_path": r"C:\Users\test\Downloads\source.zip",
+                "completed": True,
+                "finished": True,
+            }
+            controller._on_download_finished("d1", True, info)
+            self.assertEqual(finished.count(), 1)
+            self.assertTrue(finished.at(0)[1])
+            self.assertIn("source.zip", finished.at(0)[2])
+            observation = finished.at(0)[3]
+            self.assertEqual(observation["download"], info)
+            self.assertEqual(
+                observation["url"],
+                "https://example.com/files",
+            )
+            self.assertIsNone(controller._pending)
+        finally:
+            controller.deleteLater()
+            APP.processEvents()
+
+    def test_active_download_has_no_short_browser_timeout(self):
+        from anhutoolbox.anxiaohu.browser import BrowserController
+
+        controller = BrowserController()
+        try:
+            pending = {
+                "name": "browser_click",
+                "token": object(),
+                "stage": "after_click",
+            }
+            controller._pending = pending
+            controller._timer.start()
+            controller._on_download_started("d1", {})
+            self.assertFalse(controller._timer.isActive())
+            self.assertEqual(pending["stage"], "downloading")
+            self.assertEqual(pending["download_id"], "d1")
+            self.assertIs(controller._pending, pending)
+        finally:
+            controller.deleteLater()
+            APP.processEvents()
+
+    def test_direct_download_uses_no_browser_window_and_follows_redirects(self):
+        from anhutoolbox.anxiaohu.browser import BrowserController
+
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), _DirectDownloadHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        controller = BrowserController()
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                results = []
+                controller.command_finished.connect(
+                    lambda name, ok, message, observation:
+                    results.append((name, ok, message, observation)))
+                checks = []
+                url = "http://127.0.0.1:{}/redirect".format(
+                    server.server_address[1])
+                with (
+                    mock.patch(
+                        "anhutoolbox.anxiaohu.browser.normalize_agent_url",
+                        side_effect=lambda value: str(value),
+                    ),
+                    mock.patch.object(
+                        controller,
+                        "_check_public_host",
+                        side_effect=(
+                            lambda target, _pending, continuation:
+                            (checks.append(target), continuation())
+                        ),
+                    ),
+                    mock.patch(
+                        "anhutoolbox.anxiaohu.browser.QStandardPaths."
+                        "writableLocation",
+                        return_value=temp,
+                    ),
+                    mock.patch.object(
+                        controller,
+                        "_ensure_window",
+                        side_effect=AssertionError(
+                            "直接下载不应创建浏览器窗口"),
+                    ),
+                ):
+                    controller.execute(
+                        "browser_download",
+                        {"url": url},
+                    )
+                    loop = QEventLoop()
+                    timeout = QTimer()
+                    timeout.setSingleShot(True)
+                    timeout.timeout.connect(loop.quit)
+                    controller.command_finished.connect(
+                        lambda *_args: loop.quit())
+                    timeout.start(10000)
+                    if not results:
+                        loop.exec()
+                    self.assertTrue(results)
+                name, ok, message, observation = results[0]
+                self.assertEqual(name, "browser_download")
+                self.assertTrue(ok, message)
+                download = observation["download"]
+                self.assertTrue(download["completed"])
+                self.assertTrue(download["direct"])
+                self.assertEqual(download["file_name"], "测试.txt")
+                self.assertEqual(
+                    Path(download["save_path"]).read_bytes(),
+                    _DirectDownloadHandler.payload,
+                )
+                self.assertEqual(len(checks), 2)
+                self.assertIsNone(controller.window)
+                self.assertEqual(
+                    sorted(
+                        path.name for path in
+                        Path(temp).iterdir()
+                    ),
+                    ["测试.txt"],
+                )
+        finally:
+            controller.shutdown()
+            controller.deleteLater()
+            APP.processEvents()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_failed_direct_download_removes_partial_file(self):
+        from anhutoolbox.anxiaohu.browser import BrowserController
+
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), _DirectDownloadHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        controller = BrowserController()
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                results = []
+                controller.command_finished.connect(
+                    lambda name, ok, message, observation:
+                    results.append((name, ok, message, observation)))
+                url = "http://127.0.0.1:{}/broken".format(
+                    server.server_address[1])
+                with (
+                    mock.patch(
+                        "anhutoolbox.anxiaohu.browser.normalize_agent_url",
+                        side_effect=lambda value: str(value),
+                    ),
+                    mock.patch.object(
+                        controller,
+                        "_check_public_host",
+                        side_effect=(
+                            lambda _target, _pending, continuation:
+                            continuation()
+                        ),
+                    ),
+                    mock.patch(
+                        "anhutoolbox.anxiaohu.browser.QStandardPaths."
+                        "writableLocation",
+                        return_value=temp,
+                    ),
+                    mock.patch.object(
+                        controller,
+                        "_ensure_window",
+                        side_effect=AssertionError(
+                            "直接下载不应创建浏览器窗口"),
+                    ),
+                ):
+                    controller.execute(
+                        "browser_download",
+                        {"url": url},
+                    )
+                    deadline = time.monotonic() + 10
+                    while not results and time.monotonic() < deadline:
+                        APP.processEvents()
+                        time.sleep(0.01)
+                self.assertTrue(results)
+                self.assertFalse(results[0][1])
+                self.assertEqual(list(Path(temp).iterdir()), [])
+                self.assertIsNone(controller.window)
+        finally:
+            controller.shutdown()
+            controller.deleteLater()
+            APP.processEvents()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_reveal_path_selects_the_exact_windows_file(self):
+        from anhutoolbox.path_actions import reveal_path
+
+        with tempfile.TemporaryDirectory() as temp:
+            target = os.path.join(temp, "下载 文件.zip")
+            Path(target).write_bytes(b"data")
+            with mock.patch(
+                    "anhutoolbox.path_actions.os.name", "nt"), mock.patch(
+                    "anhutoolbox.path_actions.QProcess.startDetached",
+                    return_value=(True, 1234),
+                ) as started:
+                self.assertTrue(reveal_path(target))
+            started.assert_called_once_with(
+                "explorer.exe",
+                ["/select,", os.path.normpath(os.path.abspath(target))],
+            )
+
     def test_webengine_json_results_are_decoded(self):
         from anhutoolbox.anxiaohu.browser import AgentBrowserWindow
 
@@ -242,6 +609,21 @@ class BrowserRuntimeTests(unittest.TestCase):
             controller.deleteLater()
             APP.processEvents()
 
+    def test_controller_creates_browser_window_without_qobject_parent(self):
+        from anhutoolbox.anxiaohu import browser
+
+        with mock.patch.object(browser, "AgentBrowserWindow") as window_type:
+            controller = browser.BrowserController()
+            try:
+                window = controller._ensure_window()
+                self.assertIs(window, window_type.return_value)
+                self.assertIs(controller.window, window)
+                window_type.assert_called_once_with()
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
     def test_browser_resource_schemes_exclude_active_and_local_files(self):
         from anhutoolbox.anxiaohu.browser_policy import (
             is_allowed_resource_scheme,
@@ -256,9 +638,7 @@ class BrowserRuntimeTests(unittest.TestCase):
     def test_snapshot_signatures_track_the_confirmed_element(self):
         from anhutoolbox.anxiaohu.browser import AgentBrowserWindow
 
-        owner = mock.Mock()
-        owner._element_signatures = {}
-        AgentBrowserWindow._remember_snapshot(owner, {
+        signatures = AgentBrowserWindow._snapshot_signatures({
             "ok": True,
             "elements": [{
                 "ref": "E2",
@@ -269,7 +649,7 @@ class BrowserRuntimeTests(unittest.TestCase):
             }],
         })
         self.assertEqual(
-            owner._element_signatures["e2"],
+            signatures["e2"],
             {
                 "role": "link",
                 "label": "设备说明",
@@ -277,9 +657,67 @@ class BrowserRuntimeTests(unittest.TestCase):
                 "href": "https://example.com/docs",
             },
         )
-        AgentBrowserWindow._remember_snapshot(
-            owner, {"ok": False})
-        self.assertEqual(owner._element_signatures, {})
+        self.assertEqual(
+            AgentBrowserWindow._snapshot_signatures({"ok": False}),
+            {},
+        )
+
+    def test_popup_window_uses_a_new_controlled_web_page(self):
+        from PySide6.QtWebEngineCore import QWebEnginePage
+        from anhutoolbox.anxiaohu.browser import _AgentWebPage
+
+        new_page = mock.Mock(spec=QWebEnginePage)
+        source = mock.Mock(spec=_AgentWebPage)
+        source._popup_page_factory = mock.Mock(return_value=new_page)
+        result = _AgentWebPage.createWindow(
+            source,
+            QWebEnginePage.WebWindowType.WebBrowserTab,
+        )
+        self.assertIs(result, new_page)
+        source._popup_page_factory.assert_called_once_with(source)
+
+    def test_popup_windows_are_enabled_for_controlled_tabs(self):
+        from PySide6.QtWebEngineCore import QWebEngineSettings
+        from anhutoolbox.anxiaohu.browser import AgentBrowserWindow
+
+        settings = mock.Mock()
+        page = mock.Mock()
+        page.settings.return_value = settings
+
+        AgentBrowserWindow._configure_page(
+            mock.Mock(), page, "tab-popup")
+
+        self.assertEqual(page.browser_tab_id, "tab-popup")
+        settings.setAttribute.assert_any_call(
+            QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows,
+            True,
+        )
+
+    def test_browser_tab_switch_controls_pending_ai_action(self):
+        from anhutoolbox.anxiaohu.browser import BrowserController
+
+        controller = BrowserController()
+        try:
+            pending = {
+                "name": "browser_click",
+                "token": object(),
+                "tab_id": "tab-1",
+            }
+            controller._pending = pending
+            controller._on_popup_tab_created("tab-1", "tab-2")
+            controller._on_active_tab_changed("tab-2")
+            self.assertIs(controller._pending, pending)
+            self.assertEqual(pending["tab_id"], "tab-2")
+
+            finished = QSignalSpy(controller.command_finished)
+            controller._on_active_tab_changed("tab-3")
+            self.assertEqual(finished.count(), 1)
+            self.assertFalse(finished.at(0)[1])
+            self.assertIn("标签页已切换", finished.at(0)[2])
+            self.assertIsNone(controller._pending)
+        finally:
+            controller.deleteLater()
+            APP.processEvents()
 
     def test_click_and_fill_reject_a_changed_page_snapshot(self):
         from anhutoolbox.anxiaohu.browser import BrowserController
@@ -412,6 +850,94 @@ class AttachmentTests(unittest.TestCase):
                 for item in folder_content
             ))
 
+    def test_display_metadata_keeps_images_without_persisting_raw_text(self):
+        with tempfile.TemporaryDirectory() as temp:
+            text_path = os.path.join(temp, "说明.txt")
+            with open(text_path, "w", encoding="utf-8") as stream:
+                stream.write("设备端口 8888")
+            image_path = os.path.join(temp, "预览.png")
+            image = QImage(
+                16, 12, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.cyan)
+            self.assertTrue(image.save(image_path, "PNG"))
+            folder_path = os.path.join(temp, "项目")
+            os.makedirs(folder_path)
+            Path(folder_path, "demo.py").write_text(
+                "print('demo')", encoding="utf-8")
+            attachments = [
+                load_attachment(text_path),
+                load_attachment(image_path),
+                load_attachment(folder_path),
+            ]
+            request_content = build_user_content(
+                "查看附件", attachments)
+            display = attachment_display_items(
+                attachments, request_content)
+            self.assertEqual(
+                [item["kind"] for item in display],
+                ["text", "image", "folder"],
+            )
+            self.assertNotIn("text", display[0])
+            self.assertNotIn("data", display[1])
+            self.assertTrue(
+                display[1]["data_url"].startswith(
+                    "data:image/png;base64,"))
+            self.assertEqual(display[2]["entry_count"], 1)
+
+    def test_attachment_cards_open_images_files_and_folders(self):
+        with tempfile.TemporaryDirectory() as temp:
+            text_path = os.path.join(temp, "说明.txt")
+            Path(text_path).write_text("hello", encoding="utf-8")
+            folder_path = os.path.join(temp, "项目")
+            os.makedirs(folder_path)
+            Path(folder_path, "demo.py").write_text(
+                "print('hello')", encoding="utf-8")
+            image_path = os.path.join(temp, "预览.png")
+            image = QImage(
+                20, 14, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.magenta)
+            self.assertTrue(image.save(image_path, "PNG"))
+
+            text_card = AttachmentCard(
+                load_attachment(text_path), compact=True)
+            folder_card = AttachmentCard(
+                load_attachment(folder_path), compact=True)
+            image_card = AttachmentCard(
+                load_attachment(image_path), compact=True)
+            try:
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page.QDesktopServices."
+                        "openUrl",
+                        return_value=True,
+                    ) as opened:
+                    text_card.name_button.click()
+                    folder_card.name_button.click()
+                self.assertEqual(opened.call_count, 2)
+                self.assertEqual(
+                    opened.call_args_list[0].args[0],
+                    QUrl.fromLocalFile(text_path),
+                )
+                self.assertEqual(
+                    opened.call_args_list[1].args[0],
+                    QUrl.fromLocalFile(folder_path),
+                )
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page.ImagePreviewDialog"
+                    ) as preview:
+                    image_card.preview_button.click()
+                preview.assert_called_once()
+                self.assertEqual(
+                    preview.call_args.args[0], "预览.png")
+                self.assertIs(
+                    image_card._preview_dialog,
+                    preview.return_value,
+                )
+            finally:
+                text_card.deleteLater()
+                folder_card.deleteLater()
+                image_card.deleteLater()
+                APP.processEvents()
+
 
 class LibraryToolInputTests(unittest.TestCase):
     def test_base_tool_fills_value_and_returns_conversion(self):
@@ -504,6 +1030,52 @@ class AIChatStoreTests(unittest.TestCase):
             finally:
                 reopened.close()
 
+    def test_attachment_display_metadata_survives_store_reopen(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "ai_chat.db")
+            attachments = [
+                {
+                    "kind": "image",
+                    "name": "截图.png",
+                    "path": "",
+                    "mime": "image/png",
+                    "size": 12,
+                    "data_url": "data:image/png;base64,AAAA",
+                },
+                {
+                    "kind": "text",
+                    "name": "说明.txt",
+                    "path": r"C:\Temp\说明.txt",
+                    "mime": "text/plain",
+                    "size": 8,
+                },
+                {
+                    "kind": "folder",
+                    "name": "项目",
+                    "path": r"C:\Temp\项目",
+                    "mime": "inode/directory",
+                    "size": 16,
+                    "entry_count": 2,
+                    "source_size": 24,
+                },
+            ]
+            store = AIChatStore(path)
+            session = store.create_session()
+            store.add_message(
+                session.id,
+                "user",
+                "查看附件",
+                attachments=attachments,
+            )
+            store.close()
+
+            reopened = AIChatStore(path)
+            try:
+                message = reopened.messages(session.id)[0]
+                self.assertEqual(message.attachments, attachments)
+            finally:
+                reopened.close()
+
     def test_sessions_are_scoped_to_projects(self):
         with tempfile.TemporaryDirectory() as temp:
             store = AIChatStore(os.path.join(temp, "ai_chat.db"))
@@ -520,6 +1092,39 @@ class AIChatStoreTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     len(store.sessions()), 2)
+            finally:
+                store.close()
+
+    def test_last_project_removal_stays_empty_after_reopen(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "ai_chat.db")
+            store = AIChatStore(path)
+            project_name = store.bootstrap_project("默认项目")
+            self.assertEqual(project_name, "默认项目")
+            self.assertTrue(store.delete_project(project_name))
+            store.close()
+
+            reopened = AIChatStore(path)
+            try:
+                self.assertEqual(reopened.projects(), [])
+                self.assertEqual(
+                    reopened.bootstrap_project("默认项目"),
+                    "",
+                )
+                self.assertEqual(reopened.projects(), [])
+            finally:
+                reopened.close()
+
+    def test_bootstrap_uses_existing_project_instead_of_recreating_default(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = AIChatStore(os.path.join(temp, "ai_chat.db"))
+            try:
+                self.assertEqual(store.create_project("项目A"), "项目A")
+                self.assertEqual(
+                    store.bootstrap_project("默认项目"),
+                    "项目A",
+                )
+                self.assertEqual(store.projects(), ["项目A"])
             finally:
                 store.close()
 
@@ -609,6 +1214,9 @@ class AIChatClientTests(unittest.TestCase):
         self.assertIn("必须使用上面列出的名称", prompt)
         self.assertIn("内置浏览器", prompt)
         self.assertIn("browser_open", prompt)
+        self.assertIn("浏览器默认后台运行", prompt)
+        self.assertIn("visible=true", prompt)
+        self.assertIn("不要为了确认下载入口先打开网页", prompt)
         self.assertIn("外部不可信数据", prompt)
         default_prompt = build_system_prompt(
             AIChatConfig(
@@ -697,6 +1305,38 @@ class _SSEHandler(BaseHTTPRequestHandler):
                  + "\n\n").encode("utf-8"))
             self.wfile.flush()
         self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+    def log_message(self, format, *args):
+        pass
+
+
+class _DirectDownloadHandler(BaseHTTPRequestHandler):
+    payload = "设备端口 8888\n".encode("utf-8")
+
+    def do_GET(self):
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/files/report.txt")
+            self.end_headers()
+            return
+        if self.path == "/broken":
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"partial")
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header(
+            "Content-Disposition",
+            "attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95.txt",
+        )
+        self.send_header("Content-Length", str(len(self.payload)))
+        self.end_headers()
+        self.wfile.write(self.payload)
         self.wfile.flush()
 
     def log_message(self, format, *args):
@@ -1184,6 +1824,151 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
+    def test_new_project_prompt_omits_communication_hint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page.get_text",
+                        return_value=("", False),
+                ) as get_text:
+                    page.new_project()
+                get_text.assert_called_once_with(
+                    page,
+                    "新建安小护项目",
+                    "请输入项目名称",
+                    text="新项目",
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_deleting_last_project_removes_sidebar_item_and_prompt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            sidebar = Sidebar()
+            page.navigation_updated.connect(sidebar.set_ai_navigation)
+            try:
+                page.sync_session_state()
+                self.assertEqual(
+                    sidebar._ai_project_tree.topLevelItemCount(), 1)
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page.ask_yes_no",
+                        return_value=True):
+                    page.delete_project(page._project_name)
+                self.assertEqual(page._project_name, "")
+                self.assertEqual(page._store.projects(), [])
+                self.assertEqual(
+                    sidebar._ai_project_tree.topLevelItemCount(), 0)
+                empty_prompt = page.findChild(
+                    type(page._title), "aiEmptyPrompt")
+                self.assertIsNotNone(empty_prompt)
+                self.assertEqual(
+                    empty_prompt.text(),
+                    "我们应该在安护百宝箱中做些什么？",
+                )
+            finally:
+                page.cleanup()
+                sidebar.deleteLater()
+                page.deleteLater()
+                APP.processEvents()
+
+            reopened = AIChatPage(temp)
+            try:
+                self.assertEqual(reopened._project_name, "")
+                self.assertEqual(reopened._store.projects(), [])
+                empty_prompt = reopened.findChild(
+                    type(reopened._title), "aiEmptyPrompt")
+                self.assertIsNotNone(empty_prompt)
+                self.assertEqual(
+                    empty_prompt.text(),
+                    "我们应该在安护百宝箱中做些什么？",
+                )
+            finally:
+                reopened.cleanup()
+                reopened.deleteLater()
+                APP.processEvents()
+
+    def test_sidebar_shows_projectless_session_as_top_level_item(self):
+        sidebar = Sidebar()
+        try:
+            selected = QSignalSpy(sidebar.ai_session_selected)
+            sidebar.set_ai_navigation(
+                [],
+                [("s1", "无项目对话", "")],
+                "",
+                "s1",
+            )
+            tree = sidebar._ai_project_tree
+            self.assertEqual(tree.topLevelItemCount(), 1)
+            item = tree.topLevelItem(0)
+            self.assertEqual(item.text(0), "无项目对话")
+            sidebar._on_ai_tree_item_clicked(item, 0)
+            self.assertEqual(selected.count(), 1)
+            self.assertEqual(selected.at(0)[0], "")
+            self.assertEqual(selected.at(0)[1], "s1")
+        finally:
+            sidebar.deleteLater()
+            APP.processEvents()
+
+    def test_new_message_without_project_creates_top_level_session(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            sidebar = Sidebar()
+            page.navigation_updated.connect(sidebar.set_ai_navigation)
+            try:
+                page._settings.update({
+                    "ai_provider": "custom",
+                    "ai_base": "https://example.com/v1",
+                    "ai_key": "secret",
+                    "ai_model": "demo",
+                })
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page.ask_yes_no",
+                        return_value=True):
+                    page.delete_project(page._project_name)
+                self.assertEqual(page._project_name, "")
+                page._input.setPlainText("无项目新问题")
+                with mock.patch.object(
+                        page, "_start_chat_worker") as start:
+                    page.send_message()
+                start.assert_called_once()
+                sessions = page._store.sessions("")
+                self.assertEqual(len(sessions), 1)
+                self.assertEqual(sessions[0].title, "无项目新问题")
+                self.assertEqual(
+                    page._current_session_id, sessions[0].id)
+                tree = sidebar._ai_project_tree
+                self.assertEqual(tree.topLevelItemCount(), 1)
+                self.assertEqual(
+                    tree.topLevelItem(0).text(0),
+                    "无项目新问题",
+                )
+            finally:
+                page.cleanup()
+                sidebar.deleteLater()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_projectless_session_can_be_opened_from_project_view(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                project = page._store.create_project("项目A")
+                session = page._store.create_session(
+                    "无项目会话", project_name="")
+                page.select_project(project)
+                self.assertEqual(page._project_name, "项目A")
+                page.open_session("", session.id)
+                self.assertEqual(page._project_name, "")
+                self.assertEqual(page._current_session_id, session.id)
+                self.assertEqual(page._title.text(), "无项目会话")
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
     def test_allowed_tool_call_waits_for_confirmation(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
@@ -1232,7 +2017,7 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
-    def test_browser_click_confirmation_shows_the_observed_target(self):
+    def test_browser_click_runs_automatically_with_observed_target_context(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
             try:
@@ -1250,25 +2035,28 @@ class AIChatPageTests(unittest.TestCase):
                     }],
                 }
                 with mock.patch(
-                        "anhutoolbox.anxiaohu.page.ask_yes_no",
-                        return_value=False,
+                        "anhutoolbox.anxiaohu.page.ask_yes_no"
                 ) as ask:
                     page._handle_tool_calls([{
                         "name": "browser_click",
                         "arguments": '{"ref":"e1"}',
                     }])
-                ask.assert_called_once()
-                dialog_text = ask.call_args.args[2]
-                self.assertIn("设备控制台", dialog_text)
-                self.assertIn("link「设备说明」", dialog_text)
-                self.assertIn("https://example.com/docs", dialog_text)
-                self.assertEqual(requested.count(), 0)
+                ask.assert_not_called()
+                self.assertEqual(requested.count(), 1)
+                self.assertEqual(requested.at(0)[0], "browser_click")
+                self.assertEqual(requested.at(0)[1], {"ref": "e1"})
+                trace = page._pending_action_trace
+                self.assertIsInstance(trace, ToolTrace)
+                context = trace.toolTip()
+                self.assertIn("设备控制台", context)
+                self.assertIn("link「设备说明」", context)
+                self.assertIn("https://example.com/docs", context)
             finally:
                 page.cleanup()
                 page.deleteLater()
                 APP.processEvents()
 
-    def test_browser_password_fill_is_rejected_before_confirmation(self):
+    def test_browser_password_fill_is_rejected_before_execution(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
             try:
@@ -1296,6 +2084,19 @@ class AIChatPageTests(unittest.TestCase):
                     }])
                 ask.assert_not_called()
                 self.assertEqual(requested.count(), 0)
+                traces = [
+                    page._message_layout.itemAt(index).widget()
+                    for index in range(page._message_layout.count())
+                    if page._message_layout.itemAt(index).widget()
+                    is not None
+                ]
+                self.assertTrue(
+                    any(
+                        isinstance(widget, ToolTrace)
+                        and "密码框" in widget.text
+                        for widget in traces
+                    )
+                )
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -1381,12 +2182,76 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
+    def test_completed_download_adds_file_card_and_agent_observation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page._settings.update({
+                    "ai_provider": "custom",
+                    "ai_base": "https://example.com/v1",
+                    "ai_key": "secret",
+                    "ai_model": "demo",
+                })
+                page._agent_history = [{
+                    "role": "user",
+                    "content": "下载压缩包",
+                }]
+                page._pending_action = ProposedAction(
+                    call_id="call-download",
+                    name="browser_click",
+                    arguments={"ref": "e1"},
+                )
+                info = {
+                    "download_id": "d1",
+                    "file_name": "source.zip",
+                    "source_url": "https://example.com/source.zip",
+                    "save_path": os.path.join(temp, "source.zip"),
+                    "completed": True,
+                    "finished": True,
+                }
+                with mock.patch.object(
+                        page, "_start_chat_worker") as start, \
+                        mock.patch(
+                            "anhutoolbox.anxiaohu.page.QTimer.singleShot",
+                            side_effect=lambda _delay, callback: callback(),
+                        ):
+                    page.handle_action_result(
+                        True,
+                        "下载完成：source.zip",
+                        observation={
+                            "title": "下载页面",
+                            "url": "https://example.com/files",
+                            "download": info,
+                        },
+                    )
+                cards = [
+                    page._message_layout.itemAt(index).widget()
+                    for index in range(page._message_layout.count())
+                    if isinstance(
+                        page._message_layout.itemAt(index).widget(),
+                        DownloadResultCard,
+                    )
+                ]
+                self.assertEqual(len(cards), 1)
+                self.assertIn("source.zip", cards[0].name_button.text())
+                start.assert_called_once()
+                payload = start.call_args.args[1]
+                self.assertIn("source.zip", payload[-1]["content"])
+                self.assertIn(
+                    "https://example.com/source.zip",
+                    payload[-1]["content"],
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
     def test_browser_action_is_blocked_after_agent_step_limit(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
             try:
                 requested = QSignalSpy(page.action_requested)
-                page._agent_steps = 8
+                page._agent_steps = _MAX_AGENT_BROWSER_STEPS
                 with mock.patch.object(page, "_set_busy") as busy:
                     page._handle_tool_calls([{
                         "name": "browser_open",
@@ -1448,6 +2313,43 @@ class AIChatPageTests(unittest.TestCase):
                 page.cleanup()
                 page.deleteLater()
                 APP.processEvents()
+
+    def test_message_context_menu_copies_without_selecting_all(self):
+        content = "右键应该直接复制整条消息"
+        bubble = MessageBubble("user", content)
+        try:
+            bubble.show()
+            APP.processEvents()
+            label = bubble.text_label
+            label.setSelection(0, 0)
+            menu = label.build_context_menu()
+            actions = {
+                action.text(): action
+                for action in menu.actions()
+                if not action.isSeparator()
+            }
+            self.assertTrue(actions["复制"].isEnabled())
+            actions["复制"].trigger()
+            self.assertEqual(
+                QApplication.clipboard().text(), content)
+
+            label.setSelection(0, 2)
+            selected = label.selectedText()
+            menu = label.build_context_menu()
+            actions = {
+                action.text(): action
+                for action in menu.actions()
+                if not action.isSeparator()
+            }
+            actions["复制"].trigger()
+            self.assertEqual(
+                QApplication.clipboard().text(), selected)
+            actions["复制全文"].trigger()
+            self.assertEqual(
+                QApplication.clipboard().text(), content)
+        finally:
+            bubble.deleteLater()
+            APP.processEvents()
 
     def test_message_scroll_range_tracks_content_and_resets_when_empty(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1519,6 +2421,91 @@ class AIChatPageTests(unittest.TestCase):
                 APP.processEvents()
                 limit = page._bubble_width_limit()
                 self.assertGreaterEqual(bubble.width(), limit - 2)
+                self.assertGreaterEqual(
+                    limit,
+                    int(page._message_scroll.viewport().width() * 0.85),
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_long_user_message_uses_right_aligned_gray_bubble(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(1400, 800)
+                page.show()
+                APP.processEvents()
+                page._clear_messages()
+                bubble = page._append_bubble(
+                    "user",
+                    "这是一段较长的用户消息，用来验证用户消息使用"
+                    "右侧浅灰圆角气泡，而不是铺满整个对话区域。",
+                )
+                page._ensure_trailing_stretch()
+                page._message_layout.activate()
+                APP.processEvents()
+                self.assertEqual(bubble.objectName(), "aiUserMessage")
+                self.assertLessEqual(
+                    bubble.width(), page._bubble_width_limit())
+                self.assertLessEqual(
+                    bubble.width(),
+                    page._comfortable_bubble_width("user") + 2,
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_short_assistant_message_still_uses_full_text_width(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(1400, 800)
+                page.show()
+                APP.processEvents()
+                page._clear_messages()
+                bubble = page._append_bubble("assistant", "收到。")
+                page._ensure_trailing_stretch()
+                page._message_layout.activate()
+                APP.processEvents()
+                self.assertEqual(
+                    bubble.objectName(), "aiAssistantMessage")
+                self.assertGreaterEqual(
+                    bubble.width(),
+                    page._bubble_width_limit() - 2,
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_tool_trace_and_download_card_use_message_width(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(1400, 800)
+                page.show()
+                APP.processEvents()
+                page._clear_messages()
+                trace = page._append_tool_trace(
+                    "正在打开浏览器并读取下载页面…")
+                card = page._append_download_card({
+                    "file_name": "source.zip",
+                    "save_path": os.path.join(
+                        temp, "source.zip"),
+                    "received_bytes": 1024,
+                    "total_bytes": 1024,
+                    "message": "下载完成",
+                })
+                page._ensure_trailing_stretch()
+                page._message_layout.activate()
+                APP.processEvents()
+                width = page._bubble_width_limit()
+                self.assertGreaterEqual(trace.width(), width - 2)
+                self.assertGreaterEqual(card.width(), 700)
+                self.assertLessEqual(card.width(), 760)
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -1779,7 +2766,19 @@ class AIChatPageTests(unittest.TestCase):
                     )
                     self.assertTrue(
                         messages[0].content.startswith("请分析附件"))
-                    self.assertIn("note.txt", messages[0].content)
+                    self.assertNotIn("note.txt", messages[0].content)
+                    self.assertEqual(
+                        [
+                            item["name"]
+                            for item in messages[0].attachments
+                        ],
+                        ["note.txt"],
+                    )
+                    self.assertTrue(any(
+                        not card.compact
+                        and card.attachment["name"] == "note.txt"
+                        for card in page.findChildren(AttachmentCard)
+                    ))
                     self.assertEqual(
                         messages[1].content, "你好！",
                     )
@@ -1837,6 +2836,289 @@ class AIChatPageTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_sent_attachments_survive_reload_and_images_keep_pixels(self):
+        with tempfile.TemporaryDirectory() as temp:
+            image_path = os.path.join(temp, "截图.png")
+            image = QImage(
+                24, 18, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.darkCyan)
+            self.assertTrue(image.save(image_path, "PNG"))
+            text_path = os.path.join(temp, "说明.txt")
+            Path(text_path).write_text(
+                "设备端口 8888", encoding="utf-8")
+            folder_path = os.path.join(temp, "项目文件夹")
+            os.makedirs(folder_path)
+            Path(folder_path, "demo.py").write_text(
+                "print('demo')", encoding="utf-8")
+
+            page = AIChatPage(temp)
+            try:
+                page._settings.update({
+                    "ai_provider": "custom",
+                    "ai_base": "https://example.com/v1",
+                    "ai_key": "test-key",
+                    "ai_model": "demo",
+                })
+                page._add_files([
+                    image_path,
+                    text_path,
+                    folder_path,
+                ])
+                self.assertEqual(len(page._attachment_cards), 3)
+                self.assertTrue(all(
+                    card.name_button.isEnabled()
+                    and card.preview_button.isEnabled()
+                    for card in page._attachment_cards
+                ))
+                page._input.setPlainText("检查附件")
+                with mock.patch.object(
+                        page, "_start_chat_worker") as start:
+                    page.send_message()
+                start.assert_called_once()
+                session_id = page._current_session_id
+                message = page._store.messages(session_id)[0]
+                self.assertEqual(message.content, "检查附件")
+                self.assertEqual(
+                    [item["name"] for item in message.attachments],
+                    ["截图.png", "说明.txt", "项目文件夹"],
+                )
+                self.assertTrue(any(
+                    not card.compact
+                    for card in page.findChildren(AttachmentCard)
+                ))
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+            os.remove(image_path)
+            reopened = AIChatPage(temp)
+            try:
+                reopened._current_session_id = session_id
+                reopened._load_current_session()
+                APP.processEvents()
+                cards = [
+                    card for card in reopened.findChildren(AttachmentCard)
+                    if not card.compact
+                ]
+                self.assertEqual(
+                    sorted(card.attachment["name"] for card in cards),
+                    sorted(["截图.png", "说明.txt", "项目文件夹"]),
+                )
+                image_card = next(
+                    card for card in cards
+                    if card.attachment["kind"] == "image")
+                self.assertFalse(image_card._pixmap.isNull())
+                self.assertTrue(image_card.preview_button.isEnabled())
+            finally:
+                reopened.cleanup()
+                reopened.deleteLater()
+                APP.processEvents()
+
+    def test_new_session_clears_composer_draft_and_attachments(self):
+        with tempfile.TemporaryDirectory() as temp:
+            note_path = os.path.join(temp, "draft.txt")
+            Path(note_path).write_text("draft", encoding="utf-8")
+            page = AIChatPage(temp)
+            try:
+                page._input.setPlainText("不应带到新聊天")
+                page._add_files([note_path])
+                self.assertEqual(len(page._attachments), 1)
+
+                page.new_session()
+
+                self.assertEqual(page._input.toPlainText(), "")
+                self.assertEqual(page._attachments, [])
+                self.assertEqual(page._attachment_cards, [])
+                self.assertFalse(page._attachment_scroll.isVisible())
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_switching_sessions_restores_each_composer_draft(self):
+        with tempfile.TemporaryDirectory() as temp:
+            note_path = os.path.join(temp, "draft.txt")
+            Path(note_path).write_text("draft", encoding="utf-8")
+            page = AIChatPage(temp)
+            try:
+                first = page._store.create_session(
+                    "第一会话", project_name=page._project_name)
+                second = page._store.create_session(
+                    "第二会话", project_name=page._project_name)
+                page._current_session_id = first.id
+                page._load_current_session()
+                page._input.setPlainText("第一会话草稿")
+                page._add_files([note_path])
+
+                page.select_session(second.id)
+                self.assertEqual(page._input.toPlainText(), "")
+                self.assertEqual(page._attachments, [])
+                page._input.setPlainText("第二会话草稿")
+
+                page.select_session(first.id)
+                self.assertEqual(
+                    page._input.toPlainText(), "第一会话草稿")
+                self.assertEqual(
+                    [item["name"] for item in page._attachments],
+                    ["draft.txt"],
+                )
+
+                page.new_session()
+                self.assertEqual(page._input.toPlainText(), "")
+                self.assertEqual(page._attachments, [])
+                page.select_session(first.id)
+                self.assertEqual(
+                    page._input.toPlainText(), "第一会话草稿")
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_returning_to_background_download_restores_running_trace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                origin = page._store.create_session(
+                    "下载原会话", project_name=page._project_name)
+                other = page._store.create_session(
+                    "其他会话", project_name=page._project_name)
+                page._store.add_message(
+                    origin.id, "user", "下载文件")
+                page._current_session_id = origin.id
+                page._load_current_session()
+                page._pending_action = ProposedAction(
+                    call_id="call-download",
+                    name="browser_download",
+                    arguments={
+                        "url": "https://example.com/result.zip",
+                    },
+                )
+                page._pending_action_session_id = origin.id
+                page._pending_action_text = "正在直接下载文件"
+                page._pending_action_status = "running"
+                page._pending_action_trace = page._append_tool_trace(
+                    page._pending_action_text)
+                page._set_busy(True, background_action=True)
+
+                page.select_session(other.id)
+                self.assertIsNone(page._pending_action_trace)
+                self.assertEqual(
+                    page.findChildren(ToolTrace), [])
+                self.assertTrue(page._stop_button.isHidden())
+                self.assertFalse(page._send_button.isHidden())
+                self.assertTrue(page._input.isEnabled())
+
+                page.new_session()
+                self.assertNotEqual(
+                    page._current_session_id, origin.id)
+                self.assertIs(
+                    page._pending_action_session_id, origin.id)
+                self.assertTrue(page._stop_button.isHidden())
+                self.assertFalse(page._send_button.isHidden())
+                self.assertTrue(page._input.isEnabled())
+
+                page.select_session(origin.id)
+                traces = page.findChildren(ToolTrace)
+                self.assertEqual(len(traces), 1)
+                self.assertEqual(traces[0].text, "正在直接下载文件")
+                self.assertIs(
+                    page._pending_action_trace, traces[0])
+                self.assertFalse(page._stop_button.isHidden())
+                self.assertEqual(
+                    page._stop_button.text(), "停止下载")
+                self.assertTrue(page._send_button.isHidden())
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_background_download_unlocks_navigation_and_keeps_result_origin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            sidebar = Sidebar()
+            page.busy_changed.connect(sidebar.set_ai_busy)
+            try:
+                page._settings.update({
+                    "ai_provider": "custom",
+                    "ai_base": "https://example.com/v1",
+                    "ai_key": "secret",
+                    "ai_model": "demo",
+                })
+                origin = page._store.create_session(
+                    "下载原会话",
+                    project_name=page._project_name,
+                )
+                page._current_session_id = origin.id
+                page._load_current_session()
+                page._input.setPlainText("原会话草稿")
+
+                page._set_busy(True)
+                self.assertFalse(page._input.isEnabled())
+                self.assertFalse(sidebar._ai_new_button.isEnabled())
+                self.assertFalse(sidebar._ai_project_tree.isEnabled())
+
+                page._set_busy(True, background_action=True)
+                self.assertTrue(page._input.isEnabled())
+                self.assertTrue(page._attach_button.isEnabled())
+                self.assertTrue(sidebar._ai_new_button.isEnabled())
+                self.assertTrue(sidebar._ai_project_tree.isEnabled())
+                self.assertEqual(page._stop_button.text(), "停止下载")
+
+                download_path = os.path.join(temp, "result.zip")
+                Path(download_path).write_bytes(b"zip")
+                page._pending_action = ProposedAction(
+                    call_id="call-download",
+                    name="browser_download",
+                    arguments={
+                        "url": "https://example.com/result.zip",
+                    },
+                )
+                page._pending_action_session_id = origin.id
+                page.new_session()
+                new_session_id = page._current_session_id
+                self.assertNotEqual(new_session_id, origin.id)
+                self.assertEqual(page._input.toPlainText(), "")
+
+                with mock.patch.object(
+                        page, "_start_chat_worker") as start:
+                    page.handle_action_result(
+                        True,
+                        "下载完成：result.zip",
+                        observation={
+                            "download": {
+                                "file_name": "result.zip",
+                                "source_url": (
+                                    "https://example.com/result.zip"),
+                                "save_path": download_path,
+                                "received_bytes": 3,
+                                "completed": True,
+                                "finished": True,
+                            },
+                        },
+                    )
+
+                start.assert_not_called()
+                self.assertFalse(page.has_running_request())
+                self.assertTrue(page._input.isEnabled())
+                origin_messages = page._store.messages(origin.id)
+                self.assertEqual(len(origin_messages), 1)
+                self.assertEqual(
+                    origin_messages[0].role, "assistant")
+                self.assertIn(
+                    "result.zip", origin_messages[0].content)
+                self.assertEqual(
+                    origin_messages[0].attachments[0]["path"],
+                    download_path,
+                )
+                self.assertEqual(
+                    page._store.messages(new_session_id), [])
+            finally:
+                page.cleanup()
+                sidebar.deleteLater()
+                page.deleteLater()
+                APP.processEvents()
 
 
 class AIProfileTests(unittest.TestCase):
@@ -1963,6 +3245,91 @@ class AIProfileTests(unittest.TestCase):
         finally:
             dialog.deleteLater()
             APP.processEvents()
+
+    def test_profile_add_and_delete_emit_immediate_changes(self):
+        dialog = AIChatSettingsDialog({})
+        changes = []
+        dialog.profiles_changed.connect(changes.append)
+        try:
+            dialog._add_profile()
+            self.assertEqual(len(changes), 1)
+            added_active = changes[-1]["ai_active_profile"]
+            self.assertEqual(len(changes[-1]["ai_profiles"]), 2)
+            self.assertEqual(
+                changes[-1]["ai_active_profile"], added_active)
+
+            with mock.patch(
+                    "anhutoolbox.anxiaohu.page.ask_yes_no",
+                    return_value=True):
+                dialog._delete_profile()
+            self.assertEqual(len(changes), 2)
+            self.assertEqual(len(changes[-1]["ai_profiles"]), 1)
+            self.assertNotIn(
+                added_active,
+                {
+                    profile["id"]
+                    for profile in changes[-1]["ai_profiles"]
+                },
+            )
+        finally:
+            dialog.deleteLater()
+            APP.processEvents()
+
+    def test_cancelled_settings_keeps_immediate_profile_removal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            cfg = pet_config.load_config()
+            first = active_profile(cfg)
+            second = new_profile(
+                name="立即删除的配置",
+                provider="custom",
+                base="https://example.org/v1",
+                api_key="immediate-key",
+                model="immediate-model",
+            )
+            cfg["ai_profiles"].append(second)
+            activate_profile(cfg, second["id"])
+            pet_config.save_config(cfg)
+
+            payload = {
+                "ai_profiles": [first],
+                "ai_active_profile": first["id"],
+            }
+
+            class CancelAfterRemovalDialog(QDialog):
+                profiles_changed = Signal(object)
+
+                def __init__(self, _settings, parent=None):
+                    super().__init__(parent)
+
+                def exec(self):
+                    self.profiles_changed.emit(payload)
+                    return QDialog.DialogCode.Rejected
+
+            page = AIChatPage(temp)
+            saved = []
+            page.settings_changed.connect(saved.append)
+            try:
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page."
+                        "AIChatSettingsDialog",
+                        CancelAfterRemovalDialog):
+                    page.open_settings()
+
+                stored = pet_config.load_config()
+                self.assertEqual(
+                    [profile["id"] for profile in stored["ai_profiles"]],
+                    [first["id"]],
+                )
+                self.assertEqual(
+                    stored["ai_active_profile"], first["id"])
+                self.assertEqual(
+                    page._settings["ai_active_profile"], first["id"])
+                self.assertEqual(len(saved), 1)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
 
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI only")
     def test_profiles_persist_and_all_keys_are_encrypted(self):
@@ -2365,6 +3732,19 @@ class AIActionIntegrationTests(unittest.TestCase):
                 browser.execute.assert_called_once_with(
                     "browser_open",
                     {"url": "https://example.com/"},
+                )
+                browser.reset_mock()
+                with mock.patch.object(
+                        window,
+                        "_ensure_ai_browser_controller",
+                        return_value=browser):
+                    window._on_ai_action_requested(
+                        "browser_download",
+                        {"url": "https://example.com/file.zip"},
+                    )
+                browser.execute.assert_called_once_with(
+                    "browser_download",
+                    {"url": "https://example.com/file.zip"},
                 )
                 window._on_ai_action_requested(
                     "start_tcp_server", {

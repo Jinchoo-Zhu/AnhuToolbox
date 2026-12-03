@@ -2,16 +2,19 @@
 """“安小护”通用 AI 聊天页面。"""
 
 import os
+import shutil
 import tempfile
 import copy
 import json
+import base64
 from datetime import datetime
 
 from PySide6.QtCore import (
-    QFileInfo, QPoint, QRectF, QTimer, Qt, QUrl, Signal,
+    QFileInfo, QPoint, QProcess, QRectF, QSize, QTimer, Qt, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QDesktopServices, QFontMetrics, QPainter, QPixmap,
+    QColor, QDesktopServices, QFontMetrics, QIcon, QKeySequence, QPainter,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
@@ -20,6 +23,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit,
     QLayout, QMenu, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox,
+    QToolButton,
     QVBoxLayout, QWidget,
 )
 
@@ -30,6 +34,7 @@ from ..ai_profiles import (
     sync_active_profile_from_settings,
 )
 from ..dialogs import ask_yes_no, get_text, show_warning
+from ..path_actions import reveal_path
 from ..styles import prepare_menu
 from ..ui_tokens import (
     COLOR_BORDER, COLOR_DIVIDER, COLOR_PAGE_BG, COLOR_PRIMARY,
@@ -43,7 +48,7 @@ from .actions import (
 )
 from .attachments import (
     MAX_ATTACHMENTS, MAX_TOTAL_BYTES, AttachmentError,
-    attachment_summary, build_user_content, format_size,
+    attachment_display_items, build_user_content, format_size,
     load_attachment,
 )
 from .client import (
@@ -54,7 +59,8 @@ from .store import AIChatStore
 
 ASSISTANT_NAME = "安小护"
 _MAX_USER_MESSAGE_CHARS = 100_000
-_MAX_AGENT_BROWSER_STEPS = 8
+_MAX_AGENT_BROWSER_STEPS = 16
+_USER_BUBBLE_COMFORTABLE_RATIO = 0.72
 _EFFORT_LABELS = {
     "low": "Low",
     "medium": "Medium",
@@ -150,14 +156,14 @@ QWidget#aiMessageHost {{
     background: {COLOR_SURFACE_SUBTLE};
 }}
 QFrame#aiUserMessage {{
-    background: #EAF4FF;
-    border: 1px solid #C7DFF5;
-    border-radius: 8px;
+    background: #F1F3F4;
+    border: none;
+    border-radius: 16px;
 }}
 QFrame#aiAssistantMessage {{
-    background: {COLOR_SURFACE};
-    border: 1px solid {COLOR_BORDER};
-    border-radius: 8px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
 }}
 QLabel#aiUserRole {{
     color: #0067B8;
@@ -171,7 +177,7 @@ QLabel#aiAssistantRole {{
 }}
 QLabel#aiMessageText {{
     color: {COLOR_TEXT};
-    font-size: 13px;
+    font-size: 14px;
     background: transparent;
 }}
 QPushButton#aiCopyButton {{
@@ -185,6 +191,61 @@ QPushButton#aiCopyButton {{
 QPushButton#aiCopyButton:hover {{
     background: {COLOR_SURFACE_HOVER};
     color: {COLOR_PRIMARY};
+}}
+QFrame#aiToolTrace {{
+    background: transparent;
+    border: none;
+}}
+QLabel#aiToolTraceMark {{
+    color: #5F6368;
+    font-size: 14px;
+    font-weight: 600;
+}}
+QLabel#aiToolTraceText {{
+    color: #5F6368;
+    font-size: 12px;
+    background: transparent;
+}}
+QLabel#aiToolTraceText[status="error"] {{
+    color: #B42318;
+}}
+QLabel#aiToolTraceText[status="done"] {{
+    color: #3C4043;
+}}
+QFrame#aiDownloadCard {{
+    background: transparent;
+    border: none;
+}}
+QPushButton#aiDownloadFileName {{
+    background: transparent;
+    border: none;
+    color: #1A73E8;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 0;
+    text-align: left;
+}}
+QPushButton#aiDownloadFileName:hover {{
+    color: #174EA6;
+    text-decoration: underline;
+}}
+QLabel#aiDownloadFileDetail {{
+    color: #5F6368;
+    font-size: 11px;
+    background: transparent;
+}}
+QPushButton#aiDownloadMore {{
+    background: transparent;
+    border: none;
+    border-radius: 12px;
+    color: #5F6368;
+    min-width: 24px;
+    max-width: 24px;
+    min-height: 24px;
+    max-height: 24px;
+}}
+QPushButton#aiDownloadMore:hover {{
+    background: #E8EAED;
 }}
 QFrame#aiComposerFrame {{
     background: {COLOR_SURFACE};
@@ -260,6 +321,47 @@ QPushButton#aiAttachmentRemove {{
 }}
 QPushButton#aiAttachmentRemove:hover {{
     color: #C42B1C;
+}}
+QToolButton#aiAttachmentPreview {{
+    background: {COLOR_SURFACE};
+    border: 1px solid {COLOR_BORDER};
+    border-radius: 7px;
+    padding: 0;
+}}
+QToolButton#aiAttachmentPreview:hover {{
+    border-color: {COLOR_PRIMARY};
+    background: {COLOR_PRIMARY_SOFT};
+}}
+QFrame#aiMessageAttachment {{
+    background: {COLOR_SURFACE};
+    border: 1px solid {COLOR_BORDER};
+    border-radius: 10px;
+}}
+QWidget#aiMessageAttachmentStrip {{
+    background: transparent;
+}}
+QPushButton#aiAttachmentNameButton {{
+    background: transparent;
+    color: {COLOR_TEXT};
+    border: none;
+    padding: 0;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QPushButton#aiAttachmentNameButton:hover {{
+    color: {COLOR_PRIMARY};
+}}
+QDialog#aiImagePreview {{
+    background: #202124;
+}}
+QLabel#aiImagePreviewImage {{
+    background: transparent;
+}}
+QLabel#aiImagePreviewName {{
+    color: #F1F3F4;
+    padding: 6px 10px;
+    font-size: 12px;
 }}
 QPlainTextEdit#aiComposer {{
     background: {COLOR_SURFACE};
@@ -588,12 +690,63 @@ class EffortPopup(QFrame):
         self.raise_()
 
 
+class MessageTextLabel(QLabel):
+    """消息正文标签；右键可复制所选内容或整条消息。"""
+
+    def contextMenuEvent(self, event):
+        menu = self.build_context_menu(event.globalPos())
+        menu.exec(event.globalPos())
+
+    def build_context_menu(self, global_pos=None):
+        menu = prepare_menu(QMenu(self))
+        copy_action = menu.addAction("复制")
+        copy_action.setShortcut(
+            QKeySequence(QKeySequence.StandardKey.Copy))
+        copy_action.setEnabled(bool(self.text()))
+        copy_action.triggered.connect(self.copy_text)
+
+        if self.selectedText():
+            copy_all_action = menu.addAction("复制全文")
+            copy_all_action.triggered.connect(
+                lambda: QApplication.clipboard().setText(self.text()))
+
+        link = (
+            self.linkAt(self.mapFromGlobal(global_pos))
+            if global_pos is not None else None
+        )
+        if link:
+            copy_link_action = menu.addAction("复制链接地址")
+            copy_link_action.triggered.connect(
+                lambda: QApplication.clipboard().setText(str(link)))
+
+        menu.addSeparator()
+        select_all_action = menu.addAction("全选")
+        select_all_action.setShortcut(
+            QKeySequence(QKeySequence.StandardKey.SelectAll))
+        select_all_action.setEnabled(bool(self.text()))
+        select_all_action.triggered.connect(self.select_all_text)
+        return menu
+
+    def copy_text(self):
+        text = self.selectedText() or self.text()
+        if text:
+            QApplication.clipboard().setText(text)
+
+    def select_all_text(self):
+        if not self.text():
+            return
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        self.setSelection(0, len(self.text()))
+
+
 class MessageBubble(QFrame):
     def __init__(self, role, content, parent=None):
         super().__init__(parent)
         self.role = role
         self._content = str(content or "")
         self._syncing_height = False
+        self._width_limit = 0
+        self._comfortable_width = 0
         assistant = role == "assistant"
         self.setObjectName(
             "aiAssistantMessage" if assistant else "aiUserMessage")
@@ -601,26 +754,25 @@ class MessageBubble(QFrame):
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 9, 12, 10)
-        layout.setSpacing(5)
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
+        if assistant:
+            layout.setContentsMargins(2, 2, 2, 10)
+        else:
+            layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(0)
         self.role_label = QLabel(
             ASSISTANT_NAME if assistant else "你")
         self.role_label.setObjectName(
             "aiAssistantRole" if assistant else "aiUserRole")
-        header.addWidget(self.role_label)
-        header.addStretch(1)
+        self.role_label.hide()
         if assistant:
             self.copy_button = QPushButton("复制")
             self.copy_button.setObjectName("aiCopyButton")
             self.copy_button.setCursor(
                 Qt.CursorShape.PointingHandCursor)
             self.copy_button.clicked.connect(self.copy_content)
-            header.addWidget(self.copy_button)
-        layout.addLayout(header)
+            self.copy_button.hide()
 
-        self.text_label = QLabel()
+        self.text_label = MessageTextLabel()
         self.text_label.setObjectName("aiMessageText")
         self.text_label.setWordWrap(True)
         self.text_label.setTextFormat(
@@ -635,15 +787,20 @@ class MessageBubble(QFrame):
         self.set_content(content)
 
     def _content_width(self):
-        width = self.sizeHint().width()
+        width = max(self.width(), self.minimumWidth())
         limit = self.maximumWidth()
         if 0 < limit < width:
             width = limit
         return max(1, width)
 
-    def fit_width(self, limit):
-        """让长文本使用可用宽度，短消息仍按内容收紧。"""
-        limit = max(1, int(limit))
+    def _apply_width_limit(self):
+        if self._width_limit <= 0:
+            return
+        if self.role == "assistant":
+            self.setMinimumWidth(self._width_limit)
+            self.setMaximumWidth(self._width_limit)
+            self.sync_height()
+            return
         metrics = self.text_label.fontMetrics()
         natural_width = max(
             (metrics.horizontalAdvance(line)
@@ -655,9 +812,22 @@ class MessageBubble(QFrame):
             natural_width + margins.left() + margins.right()
             + self.frameWidth() * 2
         )
-        self.setMaximumWidth(limit)
-        self.setMinimumWidth(min(limit, max(1, target_width)))
+        comfortable = (
+            self._comfortable_width
+            if self._comfortable_width > 0
+            else self._width_limit
+        )
+        target_width = max(
+            1, min(comfortable, target_width))
+        self.setMaximumWidth(self._width_limit)
+        self.setMinimumWidth(target_width)
         self.sync_height()
+
+    def fit_width(self, limit, comfortable_width=0):
+        """让长文本使用可用宽度，短消息仍按内容收紧。"""
+        self._width_limit = max(1, int(limit))
+        self._comfortable_width = max(0, int(comfortable_width))
+        self._apply_width_limit()
 
     def sync_height(self):
         """让气泡最小高度跟随实际内容宽度，避免长消息被布局截断。"""
@@ -680,7 +850,7 @@ class MessageBubble(QFrame):
     def set_content(self, content):
         self._content = str(content or "")
         self.text_label.setText(self._content)
-        self.sync_height()
+        self._apply_width_limit()
 
     @property
     def content(self):
@@ -689,12 +859,10 @@ class MessageBubble(QFrame):
     def append_content(self, text):
         self._content += str(text or "")
         self.text_label.setText(self._content)
-        self.sync_height()
+        self._apply_width_limit()
 
     def set_streaming(self, streaming):
-        if self.role == "assistant":
-            self.role_label.setText(
-                ASSISTANT_NAME + (" · 正在回复" if streaming else ""))
+        self.setProperty("streaming", bool(streaming))
 
     def copy_content(self):
         QApplication.clipboard().setText(self._content)
@@ -710,7 +878,483 @@ class MessageBubble(QFrame):
             QDesktopServices.openUrl(target)
 
 
+def _attachment_pixmap(attachment):
+    item = dict(attachment or {})
+    raw = item.get("data")
+    pixmap = QPixmap()
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        pixmap.loadFromData(bytes(raw))
+        if not pixmap.isNull():
+            return pixmap
+    data_url = str(item.get("data_url") or "")
+    if data_url.startswith("data:image/") and "," in data_url:
+        header, encoded = data_url.split(",", 1)
+        if ";base64" in header.lower():
+            try:
+                pixmap.loadFromData(base64.b64decode(encoded))
+            except (ValueError, TypeError):
+                pixmap = QPixmap()
+            if not pixmap.isNull():
+                return pixmap
+    path = str(item.get("path") or "")
+    if path and os.path.isfile(path):
+        pixmap.load(path)
+    return pixmap
+
+
+def _attachment_detail(attachment):
+    kind = str(attachment.get("kind") or "file")
+    if kind == "folder":
+        entries = max(0, int(attachment.get("entry_count") or 0))
+        source_size = max(0, int(attachment.get("source_size") or 0))
+        detail = "文件夹 · {} 项".format(entries)
+        if source_size:
+            detail += " · " + format_size(source_size)
+        return detail
+    label = "图片" if kind == "image" else "文本文件"
+    return "{} · {}".format(
+        label, format_size(attachment.get("size", 0)))
+
+
+class ImagePreviewDialog(QDialog):
+    """显示附件大图，并在首次打开时缩放到屏幕可用区域。"""
+
+    def __init__(self, name, pixmap, parent=None):
+        super().__init__(parent)
+        self.setObjectName("aiImagePreview")
+        self.setWindowTitle(str(name or "图片预览"))
+        self._source_pixmap = QPixmap(pixmap)
+        screen = self.screen() or QApplication.primaryScreen()
+        available = (
+            screen.availableGeometry()
+            if screen is not None else None)
+        max_width = 1200 if available is None else max(
+            360, available.width() - 80)
+        max_height = 820 if available is None else max(
+            240, available.height() - 120)
+        shown = self._source_pixmap.scaled(
+            max_width,
+            max_height,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.image_label = QLabel()
+        self.image_label.setObjectName("aiImagePreviewImage")
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.setPixmap(shown)
+        layout.addWidget(self.image_label)
+        self.name_label = QLabel(str(name or ""))
+        self.name_label.setObjectName("aiImagePreviewName")
+        self.name_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.name_label)
+        self.resize(
+            max(420, shown.width()),
+            max(280, shown.height() + self.name_label.sizeHint().height()),
+        )
+
+
+class AttachmentCard(QFrame):
+    """发送前后复用的附件卡，点击图片预览，文件或文件夹交给系统打开。"""
+
+    remove_requested = Signal()
+
+    def __init__(
+            self, attachment, compact=False, removable=False, parent=None):
+        super().__init__(parent)
+        self.attachment = dict(attachment or {})
+        self.compact = bool(compact)
+        self._preview_dialog = None
+        self.setObjectName(
+            "aiAttachmentChip"
+            if self.compact else "aiMessageAttachment")
+        self.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(
+            self._show_context_menu)
+        self._pixmap = _attachment_pixmap(self.attachment)
+        if self.compact:
+            self._build_compact(removable)
+        else:
+            self._build_message_card()
+
+    def _build_preview_button(self, size):
+        button = QToolButton(self)
+        button.setObjectName("aiAttachmentPreview")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setToolTip("查看图片" if self.attachment.get("kind") == "image"
+                          else "打开附件")
+        button.setFixedSize(size, size)
+        if not self._pixmap.isNull():
+            inner = max(24, size - 6)
+            shown = self._pixmap.scaled(
+                inner,
+                inner,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            button.setIcon(QIcon(shown))
+            button.setIconSize(shown.size())
+        else:
+            icon = QFileIconProvider().icon(
+                QFileInfo(self.attachment.get("path") or ""))
+            if not icon.isNull():
+                button.setIcon(icon)
+                button.setIconSize(
+                    self._preview_icon_size(size))
+        button.clicked.connect(self.open_attachment)
+        return button
+
+    @staticmethod
+    def _preview_icon_size(size):
+        inner = max(20, min(32, size - 12))
+        return QSize(inner, inner)
+
+    def _build_compact(self, removable):
+        self.setFixedHeight(52)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 3, 4, 3)
+        layout.setSpacing(7)
+        self.preview_button = self._build_preview_button(38)
+        layout.addWidget(self.preview_button)
+        text_layout = QVBoxLayout()
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(1)
+        self.name_button = QPushButton(
+            QFontMetrics(self.font()).elidedText(
+                self.attachment.get("name") or "未命名附件",
+                Qt.TextElideMode.ElideMiddle,
+                150,
+            ))
+        self.name_button.setObjectName("aiAttachmentNameButton")
+        self.name_button.setFixedWidth(150)
+        self.name_button.setToolTip(
+            self.attachment.get("path")
+            or self.attachment.get("name")
+            or "")
+        self.name_button.setCursor(
+            Qt.CursorShape.PointingHandCursor)
+        self.name_button.clicked.connect(self.open_attachment)
+        text_layout.addWidget(self.name_button)
+        detail_label = QLabel(_attachment_detail(self.attachment))
+        detail_label.setObjectName("aiAttachmentType")
+        text_layout.addWidget(detail_label)
+        layout.addLayout(text_layout)
+        if removable:
+            remove = QPushButton("×")
+            remove.setObjectName("aiAttachmentRemove")
+            remove.setCursor(
+                Qt.CursorShape.PointingHandCursor)
+            remove.clicked.connect(
+                lambda _checked=False: self.remove_requested.emit())
+            layout.addWidget(remove)
+
+    def _build_message_card(self):
+        self.setMinimumWidth(260)
+        self.setMaximumWidth(380)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(7)
+        if self.attachment.get("kind") == "image" and not self._pixmap.isNull():
+            self.preview_button = self._build_preview_button(320)
+            self.preview_button.setFixedHeight(180)
+            self.preview_button.setMinimumWidth(240)
+            self.preview_button.setMaximumWidth(360)
+            outer.addWidget(self.preview_button)
+            detail_row = QHBoxLayout()
+            detail_row.setContentsMargins(2, 0, 2, 0)
+            detail_row.setSpacing(8)
+        else:
+            detail_row = QHBoxLayout()
+            detail_row.setContentsMargins(2, 1, 2, 1)
+            detail_row.setSpacing(9)
+            self.preview_button = self._build_preview_button(42)
+            detail_row.addWidget(self.preview_button)
+        text_layout = QVBoxLayout()
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(1)
+        self.name_button = QPushButton(
+            self.attachment.get("name") or "未命名附件")
+        self.name_button.setObjectName("aiAttachmentNameButton")
+        self.name_button.setToolTip(
+            self.attachment.get("path")
+            or self.attachment.get("name")
+            or "")
+        self.name_button.setCursor(
+            Qt.CursorShape.PointingHandCursor)
+        self.name_button.clicked.connect(self.open_attachment)
+        text_layout.addWidget(
+            self.name_button, 0, Qt.AlignmentFlag.AlignLeft)
+        detail_label = QLabel(_attachment_detail(self.attachment))
+        detail_label.setObjectName("aiAttachmentType")
+        text_layout.addWidget(detail_label)
+        detail_row.addLayout(text_layout, 1)
+        outer.addLayout(detail_row)
+
+    def _path_exists(self):
+        path = str(self.attachment.get("path") or "")
+        return bool(path and (
+            os.path.isfile(path) or os.path.isdir(path)))
+
+    def _show_image(self):
+        if self._pixmap.isNull():
+            return False
+        dialog = ImagePreviewDialog(
+            self.attachment.get("name") or "图片预览",
+            self._pixmap,
+            self,
+        )
+        self._preview_dialog = dialog
+        dialog.exec()
+        return True
+
+    def open_attachment(self):
+        kind = str(self.attachment.get("kind") or "file")
+        if kind == "image" and self._show_image():
+            return True
+        path = str(self.attachment.get("path") or "")
+        if path and (
+            os.path.isfile(path) or os.path.isdir(path)
+        ):
+            return QDesktopServices.openUrl(
+                QUrl.fromLocalFile(path))
+        show_warning(
+            self,
+            "附件不可用",
+            "附件路径已不存在，无法打开。",
+        )
+        return False
+
+    def _copy_path(self):
+        path = str(self.attachment.get("path") or "")
+        if path:
+            QApplication.clipboard().setText(path)
+
+    def _reveal(self):
+        path = str(self.attachment.get("path") or "")
+        if path:
+            reveal_path(path)
+
+    def _show_context_menu(self, position=None):
+        path = str(self.attachment.get("path") or "")
+        menu = QMenu(self)
+        if (
+            self.attachment.get("kind") == "image"
+            and not self._pixmap.isNull()
+        ):
+            preview_action = menu.addAction("查看图片")
+            preview_action.triggered.connect(self.open_attachment)
+            menu.addSeparator()
+        open_action = menu.addAction(
+            "打开文件夹"
+            if self.attachment.get("kind") == "folder"
+            else "打开")
+        open_action.setEnabled(self._path_exists())
+        reveal_action = menu.addAction("在资源管理器中显示")
+        reveal_action.setEnabled(bool(path))
+        copy_path_action = menu.addAction("复制路径")
+        copy_path_action.setEnabled(bool(path))
+        open_action.triggered.connect(self.open_attachment)
+        reveal_action.triggered.connect(self._reveal)
+        copy_path_action.triggered.connect(self._copy_path)
+        prepare_menu(menu)
+        point = (
+            position if position is not None
+            else self.rect().center())
+        menu.exec(self.mapToGlobal(point))
+
+
+class ToolTrace(QFrame):
+    """类似 Codex 的轻量工具执行行，不占聊天气泡。"""
+
+    def __init__(self, text, parent=None):
+        super().__init__(parent)
+        self.setObjectName("aiToolTrace")
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 1, 2, 1)
+        layout.setSpacing(7)
+        self.mark_label = QLabel("›")
+        self.mark_label.setObjectName("aiToolTraceMark")
+        self.mark_label.setFixedWidth(10)
+        layout.addWidget(
+            self.mark_label, 0, Qt.AlignmentFlag.AlignTop)
+        self.text_label = QLabel(str(text or ""))
+        self.text_label.setObjectName("aiToolTraceText")
+        self.text_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.text_label.setProperty("status", "running")
+        self.text_label.setWordWrap(True)
+        self.text_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.text_label, 1)
+
+    def set_text(self, text, status="running"):
+        self.text_label.setText(str(text or ""))
+        self.text_label.setProperty("status", str(status or "running"))
+        self.text_label.style().unpolish(self.text_label)
+        self.text_label.style().polish(self.text_label)
+
+    @property
+    def text(self):
+        return self.text_label.text()
+
+
+class DownloadResultCard(QFrame):
+    """对话中的下载结果卡片，提供与桌面文件相近的操作。"""
+
+    def __init__(self, info, parent=None):
+        super().__init__(parent)
+        self._info = dict(info or {})
+        self._save_path = str(self._info.get("save_path") or "")
+        self._source_url = str(self._info.get("source_url") or "")
+        self.setObjectName("aiDownloadCard")
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(320)
+        self.setMaximumWidth(760)
+        self.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(
+            self._show_context_menu)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 12, 8)
+        layout.setSpacing(10)
+        icon_label = QLabel()
+        icon_label.setObjectName("aiDownloadFileIcon")
+        icon = QFileIconProvider().icon(QFileInfo(self._save_path))
+        icon_label.setPixmap(icon.pixmap(32, 32))
+        icon_label.setFixedSize(36, 36)
+        layout.addWidget(icon_label)
+
+        text_layout = QVBoxLayout()
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(2)
+        self.name_button = QPushButton(
+            str(self._info.get("file_name") or "下载文件"))
+        self.name_button.setObjectName("aiDownloadFileName")
+        self.name_button.setCursor(
+            Qt.CursorShape.PointingHandCursor)
+        self.name_button.setToolTip("打开下载文件")
+        self.name_button.clicked.connect(self.open_file)
+        text_layout.addWidget(
+            self.name_button, 0, Qt.AlignmentFlag.AlignLeft)
+        size = int(self._info.get("received_bytes") or 0)
+        detail = format_size(size) if size > 0 else "下载完成"
+        detail_label = QLabel(
+            "{} · {}".format(detail, self._save_path))
+        detail_label.setObjectName("aiDownloadFileDetail")
+        detail_label.setWordWrap(True)
+        detail_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        text_layout.addWidget(detail_label)
+        layout.addLayout(text_layout, 1)
+        more_button = QPushButton("⋯")
+        more_button.setObjectName("aiDownloadMore")
+        more_button.setToolTip("文件操作")
+        more_button.clicked.connect(
+            lambda _checked=False:
+            self._show_context_menu(
+                more_button.mapTo(
+                    self, more_button.rect().center())))
+        layout.addWidget(more_button)
+
+    def _path_exists(self):
+        return bool(self._save_path and os.path.isfile(self._save_path))
+
+    def open_file(self):
+        if self._path_exists():
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(self._save_path))
+
+    def _open_with(self):
+        if os.name != "nt" or not self._path_exists():
+            return
+        QProcess.startDetached(
+            "rundll32.exe",
+            ["shell32.dll,OpenAs_RunDLL", self._save_path],
+        )
+
+    def _save_as(self):
+        if not self._path_exists():
+            return
+        target, _selected = QFileDialog.getSaveFileName(
+            self,
+            "另存为",
+            os.path.join(
+                os.path.expanduser("~"),
+                os.path.basename(self._save_path)),
+        )
+        if not target:
+            return
+        try:
+            shutil.copy2(self._save_path, target)
+        except OSError as exc:
+            show_warning(self, "另存失败", str(exc))
+
+    def _copy_path(self):
+        if self._save_path:
+            QApplication.clipboard().setText(self._save_path)
+
+    def _copy_file_text(self):
+        if not self._path_exists():
+            return
+        try:
+            if os.path.getsize(self._save_path) > 1024 * 1024:
+                raise ValueError("文件超过 1 MB，不能作为文本复制。")
+            with open(
+                    self._save_path, "r",
+                    encoding="utf-8") as handle:
+                QApplication.clipboard().setText(handle.read())
+        except (OSError, UnicodeError, ValueError) as exc:
+            show_warning(self, "无法复制文件内容", str(exc))
+
+    def _reveal(self):
+        if self._save_path:
+            reveal_path(self._save_path)
+
+    def _show_context_menu(self, position=None):
+        menu = QMenu(self)
+        open_action = menu.addAction("打开文件")
+        open_action.setEnabled(self._path_exists())
+        open_with_action = menu.addAction("在默认应用中打开")
+        open_with_action.setEnabled(self._path_exists())
+        open_as_action = menu.addAction("打开方式…")
+        open_as_action.setEnabled(
+            os.name == "nt" and self._path_exists())
+        menu.addSeparator()
+        save_as_action = menu.addAction("另存为…")
+        save_as_action.setEnabled(self._path_exists())
+        copy_path_action = menu.addAction("复制路径")
+        copy_path_action.setEnabled(bool(self._save_path))
+        copy_text_action = menu.addAction("复制文件内容")
+        copy_text_action.setEnabled(self._path_exists())
+        menu.addSeparator()
+        reveal_action = menu.addAction("在资源管理器中打开")
+        reveal_action.setEnabled(bool(self._save_path))
+        open_action.triggered.connect(self.open_file)
+        open_with_action.triggered.connect(self.open_file)
+        open_as_action.triggered.connect(self._open_with)
+        save_as_action.triggered.connect(self._save_as)
+        copy_path_action.triggered.connect(self._copy_path)
+        copy_text_action.triggered.connect(self._copy_file_text)
+        reveal_action.triggered.connect(self._reveal)
+        prepare_menu(menu)
+        point = (
+            position if position is not None
+            else self.rect().center())
+        menu.exec(self.mapToGlobal(point))
+
+
 class AIChatSettingsDialog(QDialog):
+    profiles_changed = Signal(object)
+
     def __init__(self, settings, parent=None):
         super().__init__(parent)
         self.setWindowTitle("安小护 · 模型设置")
@@ -1182,6 +1826,7 @@ class AIChatSettingsDialog(QDialog):
         self._active_profile_id = profile["id"]
         self._refresh_profile_combo(profile["id"])
         self._load_profile_fields(profile)
+        self._emit_profiles_changed()
         self.profile_name.setFocus()
         self.profile_name.selectAll()
 
@@ -1208,6 +1853,13 @@ class AIChatSettingsDialog(QDialog):
         self._active_profile_id = profile["id"]
         self._refresh_profile_combo(profile["id"])
         self._load_profile_fields(profile)
+        self._emit_profiles_changed()
+
+    def _emit_profiles_changed(self):
+        self.profiles_changed.emit({
+            "ai_profiles": copy.deepcopy(self._profiles),
+            "ai_active_profile": self._editing_profile_id,
+        })
 
     def _apply_provider_defaults(self, _index=None):
         if self._loading:
@@ -1355,23 +2007,30 @@ class AIChatPage(QWidget):
         self._settings = pet_config.load_config()
         self._store = AIChatStore(
             os.path.join(self._data_dir, "ai_chat.db"))
-        self._project_name = self._store.ensure_project("默认项目")
-        self._store.assign_unassigned_project(self._project_name)
+        self._project_name = self._store.bootstrap_project("默认项目")
+        if self._project_name:
+            self._store.assign_unassigned_project(self._project_name)
         self._current_session_id = None
         self._worker = None
         self._closing = False
         self._assistant_bubble = None
         self._message_widgets = []
         self._busy = False
+        self._background_action = False
         self._updating_runtime_controls = False
         self._pending_chunks = ""
         self._pending_tool_calls = []
         self._pending_action = None
+        self._pending_action_trace = None
+        self._pending_action_session_id = None
+        self._pending_action_text = ""
+        self._pending_action_status = "running"
         self._cancel_pending_action = False
         self._agent_steps = 0
         self._agent_history = []
         self._last_browser_observation = None
         self._attachments = []
+        self._session_drafts = {}
         self._action_catalog = {"categories": [], "tools": []}
         self._background_model_worker = None
         self._startup_model_profile_id = ""
@@ -1927,68 +2586,14 @@ class AIChatPage(QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
-        icon_provider = QFileIconProvider()
+        self._attachment_cards = []
         for index, attachment in enumerate(self._attachments):
-            chip = QFrame()
-            chip.setObjectName("aiAttachmentChip")
-            chip.setFixedHeight(52)
-            chip_lo = QHBoxLayout(chip)
-            chip_lo.setContentsMargins(6, 3, 4, 3)
-            chip_lo.setSpacing(7)
-
-            preview = QLabel()
-            preview.setObjectName("aiAttachmentThumb")
-            preview.setFixedSize(38, 38)
-            preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            if attachment.get("kind") == "image":
-                pixmap = QPixmap()
-                pixmap.loadFromData(attachment.get("data") or b"")
-                if not pixmap.isNull():
-                    preview.setPixmap(pixmap.scaled(
-                        38,
-                        38,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    ))
-            else:
-                icon = icon_provider.icon(
-                    QFileInfo(attachment.get("path") or ""))
-                if not icon.isNull():
-                    preview.setPixmap(icon.pixmap(20, 20))
-            chip_lo.addWidget(preview)
-
-            text_col = QVBoxLayout()
-            text_col.setContentsMargins(0, 0, 0, 0)
-            text_col.setSpacing(1)
-            label = QLabel()
-            label.setObjectName("aiAttachmentName")
-            label.setToolTip(attachment["path"])
-            label.setText(QFontMetrics(label.font()).elidedText(
-                attachment["name"], Qt.TextElideMode.ElideMiddle, 150))
-            text_col.addWidget(label)
-            kind_text = {
-                "image": "图片",
-                "folder": "文件夹",
-                "text": "文本文件",
-            }.get(attachment.get("kind"), "文件")
-            if attachment.get("kind") == "folder":
-                kind_text = "文件夹 · {} 项".format(
-                    attachment.get("entry_count", 0))
-            else:
-                kind_text += " · " + format_size(
-                    attachment.get("size", 0))
-            type_label = QLabel(kind_text)
-            type_label.setObjectName("aiAttachmentType")
-            text_col.addWidget(type_label)
-            chip_lo.addLayout(text_col)
-
-            remove = QPushButton("×")
-            remove.setObjectName("aiAttachmentRemove")
-            remove.setCursor(Qt.CursorShape.PointingHandCursor)
-            remove.clicked.connect(
+            chip = AttachmentCard(
+                attachment, compact=True, removable=True)
+            chip.remove_requested.connect(
                 lambda checked=False, i=index: self._remove_attachment(i))
-            chip_lo.addWidget(remove)
             self._attachment_layout.addWidget(chip)
+            self._attachment_cards.append(chip)
         self._attachment_layout.addStretch(1)
         self._attachment_scroll.setVisible(bool(self._attachments))
 
@@ -2056,19 +2661,22 @@ class AIChatPage(QWidget):
         project_name = str(project_name or "")
         if project_name == self._project_name:
             return
-        if project_name not in self._store.projects():
+        if project_name and project_name not in self._store.projects():
             return
-        if self._worker is not None:
+        if self._worker is not None and not self._background_action:
             self.stop_generation()
+        self._save_composer_draft()
         self._project_name = project_name
         self._current_session_id = None
         self._reload_sessions()
+        self._restore_composer_draft()
+        self._refresh_current_session_activity()
 
     def new_project(self):
         name, ok = get_text(
             self,
             "新建安小护项目",
-            "请输入项目名称（与通信项目无关）",
+            "请输入项目名称",
             text="新项目",
         )
         if not ok or not str(name or "").strip():
@@ -2076,9 +2684,12 @@ class AIChatPage(QWidget):
         actual = self._store.create_project(str(name).strip())
         if not actual:
             return
+        self._save_composer_draft()
         self._project_name = actual
         self._current_session_id = None
         self._reload_sessions()
+        self._restore_composer_draft()
+        self._refresh_current_session_activity()
 
     def rename_project(self, project_name):
         project_name = str(project_name or "")
@@ -2106,6 +2717,17 @@ class AIChatPage(QWidget):
         if not project_name or self._busy:
             return
         sessions = self._store.sessions(project_name)
+        if any(
+            self._pending_action_session_id == session.id
+            for session in sessions
+        ):
+            show_warning(
+                self,
+                "项目正在执行任务",
+                "该项目中有会话正在下载文件。"
+                "请等待下载完成或切回该会话停止下载后再移除项目。",
+            )
+            return
         if not ask_yes_no(
             self,
             "移除安小护项目",
@@ -2115,25 +2737,33 @@ class AIChatPage(QWidget):
             danger=True,
         ):
             return
+        self._save_composer_draft()
+        removed_session_ids = {
+            session.id for session in sessions
+        }
         self._store.delete_project(project_name)
+        for session_id in removed_session_ids:
+            self._session_drafts.pop(session_id, None)
         if self._project_name == project_name:
             projects = self._store.projects()
-            self._project_name = (
-                projects[0] if projects
-                else self._store.ensure_project("默认项目")
-            )
+            self._project_name = projects[0] if projects else ""
         self._current_session_id = None
         self._reload_sessions()
+        self._restore_composer_draft()
+        self._refresh_current_session_activity()
 
     def select_session(self, session_id):
-        if self._busy or not session_id:
+        if (self._busy and not self._background_action) or not session_id:
             return
         if session_id == self._current_session_id:
             return
         if self._store.session(session_id) is None:
             return
+        self._save_composer_draft()
         self._current_session_id = session_id
         self._load_current_session()
+        self._restore_composer_draft()
+        self._refresh_current_session_activity()
         self.sessions_updated.emit(
             [
                 (session.id, session.title)
@@ -2154,6 +2784,7 @@ class AIChatPage(QWidget):
 
     def _clear_messages(self):
         self._assistant_bubble = None
+        self._pending_action_trace = None
         while self._message_layout.count():
             item = self._message_layout.takeAt(0)
             widget = item.widget()
@@ -2186,15 +2817,33 @@ class AIChatPage(QWidget):
             self._message_layout.addWidget(
                 prompt, 0, Qt.AlignmentFlag.AlignHCenter)
             self._message_layout.addStretch(1)
+            self._restore_pending_action_trace()
             return
         for message in messages:
+            if message.role == "user" or message.attachments:
+                alignment = (
+                    Qt.AlignmentFlag.AlignRight
+                    if message.role == "user"
+                    else Qt.AlignmentFlag.AlignLeft
+                )
+                self._append_attachment_strip(
+                    attachment_display_items(
+                        message.attachments,
+                        message.request_content,
+                    ),
+                    alignment,
+                )
             self._append_bubble(message.role, message.content)
         self._message_layout.addStretch(1)
+        self._restore_pending_action_trace()
         self._scroll_to_bottom(force=True)
 
     def _append_bubble(self, role, content):
         bubble = MessageBubble(role, content)
-        bubble.fit_width(self._bubble_width_limit())
+        bubble.fit_width(
+            self._bubble_width_limit(),
+            self._comfortable_bubble_width(role),
+        )
         alignment = (
             Qt.AlignmentFlag.AlignRight
             if role == "user"
@@ -2219,15 +2868,98 @@ class AIChatPage(QWidget):
         self._message_widgets.append(bubble)
         return bubble
 
+    def _insert_chat_widget(self, widget, alignment=None):
+        if self._message_layout.count() > 0:
+            last = self._message_layout.itemAt(
+                self._message_layout.count() - 1)
+            if last is not None and last.spacerItem() is not None:
+                index = self._message_layout.count() - 1
+                if alignment is None:
+                    self._message_layout.insertWidget(index, widget)
+                else:
+                    self._message_layout.insertWidget(
+                        index, widget, 0, alignment)
+                return
+        if alignment is None:
+            self._message_layout.addWidget(widget)
+        else:
+            self._message_layout.addWidget(
+                widget, 0, alignment)
+
+    def _append_tool_trace(self, text, status="running"):
+        trace = ToolTrace(text)
+        trace.set_text(text, status)
+        self._insert_chat_widget(trace)
+        self._ensure_trailing_stretch()
+        self._scroll_to_bottom(force=True)
+        return trace
+
+    def _restore_pending_action_trace(self):
+        action = self._pending_action
+        if (
+            action is None
+            or not self._current_session_id
+            or self._pending_action_session_id
+            != self._current_session_id
+        ):
+            return None
+        text = (
+            self._pending_action_text
+            or self._tool_running_text(action)
+        )
+        status = self._pending_action_status or "running"
+        self._pending_action_trace = self._append_tool_trace(
+            text, status)
+        return self._pending_action_trace
+
+    def _append_download_card(self, info):
+        card = DownloadResultCard(info)
+        self._insert_chat_widget(card)
+        self._ensure_trailing_stretch()
+        self._scroll_to_bottom(force=True)
+        return card
+
+    def _append_attachment_strip(
+            self, attachments, alignment=Qt.AlignmentFlag.AlignRight):
+        items = [
+            item for item in list(attachments or [])
+            if isinstance(item, dict)
+        ]
+        if not items:
+            return None
+        strip = QWidget()
+        strip.setObjectName("aiMessageAttachmentStrip")
+        strip.setMaximumWidth(390)
+        layout = QVBoxLayout(strip)
+        layout.setContentsMargins(0, 0, 0, 4)
+        layout.setSpacing(6)
+        for item in items:
+            card = AttachmentCard(item)
+            layout.addWidget(card)
+        self._insert_chat_widget(strip, alignment)
+        return strip
+
     def _bubble_width_limit(self):
         viewport = self._message_scroll.viewport().width()
-        return max(360, int(max(0, viewport) * 0.74))
+        return max(360, int(max(0, viewport) * 0.86))
+
+    def _comfortable_bubble_width(self, role):
+        if role == "assistant":
+            return self._bubble_width_limit()
+        viewport = self._message_scroll.viewport().width()
+        return max(
+            280,
+            int(max(0, viewport) * _USER_BUBBLE_COMFORTABLE_RATIO),
+        )
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         width = self._bubble_width_limit()
         for bubble in self._message_widgets:
-            bubble.fit_width(width)
+            bubble.fit_width(
+                width,
+                self._comfortable_bubble_width(bubble.role),
+            )
 
     def _ensure_trailing_stretch(self):
         if self._message_layout.count() == 0:
@@ -2248,12 +2980,49 @@ class AIChatPage(QWidget):
         QTimer.singleShot(0, scroll)
 
     def new_session(self):
-        if self._busy:
+        if self._busy and not self._background_action:
             return
+        self._save_composer_draft()
         session = self._store.create_session(
             project_name=self._project_name)
         self._reload_sessions(session.id)
+        self._restore_composer_draft(session.id)
+        self._refresh_current_session_activity()
         self._input.setFocus()
+
+    def _reset_composer(self):
+        self._input.clear()
+        self._attachments = []
+        self._refresh_attachments()
+        self._sync_send_enabled()
+
+    def _save_composer_draft(self, session_id=None):
+        session_id = str(
+            session_id or self._current_session_id or "")
+        if not session_id:
+            return
+        text = self._input.toPlainText()
+        attachments = copy.deepcopy(self._attachments)
+        if text or attachments:
+            self._session_drafts[session_id] = {
+                "text": text,
+                "attachments": attachments,
+            }
+        else:
+            self._session_drafts.pop(session_id, None)
+
+    def _restore_composer_draft(self, session_id=None):
+        session_id = str(
+            session_id or self._current_session_id or "")
+        draft = self._session_drafts.get(session_id) or {}
+        if not draft:
+            self._reset_composer()
+            return
+        self._input.setPlainText(str(draft.get("text") or ""))
+        self._attachments = copy.deepcopy(
+            draft.get("attachments") or [])
+        self._refresh_attachments()
+        self._sync_send_enabled()
 
     def delete_current_session(self):
         self.delete_session(self._current_session_id)
@@ -2264,16 +3033,27 @@ class AIChatPage(QWidget):
             if session_id else None)
         if session is None or self._busy:
             return
+        if self._pending_action_session_id == session.id:
+            show_warning(
+                self,
+                "会话正在执行任务",
+                "请等待下载完成或切回该会话停止下载后再删除。",
+            )
+            return
         if not ask_yes_no(
                 self, "删除对话",
                 "确定删除对话「{}」吗？此操作无法恢复。".format(
                     session.title),
                 confirm_text="删除", danger=True):
             return
+        was_current = self._current_session_id == session.id
         self._store.delete_session(session.id)
+        self._session_drafts.pop(session.id, None)
         if self._current_session_id == session.id:
             self._current_session_id = None
         self._reload_sessions()
+        if was_current:
+            self._restore_composer_draft()
 
     def rename_session(self, session_id):
         if self._busy:
@@ -2289,10 +3069,12 @@ class AIChatPage(QWidget):
         self._reload_sessions(session.id, reload_current=True)
 
     def open_settings(self):
-        if self._busy:
+        if self._busy and not self._background_action:
             return
         self._settings = pet_config.load_config()
         dialog = AIChatSettingsDialog(self._settings, self)
+        dialog.profiles_changed.connect(
+            self._apply_immediate_profile_change)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         self._settings.update(dialog.values())
@@ -2300,6 +3082,23 @@ class AIChatPage(QWidget):
         self._settings = pet_config.load_config()
         self._refresh_runtime_selectors()
         self._update_model_status("配置已保存")
+        self.settings_changed.emit(dict(self._settings))
+
+    def _apply_immediate_profile_change(self, payload):
+        if not isinstance(payload, dict):
+            return
+        profiles = payload.get("ai_profiles")
+        if not isinstance(profiles, list):
+            return
+        settings = pet_config.load_config()
+        settings["ai_profiles"] = copy.deepcopy(profiles)
+        settings["ai_active_profile"] = str(
+            payload.get("ai_active_profile") or "")
+        normalize_profiles(settings)
+        pet_config.save_config(settings)
+        self._settings = pet_config.load_config()
+        self._refresh_runtime_selectors()
+        self._update_model_status("模型配置已更新")
         self.settings_changed.emit(dict(self._settings))
 
     def _ensure_session(self):
@@ -2339,26 +3138,27 @@ class AIChatPage(QWidget):
             title = title_source.splitlines()[0].strip()[:24] or "新对话"
             self._store.rename_session(session.id, title)
 
-        summary = attachment_summary(attachments)
         display_text = text or "请查看附件。"
-        stored_text = display_text
-        if summary:
-            stored_text += "\n\n" + summary
         request_content = None
         if attachments:
             request_content = build_user_content(display_text, attachments)
+        display_attachments = attachment_display_items(
+            attachments, request_content)
         self._store.add_message(
             session.id,
             "user",
-            stored_text,
+            display_text,
             request_content=request_content,
+            attachments=display_attachments,
         )
         self._input.clear()
         self._attachments = []
         self._refresh_attachments()
+        self._session_drafts.pop(session.id, None)
         if first_message:
             self._clear_messages()
-        self._append_bubble("user", stored_text)
+        self._append_attachment_strip(display_attachments)
+        self._append_bubble("user", display_text)
         self._assistant_bubble = self._append_bubble("assistant", "")
         self._assistant_bubble.set_streaming(True)
         self._ensure_trailing_stretch()
@@ -2367,8 +3167,15 @@ class AIChatPage(QWidget):
         self._set_busy(True)
         self._reload_sessions(session.id)
         self._pending_tool_calls = []
-        self._pending_action = None
-        self._cancel_pending_action = False
+        pending_action_elsewhere = bool(
+            self._pending_action is not None
+            and self._pending_action_session_id
+            and self._pending_action_session_id != session.id
+        )
+        if not pending_action_elsewhere:
+            self._pending_action = None
+            self._pending_action_trace = None
+            self._cancel_pending_action = False
         self._agent_steps = 0
         self._last_browser_observation = None
 
@@ -2413,23 +3220,49 @@ class AIChatPage(QWidget):
         self._pending_tool_calls = []
         worker.start()
 
-    def _set_busy(self, busy):
+    def _set_busy(self, busy, background_action=False):
         self._busy = bool(busy)
-        self.busy_changed.emit(self._busy)
-        self._input.setEnabled(not busy)
-        self._input.setAcceptDrops(not busy)
-        self._attach_button.setEnabled(not busy)
-        self._model_selector.setEnabled(not busy)
+        self._background_action = bool(
+            self._busy and background_action)
+        interactive = not self._busy or self._background_action
+        self.busy_changed.emit(
+            self._busy and not self._background_action)
+        self._input.setEnabled(interactive)
+        self._input.setAcceptDrops(interactive)
+        self._attach_button.setEnabled(interactive)
+        self._model_selector.setEnabled(interactive)
         config = AIChatConfig.from_settings(self._settings)
         self._effort_button.setEnabled(
-            not busy and config.reasoning_enabled)
-        self._stop_button.setText("停止生成")
+            interactive and config.reasoning_enabled)
+        self._stop_button.setText(
+            "停止下载" if self._background_action else "停止生成")
         self._stop_button.setEnabled(True)
-        self._stop_button.setVisible(busy)
-        self._send_button.setVisible(not busy)
+        self._stop_button.setVisible(self._busy)
+        self._send_button.setVisible(not self._busy)
         self._sync_send_enabled()
-        if not busy:
+        if not self._busy:
             self._input.setFocus()
+
+    def _refresh_current_session_activity(self):
+        """只显示当前会话自己的生成或下载状态。"""
+        action = self._pending_action
+        action_session = (
+            self._pending_action_session_id
+            or self._current_session_id
+        )
+        action_here = bool(
+            action is not None
+            and action_session == self._current_session_id
+        )
+        if action_here:
+            self._set_busy(
+                True,
+                background_action=action.name == "browser_download",
+            )
+        elif self._worker is not None:
+            self._set_busy(True)
+        else:
+            self._set_busy(False)
 
     def _on_chunk(self, text):
         if self._closing:
@@ -2458,6 +3291,8 @@ class AIChatPage(QWidget):
         if self._assistant_bubble is not None:
             self._assistant_bubble.set_content(text)
             self._assistant_bubble.set_streaming(False)
+            if not str(text or "").strip() and self._pending_tool_calls:
+                self._assistant_bubble.hide()
         if self._current_session_id:
             if text:
                 self._store.add_message(
@@ -2525,59 +3360,105 @@ class AIChatPage(QWidget):
             self._assistant_bubble is not None
             and not self._assistant_bubble.content.strip()
         ):
-            self._assistant_bubble.set_content(
-                "安小护准备执行操作，等待确认…")
+            self._assistant_bubble.hide()
         try:
             actions = parse_tool_calls(calls)
         except ActionValidationError as exc:
-            self._add_ai_notice(
-                "操作未执行：{}".format(exc))
+            self._append_tool_trace(
+                "操作未执行：{}".format(exc), "error")
             return
         if not actions:
             return
         if len(actions) > 1:
-            self._add_ai_notice(
-                "操作未执行：第一版一次只能确认一个操作。")
+            self._append_tool_trace(
+                "操作未执行：第一版一次只能执行一个操作。",
+                "error")
             return
         action = actions[0]
+        if (
+            self._pending_action is not None
+            and self._pending_action_session_id
+            and self._pending_action_session_id
+            != self._current_session_id
+        ):
+            self._append_tool_trace(
+                "操作未执行：另一个会话正在后台执行任务。"
+                "请等待任务完成后再继续。",
+                "error",
+            )
+            self._refresh_current_session_activity()
+            return
         if (
             action.name.startswith("browser_")
             and self._agent_steps >= _MAX_AGENT_BROWSER_STEPS
         ):
-            self._add_ai_notice(
+            self._append_tool_trace(
                 "已停止自动浏览器操作："
                 "单次请求最多执行 {} 步。".format(
-                    _MAX_AGENT_BROWSER_STEPS))
-            self._set_busy(False)
+                    _MAX_AGENT_BROWSER_STEPS),
+                "error")
+            self._refresh_current_session_activity()
             return
+        trace_text = self._tool_running_text(action)
+        trace = self._append_tool_trace(trace_text)
         approved = True
-        description = action.description
         if action.name in ("browser_click", "browser_fill"):
             context, error = self._browser_element_confirmation(
                 action)
             if error:
-                self._add_ai_notice(
-                    "操作未执行：{}".format(error))
+                trace.set_text(
+                    "操作未执行：{}".format(error), "error")
                 return
-            description += "\n\n" + context
+            if context:
+                trace.setToolTip(context)
         if action.requires_confirmation:
+            trace.set_text(
+                "等待确认：{}".format(action.title), "running")
             approved = ask_yes_no(
                 self,
                 "确认安小护操作",
                 "安小护准备执行：{}\n\n{}\n\n是否允许？".format(
-                    action.title, description),
+                    action.title, action.description),
                 confirm_text="允许执行",
             )
         if not approved:
-            self._add_ai_notice(
-                "已取消操作：{}。".format(action.title))
+            trace.set_text(
+                "已取消操作：{}。".format(action.title), "error")
             return
         self._pending_action = action
+        self._pending_action_trace = trace
+        self._pending_action_session_id = self._current_session_id
+        self._pending_action_text = trace_text
+        self._pending_action_status = "running"
+        trace.set_text(
+            self._tool_running_text(action), "running")
         self._cancel_pending_action = False
         if action.name.startswith("browser_"):
-            self._set_busy(True)
+            self._set_busy(
+                True,
+                background_action=action.name == "browser_download",
+            )
         self.action_requested.emit(
             action.name, dict(action.arguments))
+
+    @staticmethod
+    def _tool_running_text(action):
+        if (
+                action.name == "browser_open"
+                and action.arguments.get("visible") is True):
+            return "正在打开浏览器窗口"
+        labels = {
+            "browser_open": "正在后台打开网页",
+            "browser_download": "正在直接下载文件",
+            "browser_read": "正在读取网页内容",
+            "browser_click": "正在点击网页元素",
+            "browser_fill": "正在填写网页表单",
+            "start_tcp_server": "正在启动 TCP 服务",
+            "stop_tcp_server": "正在停止 TCP 服务",
+            "open_toolbox_tool": "正在打开百宝箱工具",
+        }
+        return labels.get(
+            action.name, "正在执行：{}".format(action.title))
 
     def _browser_element_confirmation(self, action):
         observation = self._last_browser_observation
@@ -2647,15 +3528,57 @@ class AIChatPage(QWidget):
         if self._closing:
             return
         action = self._pending_action
-        self._pending_action = None
-        cancelled = self._cancel_pending_action
-        self._cancel_pending_action = False
-        prefix = "操作完成" if ok else "操作失败"
-        self._add_ai_notice(
-            "{}：{}".format(prefix, message))
+        trace = self._pending_action_trace
+        origin_session_id = (
+            self._pending_action_session_id
+            or self._current_session_id
+        )
         is_browser_action = bool(
             action is not None
             and action.name.startswith("browser_"))
+        self._pending_action = None
+        self._pending_action_trace = None
+        self._pending_action_session_id = None
+        self._pending_action_text = ""
+        self._pending_action_status = "running"
+        cancelled = self._cancel_pending_action
+        self._cancel_pending_action = False
+        origin_changed = bool(
+            origin_session_id
+            and origin_session_id != self._current_session_id)
+        prefix = "操作完成" if ok else "操作失败"
+        result_text = "{}：{}".format(prefix, message)
+        result_status = "done" if ok else "error"
+        if trace is not None and not origin_changed:
+            trace.set_text(
+                result_text,
+                result_status,
+            )
+        elif not origin_changed:
+            if is_browser_action:
+                self._append_tool_trace(
+                    result_text, result_status)
+            else:
+                self._add_ai_notice(result_text)
+        if origin_changed and is_browser_action:
+            self._persist_background_action_result(
+                origin_session_id,
+                action,
+                ok,
+                message,
+                observation,
+                cancelled,
+            )
+            self._refresh_current_session_activity()
+            return
+        if ok and isinstance(observation, dict):
+            download = observation.get("download")
+            if (
+                isinstance(download, dict)
+                and download.get("completed")
+                and download.get("save_path")
+            ):
+                self._append_download_card(download)
         if (
             is_browser_action
             and isinstance(observation, dict)
@@ -2711,6 +3634,56 @@ class AIChatPage(QWidget):
         ])
         QTimer.singleShot(0, self._continue_agent_browser)
 
+    def _persist_background_action_result(
+            self, session_id, action, ok, message,
+            observation=None, cancelled=False):
+        if not session_id or self._store.session(session_id) is None:
+            return
+        download = (
+            observation.get("download")
+            if isinstance(observation, dict)
+            else None
+        )
+        attachments = []
+        if cancelled:
+            content = "后台下载已取消。"
+        elif (
+            ok
+            and isinstance(download, dict)
+            and download.get("completed")
+            and download.get("save_path")
+        ):
+            file_name = str(
+                download.get("file_name") or "下载文件")
+            save_path = str(download["save_path"])
+            content = "已下载文件：{}\n保存位置：{}".format(
+                file_name, save_path)
+            attachments = [{
+                "kind": "file",
+                "name": file_name,
+                "path": save_path,
+                "mime": "",
+                "size": max(
+                    0, int(download.get("received_bytes") or 0)),
+            }]
+        else:
+            title = (
+                action.title if action is not None else "后台下载")
+            content = "{}：{}".format(
+                "后台下载失败" if not ok else title,
+                str(message or "未返回结果"),
+            )
+        try:
+            self._store.add_message(
+                session_id,
+                "assistant",
+                content,
+                attachments=attachments,
+            )
+        except ValueError:
+            return
+        self._reload_sessions(self._current_session_id)
+
     def _continue_agent_browser(self):
         if self._closing or self._cancel_pending_action:
             self._set_busy(False)
@@ -2744,16 +3717,14 @@ class AIChatPage(QWidget):
         self._worker = None
         if worker is not None:
             worker.deleteLater()
-        if (
-            self._pending_action is None
-            or not self._pending_action.name.startswith("browser_")
-        ):
-            self._set_busy(False)
+        self._refresh_current_session_activity()
 
     def stop_generation(self):
         worker = self._worker
         if (
             self._pending_action is not None
+            and self._pending_action_session_id
+            == self._current_session_id
             and self._pending_action.name.startswith("browser_")
         ):
             self._cancel_pending_action = True
@@ -2768,7 +3739,11 @@ class AIChatPage(QWidget):
             return
 
     def has_running_request(self):
-        return bool(self._busy)
+        return bool(
+            self._busy
+            or self._worker is not None
+            or self._pending_action is not None
+        )
 
     def cleanup(self):
         if self._closing:
@@ -2778,9 +3753,15 @@ class AIChatPage(QWidget):
         self._pending_chunks = ""
         self._pending_tool_calls = []
         self._pending_action = None
+        self._pending_action_trace = None
+        self._pending_action_session_id = None
+        self._pending_action_text = ""
+        self._pending_action_status = "running"
+        self._background_action = False
         self._cancel_pending_action = False
         self._agent_history = []
         self._last_browser_observation = None
+        self._session_drafts = {}
         worker = self._worker
         self._worker = None
         if worker is not None:

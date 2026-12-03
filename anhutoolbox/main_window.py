@@ -1656,7 +1656,7 @@ class MainWindow(QMainWindow):
             arguments if isinstance(arguments, dict) else {})
         self._pending_ai_action = None
         if name in (
-            "browser_open", "browser_read",
+            "browser_open", "browser_download", "browser_read",
             "browser_click", "browser_fill",
         ):
             try:

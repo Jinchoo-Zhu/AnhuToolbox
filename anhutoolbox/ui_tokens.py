@@ -48,6 +48,247 @@ HTTP_METHOD_COLORS = {
     "OPTIONS": "#6B7280",
 }
 
+BROWSER_TAB_BAR_BG = "#DEE1E6"
+BROWSER_TOOLBAR_BG = "#F8F9FA"
+BROWSER_OMNIBOX_BG = "#F1F3F4"
+BROWSER_OMNIBOX_BORDER = "#DADCE0"
+BROWSER_BLUE = "#1A73E8"
+BROWSER_TEXT = "#202124"
+BROWSER_ICON = "#5F6368"
+
+
+AGENT_BROWSER_STYLE = f"""
+QMainWindow#agentBrowserWindow,
+QWidget#agentBrowserRoot {{
+    background-color: {BROWSER_TAB_BAR_BG};
+}}
+QWidget#browserTabStrip {{
+    background-color: {BROWSER_TAB_BAR_BG};
+    border-bottom: 1px solid #C8CCD1;
+}}
+QTabBar#browserTabs {{
+    background: transparent;
+    border: none;
+    spacing: 2px;
+}}
+QTabBar#browserTabs::tab {{
+    background-color: transparent;
+    color: {BROWSER_TEXT};
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    min-width: 112px;
+    max-width: 260px;
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0 30px 0 10px;
+    margin: 0;
+    font-family: "{FONT_UI}";
+    font-size: 12px;
+    font-weight: 500;
+}}
+QTabBar#browserTabs::tab:hover:!selected {{
+    background-color: #D0D4D9;
+}}
+QTabBar#browserTabs::tab:selected {{
+    background-color: {COLOR_SURFACE};
+    border-color: #C8CCD1;
+    color: {BROWSER_TEXT};
+}}
+QTabBar#browserTabs::tab:disabled {{
+    color: #9AA0A6;
+}}
+QLabel#browserOmniboxIcon {{
+    background: transparent;
+    border: none;
+}}
+QWidget#browserToolbar {{
+    background-color: {BROWSER_TOOLBAR_BG};
+    border-bottom: 1px solid {BROWSER_OMNIBOX_BORDER};
+}}
+QToolButton#browserNavButton,
+QToolButton#browserTabClose,
+QToolButton#browserNewTab,
+QToolButton#browserGoButton {{
+    background: transparent;
+    border: none;
+    border-radius: 16px;
+    padding: 0;
+}}
+QToolButton#browserNavButton {{
+    min-width: 32px;
+    max-width: 32px;
+    min-height: 32px;
+    max-height: 32px;
+}}
+QToolButton#browserTabClose {{
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+    border-radius: 10px;
+}}
+QToolButton#browserNewTab {{
+    min-width: 28px;
+    max-width: 28px;
+    min-height: 28px;
+    max-height: 28px;
+    margin: 2px 0 2px 4px;
+    border-radius: 14px;
+}}
+QToolButton#browserGoButton {{
+    min-width: 30px;
+    max-width: 30px;
+    min-height: 30px;
+    max-height: 30px;
+    border-radius: 15px;
+}}
+QToolButton#browserNavButton:hover,
+QToolButton#browserTabClose:hover,
+QToolButton#browserNewTab:hover,
+QToolButton#browserGoButton:hover {{
+    background-color: #E8EAED;
+}}
+QToolButton#browserNavButton:pressed,
+QToolButton#browserTabClose:pressed,
+QToolButton#browserNewTab:pressed,
+QToolButton#browserGoButton:pressed {{
+    background-color: #DADCE0;
+}}
+QToolButton#browserNavButton:disabled,
+QToolButton#browserGoButton:disabled {{
+    background: transparent;
+}}
+QWidget#browserOmnibox {{
+    background-color: {BROWSER_OMNIBOX_BG};
+    border: 1px solid {BROWSER_OMNIBOX_BG};
+    border-radius: 18px;
+}}
+QWidget#browserOmnibox:hover {{
+    background-color: #E8EAED;
+    border-color: #E8EAED;
+}}
+QWidget#browserOmnibox[focused="true"] {{
+    background-color: {COLOR_SURFACE};
+    border-color: {BROWSER_BLUE};
+}}
+QLineEdit#browserAddress {{
+    background: transparent;
+    color: {BROWSER_TEXT};
+    border: none;
+    border-radius: 0;
+    padding: 0 4px;
+    min-height: 32px;
+    font-family: "{FONT_UI}";
+    font-size: 14px;
+    selection-background-color: #C7DCFA;
+    selection-color: {BROWSER_TEXT};
+}}
+QLineEdit#browserAddress:focus {{
+    border: none;
+}}
+QWebEngineView#browserView {{
+    background-color: {COLOR_SURFACE};
+    border: none;
+}}
+QProgressBar#browserProgress {{
+    background-color: #E8EAED;
+    border: none;
+    min-height: 2px;
+    max-height: 2px;
+}}
+QProgressBar#browserProgress::chunk {{
+    background-color: {BROWSER_BLUE};
+}}
+QLabel#browserStatus {{
+    background-color: {BROWSER_TOOLBAR_BG};
+    color: {BROWSER_ICON};
+    border-top: 1px solid #E8EAED;
+    padding: 3px 9px;
+    font-family: "{FONT_UI}";
+    font-size: 11px;
+}}
+QDialog#browserDownloadsDialog,
+QWidget#browserDownloadsContent {{
+    background-color: {COLOR_SURFACE};
+    color: {BROWSER_TEXT};
+}}
+QLabel#browserDownloadsTitle {{
+    color: {BROWSER_TEXT};
+    font-family: "{FONT_UI}";
+    font-size: 18px;
+    font-weight: 600;
+}}
+QScrollArea#browserDownloadsScroll {{
+    background-color: {COLOR_SURFACE};
+    border: none;
+}}
+QFrame#browserDownloadRow {{
+    background-color: #F8F9FA;
+    border: 1px solid #E8EAED;
+    border-radius: 8px;
+}}
+QLabel#browserDownloadsEmpty {{
+    color: {BROWSER_ICON};
+    font-family: "{FONT_UI}";
+    font-size: 13px;
+    padding: 32px 8px;
+}}
+QLabel#browserDownloadName {{
+    color: {BROWSER_TEXT};
+    font-family: "{FONT_UI}";
+    font-size: 13px;
+    font-weight: 600;
+}}
+QLabel#browserDownloadStatus {{
+    color: {BROWSER_BLUE};
+    font-family: "{FONT_UI}";
+    font-size: 12px;
+}}
+QLabel#browserDownloadError {{
+    color: #B42318;
+    font-family: "{FONT_UI}";
+    font-size: 12px;
+}}
+QLabel#browserDownloadMeta {{
+    color: #5F6368;
+    font-family: "{FONT_UI}";
+    font-size: 11px;
+}}
+QPushButton#browserDownloadPrimary {{
+    background-color: {BROWSER_BLUE};
+    color: white;
+    border: none;
+    border-radius: 14px;
+    min-height: 28px;
+    padding: 0 12px;
+    font-family: "{FONT_UI}";
+    font-size: 12px;
+}}
+QPushButton#browserDownloadPrimary:hover {{
+    background-color: #1765CC;
+}}
+QPushButton#browserDownloadPrimary:disabled {{
+    background-color: #E8EAED;
+    color: #9AA0A6;
+}}
+QPushButton#browserDownloadAction {{
+    background-color: transparent;
+    color: {BROWSER_BLUE};
+    border: 1px solid #DADCE0;
+    border-radius: 14px;
+    min-height: 28px;
+    padding: 0 10px;
+    font-family: "{FONT_UI}";
+    font-size: 12px;
+}}
+QPushButton#browserDownloadAction:hover {{
+    background-color: #E8F0FE;
+    border-color: #D2E3FC;
+}}
+"""
+
 
 HTTP_TABLE_STYLE = f"""
 QTableWidget {{
