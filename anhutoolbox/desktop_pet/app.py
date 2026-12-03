@@ -1021,7 +1021,7 @@ class PetApp(QObject):
         if math.hypot(cur.x() - pet_center.x(), cur.y() - pet_center.y()) < 160:
             pet._overlap_streak = 0
             return
-        if self.cfg.get("follow_mode", "sticky") != "off" \
+        if self.cfg.get("follow_mode", "timid") != "off" \
                 and now - pet.last_follow_at < 1.5:
             pet._overlap_streak = 0
             return

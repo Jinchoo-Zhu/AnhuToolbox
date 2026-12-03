@@ -359,6 +359,9 @@ class PluginManager:
         """从本地 zip 或已解压文件夹安装。返回 PluginInfo；失败抛异常。"""
         src = os.path.abspath(src)
         tmp = None
+        staging_parent = None
+        backup_parent = None
+        old_moved = False
         try:
             if os.path.isdir(src):
                 base = src
@@ -381,14 +384,41 @@ class PluginManager:
             if not os.path.isfile(os.path.join(base, entry)):
                 raise ValueError("清单入口模块 %s 不存在" % entry)
             dest = os.path.join(plugins_root(), pid)
+            root = plugins_root()
+            os.makedirs(root, exist_ok=True)
+            staging_parent = tempfile.mkdtemp(
+                prefix=".install_", dir=root)
+            staging = os.path.join(staging_parent, pid)
+            shutil.copytree(base, staging)
+            self.close_plugin(pid)
             if os.path.exists(dest):
-                shutil.rmtree(dest, ignore_errors=True)
-            shutil.copytree(base, dest)
+                backup_parent = tempfile.mkdtemp(
+                    prefix=".backup_", dir=root)
+                backup = os.path.join(backup_parent, pid)
+                os.replace(dest, backup)
+                old_moved = True
+            try:
+                os.replace(staging, dest)
+            except Exception:
+                if old_moved:
+                    try:
+                        os.replace(backup, dest)
+                        old_moved = False
+                    except Exception as restore_error:
+                        print(
+                            "[AnhuToolbox] 恢复旧插件失败:",
+                            restore_error)
+                raise
+            old_moved = False
             self.rescan()
             return self._installed.get(pid)
         finally:
             if tmp:
                 shutil.rmtree(tmp, ignore_errors=True)
+            if staging_parent:
+                shutil.rmtree(staging_parent, ignore_errors=True)
+            if backup_parent and not old_moved:
+                shutil.rmtree(backup_parent, ignore_errors=True)
 
     @staticmethod
     def _find_manifest_root(tmp):

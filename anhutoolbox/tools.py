@@ -1134,6 +1134,37 @@ class BaseTool(QWidget):
         if 16 in self._results:
             self._results[16].setText(format(val, "X"))
 
+    def set_ai_input(self, value, from_base=None):
+        """安小护填入输入值并返回转换摘要。"""
+        value = str(value or "").strip()
+        if not value:
+            return ""
+        try:
+            base = int(from_base or 10)
+        except (TypeError, ValueError, OverflowError):
+            base = 10
+        if base not in (2, 8, 10, 16):
+            base = 10
+        index = self._base_from.findData(base)
+        if index >= 0:
+            self._base_from.setCurrentIndex(index)
+        self._base_input.setText(value)
+        self._convert()
+        try:
+            int(value, base)
+        except ValueError:
+            return (
+                "已填入「{}」，但内容不是有效的 {} 进制数值。".format(
+                    value, base))
+        parts = []
+        for number_base, label in (
+                (2, "BIN"), (8, "OCT"), (10, "DEC"), (16, "HEX")):
+            field = self._results.get(number_base)
+            if field is not None and field.text():
+                parts.append("{} {}".format(label, field.text()))
+        return "已填入「{}」（{} 进制）。转换结果：{}".format(
+            value, base, " / ".join(parts))
+
 
 # ============================================================
 #  正则表达式测试工具

@@ -85,9 +85,12 @@ class AIWorker(QThread):
         cfg = self.cfg
         base = (cfg.get("ai_base") or "").rstrip("/")
         key = cfg.get("ai_key") or ""
-        model = cfg.get("ai_model") or "gpt-4o-mini"
+        model = str(cfg.get("ai_model") or "").strip()
         if not base or not key:
             self.failed.emit("还没填 API 地址或密钥哦（托盘右键 → 设置 → AI）")
+            return
+        if not model:
+            self.failed.emit("还没选择模型哦（请在安小护或桌宠设置中获取模型）")
             return
         url = base if base.endswith("/chat/completions") else base + "/chat/completions"
 

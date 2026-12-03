@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """百宝箱系统托盘与内置桌面宠物的宿主适配层。"""
 
+import copy
 import os
 import sys
 
@@ -353,6 +354,21 @@ class DesktopPetController(QObject):
         if self._pet_app is None:
             return
         self._pet_app.open_settings()
+
+    def sync_ai_settings(self, settings):
+        """安小护修改共享 API 配置后，同步到正在运行的桌宠。"""
+        if self._pet_app is None or not isinstance(settings, dict):
+            return
+        for key in (
+                "ai_enabled", "ai_provider", "ai_base", "ai_key",
+                "ai_model", "ai_models", "ai_profiles",
+                "ai_active_profile", "ai_context", "ai_personas",
+                "ai_max_tokens", "ai_temperature",
+                "ai_context_window_k", "ai_input_text",
+                "ai_input_image", "ai_reasoning_enabled",
+                "ai_reasoning_map", "ai_reasoning_effort"):
+            if key in settings:
+                self._pet_app.cfg[key] = copy.deepcopy(settings[key])
 
     def set_pet_enabled(self, enabled):
         enabled = bool(enabled)

@@ -4,6 +4,8 @@
 import json
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1066,7 +1068,8 @@ class OptionalToolboxTests(unittest.TestCase):
                     for index in range(window._tab_widget.count())
                 ]
                 self.assertEqual(
-                    tab_texts, ["通信调试", "工具库", "自定义库"])
+                    tab_texts,
+                    ["通信调试", "工具库", "自定义库", "安小护"])
                 self.assertIsNone(window._toolbox_stack)
                 self.assertEqual(window._toolbox_pages, {})
                 self.assertEqual(window._toolbox_categories, [])
@@ -1110,7 +1113,7 @@ class OptionalToolboxTests(unittest.TestCase):
                 ]
                 self.assertEqual(
                     tab_texts,
-                    ["通信调试", "工具库", "工具箱", "自定义库"],
+                    ["通信调试", "工具库", "工具箱", "自定义库", "安小护"],
                 )
                 self.assertIsNotNone(window._toolbox_stack)
                 self.assertEqual(
@@ -1247,6 +1250,51 @@ class PersistenceTests(unittest.TestCase):
                 self.assertIsNone(
                     manager.create("无法保存", {"format": 1}))
 
+    def test_project_rename_write_failure_preserves_original(self):
+        with tempfile.TemporaryDirectory() as temp:
+            manager = ProjectManager(temp)
+            self.assertEqual(
+                manager.create("原项目", {"value": 42}),
+                "原项目",
+            )
+            old_path = manager.path_of("原项目")
+
+            def fail_after_partial_write(data, stream, *args, **kwargs):
+                stream.write("{")
+                raise OSError("disk full")
+
+            with mock.patch(
+                    "anhutoolbox.projects.json.dump",
+                    side_effect=fail_after_partial_write):
+                renamed = manager.rename("原项目", "新项目")
+
+            self.assertEqual(renamed, "原项目")
+            self.assertEqual(manager.path_of("原项目"), old_path)
+            self.assertEqual(manager.load("原项目")["value"], 42)
+            self.assertFalse(manager.exists("新项目"))
+
+    def test_project_rename_failure_is_reported_in_window(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = MainWindow(temp)
+            try:
+                old = window._current_project
+                self.assertTrue(old)
+                with mock.patch(
+                        "anhutoolbox.main_window.get_text",
+                        return_value=("新项目", True)), \
+                        mock.patch.object(
+                            window._pm,
+                            "rename",
+                            return_value=old,
+                        ), mock.patch(
+                            "anhutoolbox.main_window.show_error"
+                        ) as show_error:
+                    window._project_rename()
+                self.assertEqual(window._current_project, old)
+                show_error.assert_called_once()
+            finally:
+                close_window(window)
+
     def test_autosave_retries_after_write_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             window = MainWindow(temp)
@@ -1358,6 +1406,28 @@ class PersistenceTests(unittest.TestCase):
                 self.assertFalse(window._lbl_conn_type.isVisible())
             finally:
                 close_window(window)
+
+    def test_qt_svg_icons_load_after_application_creation(self):
+        script = """
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication
+import anhutoolbox
+
+app = QApplication([])
+icon = QIcon("anhutoolbox/assets/http_add.svg")
+raise SystemExit(0 if not icon.isNull() else 1)
+"""
+        environment = dict(os.environ)
+        environment["QT_QPA_PLATFORM"] = "offscreen"
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_exit_confirmation_lists_running_modules(self):
         with tempfile.TemporaryDirectory() as temp:

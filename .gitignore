@@ -21,6 +21,9 @@ data/settings.json
 data/presets.json
 data/projects/
 data/desktop_pet/
+data/ai_chat.db
+data/ai_chat.db-shm
+data/ai_chat.db-wal
 data/__pycache__/
 data/amount_migration_preview.png
 

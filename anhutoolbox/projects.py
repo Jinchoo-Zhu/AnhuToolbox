@@ -168,26 +168,34 @@ class ProjectManager:
         while self.exists(new) and self.path_of(new) != path:
             new = "{} ({})".format(base, i)
             i += 1
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            data["name"] = new
-            new_stem = sanitize_name(new)
-            new_path = os.path.join(self.dir, new_stem + PROJECT_EXT)
-            if (os.path.normcase(os.path.abspath(new_path)) !=
-                    os.path.normcase(os.path.abspath(path)) and
-                    os.path.exists(new_path)):
-                new_stem = self._unique(new_stem)
-                new_path = os.path.join(self.dir, new_stem + PROJECT_EXT)
-            if (os.path.normcase(os.path.abspath(new_path)) !=
-                    os.path.normcase(os.path.abspath(path))):
-                os.replace(path, new_path)   # 先改文件名
-            with open(new_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            return new
-        except Exception as e:
-            print("[AnhuToolbox] 重命名项目失败:", e)
+        data = self.load(old)
+        if data is None:
             return old
+        data["name"] = new
+        new_stem = sanitize_name(new)
+        new_path = os.path.join(self.dir, new_stem + PROJECT_EXT)
+        if (os.path.normcase(os.path.abspath(new_path)) !=
+                os.path.normcase(os.path.abspath(path)) and
+                os.path.exists(new_path)):
+            new_stem = self._unique(new_stem)
+            new_path = os.path.join(self.dir, new_stem + PROJECT_EXT)
+
+        # 先把完整的新文件原子写入目标路径，成功后才移除旧文件。
+        # 这样写盘失败时旧项目仍然完整，不会出现半截 JSON。
+        if not self._write(new_path, data):
+            return old
+        if (os.path.normcase(os.path.abspath(new_path)) !=
+                os.path.normcase(os.path.abspath(path))):
+            try:
+                os.remove(path)
+            except Exception as e:
+                print("[AnhuToolbox] 删除重命名前项目失败:", e)
+                try:
+                    os.remove(new_path)
+                except Exception:
+                    pass
+                return old
+        return new
 
     def delete(self, name: str) -> bool:
         path = self.path_of(name)

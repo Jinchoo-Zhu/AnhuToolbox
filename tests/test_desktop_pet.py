@@ -324,8 +324,22 @@ class EmbeddedPetRuntimeTests(unittest.TestCase):
             loaded = pet_config.load_config()
             self.assertEqual(loaded["character"], "duo")
             self.assertEqual(loaded["fps_mode"], "smooth")
-            self.assertEqual(loaded["follow_mode"], "sticky")
+            self.assertEqual(loaded["follow_mode"], "timid")
             self.assertEqual(loaded["size"], 100)
+            self.assertEqual(loaded["ai_model"], "")
+            self.assertEqual(loaded["ai_models"], [])
+            self.assertEqual(loaded["ai_temperature"], 0.5)
+
+    def test_temperature_default_is_migrated_once_to_point_five(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with open(
+                    Path(temp, "config.json"), "w",
+                    encoding="utf-8") as stream:
+                json.dump({"ai_temperature": 0.7}, stream)
+            pet_config.configure(data_dir=temp)
+            loaded = pet_config.load_config()
+            self.assertEqual(loaded["ai_temperature"], 0.5)
+            self.assertTrue(loaded["ai_temperature_migrated_115"])
 
     def test_pet_about_uses_toolbox_version_without_license_notice(self):
         dialog = SettingsDialog(copy.deepcopy(pet_config.DEFAULT_CONFIG))
@@ -443,6 +457,58 @@ class EmbeddedPetRuntimeTests(unittest.TestCase):
                 self.assertEqual(
                     manager.menu_entries(),
                     [("farm_game", "🥕 玩种菜小游戏")],
+                )
+            finally:
+                manager.close_all()
+                APP.processEvents()
+
+    def test_plugin_update_failure_restores_previous_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            manager = PluginManager(
+                copy.deepcopy(pet_config.DEFAULT_CONFIG), {})
+            old_source = Path(temp, "old_plugin")
+            new_source = Path(temp, "new_plugin")
+            for source, version in (
+                    (old_source, "1.0.0"), (new_source, "2.0.0")):
+                source.mkdir()
+                (source / "plugin.json").write_text(
+                    json.dumps({
+                        "id": "upgrade_test",
+                        "name": "更新测试",
+                        "version": version,
+                        "entry": "main.py",
+                    }),
+                    encoding="utf-8",
+                )
+                (source / "main.py").write_text(
+                    "VERSION = {!r}\n".format(version),
+                    encoding="utf-8",
+                )
+            manager.install_from_path(old_source)
+            destination = Path(temp, "plugins", "upgrade_test")
+            real_replace = os.replace
+            failed = []
+
+            def fail_first_activation(source, target):
+                if Path(target) == destination and not failed:
+                    failed.append(True)
+                    raise OSError("activation failed")
+                return real_replace(source, target)
+
+            try:
+                with mock.patch(
+                        "anhutoolbox.desktop_pet.pluginapi.os.replace",
+                        side_effect=fail_first_activation):
+                    with self.assertRaises(OSError):
+                        manager.install_from_path(new_source)
+                manifest = json.loads(
+                    (destination / "plugin.json").read_text(
+                        encoding="utf-8"))
+                self.assertEqual(manifest["version"], "1.0.0")
+                self.assertIn(
+                    "1.0.0",
+                    (destination / "main.py").read_text(encoding="utf-8"),
                 )
             finally:
                 manager.close_all()

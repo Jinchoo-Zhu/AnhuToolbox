@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QMenu, QHeaderView,
 )
 from PySide6.QtGui import QColor, QFontMetrics, QIcon, QIntValidator
-from PySide6.QtCore import QEvent, QRect, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QRect, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QFont
 
 from .styles import _find_assets_dir, SIDEBAR_STYLE, COMBO_STYLE, prepare_menu
@@ -245,6 +245,14 @@ class Sidebar(QWidget):
     mqtt_server_stop_requested = Signal()
     stream_layout_changed = Signal(str, str)
     stream_window_changed = Signal(str, int)
+    ai_session_selected = Signal(str, str)
+    ai_project_selected = Signal(str)
+    ai_new_project_requested = Signal()
+    ai_new_session_requested = Signal()
+    ai_delete_session_requested = Signal(str)
+    ai_rename_session_requested = Signal(str)
+    ai_rename_project_requested = Signal(str)
+    ai_delete_project_requested = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -568,7 +576,12 @@ class Sidebar(QWidget):
         self._toolbox_nav.setVisible(False)
         layout.addWidget(self._toolbox_nav, stretch=1)
 
-        # 兜底弹簧: 三块导航全部隐藏时(自定义库 tab)吃掉所有剩余高度,
+        # -- 安小护导航 (会话列表) --
+        self._ai_nav = self._build_ai_nav()
+        self._ai_nav.setVisible(False)
+        layout.addWidget(self._ai_nav, stretch=1)
+
+        # 兜底弹簧: 功能导航全部隐藏时(自定义库 tab)吃掉所有剩余高度,
         # 否则标题/作者/版本号这几个 QLabel 会被拉伸并垂直居中, 位置乱跳。
         # stretch 给 0, 这样三块导航可见时(它们 stretch=1)依旧占满剩余空间。
         layout.addStretch()
@@ -577,11 +590,13 @@ class Sidebar(QWidget):
         """根据当前主 tab 切换左侧导航区。
 
         serial: 连接/参数面板; library: 工具库分组列表;
-        toolbox: 工具箱分类列表; custom: 自定义库(无导航, 三块全隐藏)。
+        toolbox: 工具箱分类列表; ai: 安小护会话列表;
+        custom: 自定义库(无导航)。
         """
         self._controls_widget.setVisible(mode == "serial")
         self._library_nav.setVisible(mode == "library")
         self._toolbox_nav.setVisible(mode == "toolbox")
+        self._ai_nav.setVisible(mode == "ai")
 
     # ------------------------------------------------------------------
     # 项目 (一个项目 = 一整套工作环境: 连接/参数/发送/显示/预设)
@@ -601,16 +616,20 @@ class Sidebar(QWidget):
         self._select_silently(name)
         self._cb_project.blockSignals(False)
 
-    def _select_silently(self, name):
-        idx = self._cb_project.findText(name) if name else -1
+    @staticmethod
+    def _select_project_combo(combo, name):
+        idx = combo.findText(name) if name else -1
         if idx < 0 and name:
             # 项目名不在下拉框里(如刚导入)时临时补一项
-            self._cb_project.addItem(name)
-            idx = self._cb_project.count() - 1
-        if idx < 0 and self._cb_project.count():
+            combo.addItem(name)
+            idx = combo.count() - 1
+        if idx < 0 and combo.count():
             idx = 0
         if idx >= 0:
-            self._cb_project.setCurrentIndex(idx)
+            combo.setCurrentIndex(idx)
+
+    def _select_silently(self, name):
+        self._select_project_combo(self._cb_project, name)
 
     def set_project_warning(self, msg):
         """显示/隐藏项目异常提示(如串口号在本机不存在)"""
@@ -847,6 +866,204 @@ class Sidebar(QWidget):
         text = (text or "").strip().lower()
         for cat, btn in self._toolbox_buttons.items():
             btn.setVisible(text == "" or text in cat.lower())
+
+    # ------------------------------------------------------------------
+    # 安小护导航 (会话列表)
+    # ------------------------------------------------------------------
+    def _build_ai_nav(self) -> QWidget:
+        w = QWidget()
+        lo = QVBoxLayout(w)
+        lo.setContentsMargins(0, 0, 0, 0)
+        lo.setSpacing(7)
+
+        self._ai_new_button = QPushButton("新聊天")
+        self._ai_new_button.setCursor(
+            Qt.CursorShape.PointingHandCursor)
+        self._ai_new_button.setFixedHeight(36)
+        edit_icon = QIcon(os.path.join(
+            _find_assets_dir(), "http_edit.svg"))
+        if not edit_icon.isNull():
+            self._ai_new_button.setIcon(edit_icon)
+            self._ai_new_button.setIconSize(QSize(16, 16))
+        self._ai_new_button.setStyleSheet(
+            "QPushButton{background:#F0F0F0;color:#1A1A1A;"
+            "border:none;border-radius:8px;font-size:14px;"
+            "font-weight:600;text-align:left;padding:0 12px;}"
+            "QPushButton:hover{background:#E5E5E5;}"
+            "QPushButton:pressed{background:#DCDCDC;}"
+            "QPushButton:disabled{background:#F5F5F5;"
+            "color:#AAAAAA;}")
+        self._ai_new_button.clicked.connect(
+            self.ai_new_session_requested.emit)
+        lo.addWidget(self._ai_new_button)
+
+        project_head = QHBoxLayout()
+        project_head.setContentsMargins(4, 4, 0, 0)
+        project_head.setSpacing(4)
+        project_label = QLabel("项目")
+        project_label.setStyleSheet(
+            "color:#6B7280;font-size:12px;font-weight:600;")
+        project_head.addWidget(project_label)
+        project_head.addStretch(1)
+        self._ai_new_project_button = QPushButton("＋")
+        self._ai_new_project_button.setFixedSize(24, 24)
+        self._ai_new_project_button.setToolTip("新建安小护项目")
+        self._ai_new_project_button.setCursor(
+            Qt.CursorShape.PointingHandCursor)
+        self._ai_new_project_button.setStyleSheet(
+            "QPushButton{background:transparent;color:#6B7280;"
+            "border:none;border-radius:4px;font-size:17px;padding:0;}"
+            "QPushButton:hover{background:#E5E5E5;color:#1A1A1A;}"
+            "QPushButton:disabled{color:#B8B8B8;}")
+        self._ai_new_project_button.clicked.connect(
+            self.ai_new_project_requested.emit)
+        project_head.addWidget(self._ai_new_project_button)
+        lo.addLayout(project_head)
+
+        self._ai_project_tree = QTreeWidget()
+        self._ai_project_tree.setObjectName("aiProjectTree")
+        self._ai_project_tree.setHeaderHidden(True)
+        self._ai_project_tree.setIndentation(14)
+        self._ai_project_tree.setRootIsDecorated(False)
+        self._ai_project_tree.setAnimated(True)
+        self._ai_project_tree.setStyleSheet(
+            "QTreeWidget{background:transparent;border:none;outline:0;}"
+            "QTreeWidget::item{color:#4B5563;border-radius:6px;"
+            "padding:6px 5px;margin:1px 0;}"
+            "QTreeWidget::item:hover{background:#E8E8E8;color:#1A1A1A;}"
+            "QTreeWidget::item:selected{background:#EDEDED;color:#1A1A1A;}"
+            "QTreeWidget::branch{background:transparent;}"
+            "QTreeWidget::branch:selected{background:#EDEDED;}"
+            "QTreeWidget::branch:hover{background:#E8E8E8;}")
+        self._ai_project_tree.itemClicked.connect(
+            self._on_ai_tree_item_clicked)
+        self._ai_project_tree.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self._ai_project_tree.customContextMenuRequested.connect(
+            self._show_ai_tree_menu)
+        lo.addWidget(self._ai_project_tree, stretch=1)
+
+        self._ai_busy = False
+        self._ai_current_project = ""
+        self._ai_current_session = ""
+        return w
+
+    def set_ai_navigation(
+            self, projects, sessions, current_project="",
+            current_session=""):
+        projects = [
+            str(name) for name in (projects or []) if str(name)
+        ]
+        session_rows = list(sessions or [])
+        current_project = str(current_project or "")
+        current_session = str(current_session or "")
+        folder_icon = QIcon(os.path.join(
+            _find_assets_dir(), "folder.svg"))
+        self._ai_project_tree.blockSignals(True)
+        self._ai_project_tree.clear()
+        project_items = {}
+        selected = None
+        for project_name in projects:
+            project_item = QTreeWidgetItem([project_name])
+            project_item.setData(
+                0, Qt.ItemDataRole.UserRole, "project")
+            project_item.setData(
+                0, Qt.ItemDataRole.UserRole + 1, project_name)
+            if not folder_icon.isNull():
+                project_item.setIcon(0, folder_icon)
+            font = project_item.font(0)
+            font.setBold(True)
+            project_item.setFont(0, font)
+            self._ai_project_tree.addTopLevelItem(project_item)
+            project_items[project_name] = project_item
+            if project_name == current_project:
+                project_item.setExpanded(True)
+                selected = project_item
+        for row in session_rows:
+            if not isinstance(row, (tuple, list)) or len(row) < 3:
+                continue
+            session_id, title, project_name = row[:3]
+            session_id = str(session_id or "")
+            project_name = str(project_name or "")
+            project_item = project_items.get(project_name)
+            if project_item is None:
+                continue
+            session_item = QTreeWidgetItem(
+                [str(title or "新对话")])
+            session_item.setData(
+                0, Qt.ItemDataRole.UserRole, "session")
+            session_item.setData(
+                0, Qt.ItemDataRole.UserRole + 1, project_name)
+            session_item.setData(
+                0, Qt.ItemDataRole.UserRole + 2, session_id)
+            session_item.setToolTip(
+                0, str(title or "新对话"))
+            project_item.addChild(session_item)
+            if (
+                project_name == current_project
+                and session_id == current_session
+            ):
+                selected = session_item
+        if selected is not None:
+            self._ai_project_tree.setCurrentItem(selected)
+        self._ai_project_tree.blockSignals(False)
+        self._ai_current_project = current_project
+        self._ai_current_session = current_session
+
+    def set_ai_busy(self, busy):
+        self._ai_busy = bool(busy)
+        self._ai_new_project_button.setEnabled(not self._ai_busy)
+        self._ai_new_button.setEnabled(not self._ai_busy)
+        self._ai_project_tree.setEnabled(not self._ai_busy)
+
+    def _ai_item_data(self, item, offset):
+        if item is None:
+            return ""
+        return str(item.data(0, Qt.ItemDataRole.UserRole + offset) or "")
+
+    def _on_ai_tree_item_clicked(self, item, _column):
+        if self._ai_busy or item is None:
+            return
+        kind = self._ai_item_data(item, 0)
+        project_name = self._ai_item_data(item, 1)
+        session_id = self._ai_item_data(item, 2)
+        if kind == "project":
+            item.setExpanded(not item.isExpanded())
+            self._ai_current_project = project_name
+            self._ai_current_session = ""
+            self.ai_project_selected.emit(project_name)
+        elif kind == "session":
+            self._ai_current_project = project_name
+            self._ai_current_session = session_id
+            self.ai_session_selected.emit(
+                project_name, session_id)
+
+    def _show_ai_tree_menu(self, position):
+        item = self._ai_project_tree.itemAt(position)
+        if item is None or self._ai_busy:
+            return
+        menu = prepare_menu(QMenu(self))
+        kind = self._ai_item_data(item, 0)
+        if kind == "project":
+            project_name = self._ai_item_data(item, 1)
+            edit = menu.addAction("编辑项目")
+            delete = menu.addAction("移除项目")
+            chosen = menu.exec(
+                self._ai_project_tree.viewport().mapToGlobal(position))
+            if chosen == edit:
+                self.ai_rename_project_requested.emit(project_name)
+            elif chosen == delete:
+                self.ai_delete_project_requested.emit(project_name)
+        elif kind == "session":
+            session_id = self._ai_item_data(item, 2)
+            rename = menu.addAction("重命名会话")
+            delete = menu.addAction("删除会话")
+            chosen = menu.exec(
+                self._ai_project_tree.viewport().mapToGlobal(position))
+            if chosen == rename:
+                self.ai_rename_session_requested.emit(session_id)
+            elif chosen == delete:
+                self.ai_delete_session_requested.emit(session_id)
 
     @staticmethod
     def _stream_int(value, default, minimum, maximum):

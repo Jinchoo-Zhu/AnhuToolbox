@@ -12,6 +12,9 @@ import tempfile
 import traceback
 
 from ..secret_store import decrypt_secrets, encrypt_secrets
+from ..ai_profiles import (
+    normalize_profiles, sync_active_profile_from_settings,
+)
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if getattr(sys, "frozen", False):
@@ -81,7 +84,7 @@ DEFAULT_CONFIG = {
     # —— 鼠标交互 ——
     "mouse_interaction": True,
     "click_squash_on": True,    # 点击 Q 弹动画（单击压扁回弹 / 双击弹跳）
-    "follow_mode": "sticky",    # off / sticky(粘人) / timid(胆小)
+    "follow_mode": "timid",     # off / sticky(粘人) / timid(胆小)
     "cursor_follow": False,     # 鼠标跟随宠：小狗当鼠标皮肤跟在光标右下角
     "cursor_custom_gif": "",    # 鼠标跟随宠自定义表情路径（空=跟随主宠物）
     "cursor_size": 75,          # 鼠标跟随宠长边像素（30~150）
@@ -99,9 +102,26 @@ DEFAULT_CONFIG = {
     "ai_provider": "deepseek",  # deepseek / doubao / openai / custom
     "ai_base": "https://api.deepseek.com/v1",
     "ai_key": "",
-    "ai_model": "deepseek-chat",
+    "ai_model": "",
+    "ai_models": [],
+    "ai_profiles": [],
+    "ai_active_profile": "",
+    "ai_reasoning_effort": "medium",
+    "ai_input_text": True,
+    "ai_input_image": True,
+    "ai_reasoning_enabled": True,
+    "ai_reasoning_map": {
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "max": "max",
+    },
     "ai_context": True,         # 把本地状态作为上下文发给用户自己的 API
     "ai_personas": {},          # 每个形象自定义 AI 人设：{形象id: 人设文本}，空则用内置默认
+    "ai_max_tokens": 4096,      # 安小护单次回复上限；桌宠仍使用自己的短回复限制
+    "ai_temperature": 0.5,
+    "ai_temperature_migrated_115": False,
+    "ai_context_window_k": 128,  # 安小护上下文窗口（K tokens）
 
     # —— 窗口 / 桌面 ——
     "avoid_windows": True,      # 智能避让窗口
@@ -310,6 +330,10 @@ def load_config():
     # 旧版形象键迁移：pet_kind/skin → character（golden→小鸡毛，其余→小白）
     if "character" not in data and data.get("skin") == "golden":
         data["character"] = "xiaojimao"
+    if not data.get("ai_temperature_migrated_115"):
+        if data.get("ai_temperature") == 0.7:
+            data["ai_temperature"] = 0.5
+        data["ai_temperature_migrated_115"] = True
     # 深色模式：首次运行无此配置时跟随系统（用户可在设置里手动切换并持久化）
     if "dark_mode" not in data:
         try:
@@ -331,7 +355,7 @@ def load_config():
     if cfg.get("fps_mode") not in FPS_PRESETS:
         cfg["fps_mode"] = "balanced"
     if cfg.get("follow_mode") not in ("off", "sticky", "timid"):
-        cfg["follow_mode"] = "sticky"
+        cfg["follow_mode"] = "timid"
     # character：默认角色与用户自定义角色都合法（素材文件夹由 pets/ 自动发现）
     ch = cfg.get("character")
     if not isinstance(ch, str) or not ch.strip() or ch.strip() == "shared":
@@ -341,6 +365,34 @@ def load_config():
     # AI 人设兜底：必须是 {形象id: 文本} 字典
     if not isinstance(cfg.get("ai_personas"), dict):
         cfg["ai_personas"] = {}
+    models = cfg.get("ai_models")
+    if not isinstance(models, list):
+        models = []
+    cfg["ai_models"] = [
+        str(model).strip()
+        for model in models
+        if str(model).strip()
+    ]
+    if cfg.get("ai_reasoning_effort") not in (
+            "low", "medium", "high", "max"):
+        cfg["ai_reasoning_effort"] = "medium"
+    cfg["ai_input_text"] = bool(cfg.get("ai_input_text", True))
+    cfg["ai_input_image"] = bool(cfg.get("ai_input_image", True))
+    cfg["ai_reasoning_enabled"] = bool(
+        cfg.get("ai_reasoning_enabled", True))
+    reasoning_map = cfg.get("ai_reasoning_map")
+    if not isinstance(reasoning_map, dict):
+        reasoning_map = {}
+    cfg["ai_reasoning_map"] = {
+        level: str(reasoning_map.get(level, level) or level).strip()
+        for level in ("low", "medium", "high", "max")
+    }
+    try:
+        context_window_k = int(cfg.get("ai_context_window_k", 128))
+    except (TypeError, ValueError, OverflowError):
+        context_window_k = 128
+    cfg["ai_context_window_k"] = max(
+        1, min(1024, context_window_k))
     # 插件禁用列表兜底：必须是字符串列表
     if not isinstance(cfg.get("plugins_disabled"), list):
         cfg["plugins_disabled"] = []
@@ -354,6 +406,7 @@ def load_config():
     tc = str(cfg.get("theme_color", "#ff96bb"))
     cfg["theme_color"] = tc if tc.startswith("#") and len(tc) in (7, 9) else "#ff96bb"
     cfg["autostart"] = False
+    normalize_profiles(cfg)
     return cfg
 
 
@@ -363,8 +416,17 @@ def save_config(cfg):
     global _RESOLVED_CONFIG
     path = _config_path()
     paths = [path] + [p for p in _candidate_paths() if p != path]
+    # 桌宠设置页和安小护设置页都只写顶层 AI 字段；保存前统一回写激活档案，
+    # 保证多套模型配置不会在下次启动时把最新修改覆盖掉。
+    sync_active_profile_from_settings(cfg)
     stored = copy.deepcopy(cfg)
-    if stored.get("ai_key"):
+    profiles = stored.get("ai_profiles")
+    has_profile_key = isinstance(profiles, list) and any(
+        isinstance(profile, dict)
+        and str(profile.get("api_key") or "").strip()
+        for profile in profiles
+    )
+    if stored.get("ai_key") or has_profile_key:
         stored = encrypt_secrets(stored)
     for p in paths:
         try:

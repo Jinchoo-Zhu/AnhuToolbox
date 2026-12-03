@@ -241,7 +241,7 @@ QLabel {{
     background: transparent;
 }}
 
-QSpinBox, QLineEdit {{
+QSpinBox, QDoubleSpinBox, QLineEdit {{
     background-color: {BG_INPUT};
     color: {TEXT_PRIMARY};
     border: 1px solid {BORDER};
@@ -250,10 +250,11 @@ QSpinBox, QLineEdit {{
     min-height: 22px;
 }}
 /* 数字框右侧箭头固定为独立宽度，输入内容不会被遮住。 */
-QSpinBox {{
+QSpinBox, QDoubleSpinBox {{
     padding-right: 20px;
 }}
-QSpinBox::up-button, QSpinBox::down-button {{
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
     subcontrol-origin: padding;
     width: 18px;
     /* 两段箭头无缝相接，总高度固定为控件内高。 */
@@ -262,37 +263,40 @@ QSpinBox::up-button, QSpinBox::down-button {{
     border-left: 1px solid {BORDER};
     background-color: {BG_CARD};
 }}
-QSpinBox::up-button {{
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
     subcontrol-position: top right;
     border-top-right-radius: 3px;
 }}
-QSpinBox::down-button {{
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
     subcontrol-position: bottom right;
     border-bottom-right-radius: 3px;
 }}
-QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
     background-color: {BG_HOVER};
 }}
-QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {{
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
+QDoubleSpinBox::up-button:pressed,
+QDoubleSpinBox::down-button:pressed {{
     background-color: {BG_ACTIVE};
 }}
-QSpinBox::up-arrow {{
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
     image: url({_UP_ARROW});
     width: 10px;
     height: 7px;
 }}
-QSpinBox::down-arrow {{
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
     image: url({_DOWN_ARROW});
     width: 10px;
     height: 7px;
 }}
-QSpinBox:hover, QLineEdit:hover {{
+QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover {{
     border-color: {BORDER_FOCUS};
 }}
-QSpinBox:focus, QLineEdit:focus {{
+QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus {{
     border-color: {BORDER_FOCUS};
 }}
-QSpinBox:disabled,
+QSpinBox:disabled, QDoubleSpinBox:disabled,
 QLineEdit:disabled {{
     background-color: {BG_CARD};
     color: {TEXT_MUTED};

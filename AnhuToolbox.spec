@@ -100,6 +100,7 @@ a = Analysis(
            ('anhutoolbox/assets/http_example.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/http_edit.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/http_close.svg', 'anhutoolbox/assets'),
+           ('anhutoolbox/assets/folder.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/password_show.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/password_hide.svg', 'anhutoolbox/assets'),
            # 统一弹窗的状态图标，源码和打包版本都使用同一套 PNG
@@ -120,6 +121,9 @@ a = Analysis(
            # Npcap 安装资源；最终位于 lib\capture\npcap。
            ('capture/npcap', 'capture/npcap')],
     hiddenimports=[
+        'PySide6.QtSvg',
+        'PySide6.QtWebEngineCore',
+        'PySide6.QtWebEngineWidgets',
         'h2', 'hpack', 'hyperframe',
         'barcode.codex', 'barcode.ean', 'barcode.upc', 'barcode.writer',
     ],

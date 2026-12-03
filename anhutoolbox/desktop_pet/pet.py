@@ -1311,7 +1311,7 @@ class PetWidget(QWidget):
         return self.x() + dx / dist * speed, self.y() + dy / dist * speed
 
     def _follow(self, cur, dist_cur, now):
-        mode = self.cfg.get("follow_mode", "sticky")
+        mode = self.cfg.get("follow_mode", "timid")
         if mode == "off":
             self._set_walk_visual(False)
             return

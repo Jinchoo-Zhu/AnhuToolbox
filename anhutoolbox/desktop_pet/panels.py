@@ -2207,7 +2207,7 @@ class SettingsDialog(QDialog):
         self.bongo_opacity.setValue(int(round(float(c.get("bongo_opacity", 1.0)) * 100)))
         self.bongo_opacity_label.setText(f"{self.bongo_opacity.value()}%")
         self._on_bongo_toggled(self.bongo_mode.isChecked())
-        self._set_combo(self.follow, c.get("follow_mode", "sticky"))
+        self._set_combo(self.follow, c.get("follow_mode", "timid"))
 
         self.sense_all.setChecked(bool(c.get("sense_enabled", True)))
         self.s_idle.setChecked(bool(c.get("sense_idle", True)))
