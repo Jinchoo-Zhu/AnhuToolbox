@@ -423,6 +423,18 @@ class AIChatStore:
             ))
         return messages
 
+    def set_message_request_content(self, message_id, request_content):
+        """在后台读取完成后补写用户消息的模型请求内容。"""
+        request_json = (
+            json.dumps(request_content, ensure_ascii=False)
+            if request_content is not None else "")
+        with self._db:
+            cursor = self._db.execute(
+                "UPDATE messages SET request_content = ? WHERE id = ?",
+                (request_json, int(message_id)),
+            )
+        return cursor.rowcount > 0
+
     def clear(self):
         with self._db:
             self._db.execute("DELETE FROM sessions")

@@ -35,6 +35,14 @@ class ProposedAction:
             "browser_read": "读取当前网页",
             "browser_click": "点击网页元素",
             "browser_fill": "填写网页表单",
+            "browser_screenshot": "查看网页截图",
+            "browser_upload": "上传工作区文件",
+            "workspace_list": "查看工作区目录",
+            "workspace_read": "读取工作区文件",
+            "workspace_search": "搜索工作区",
+            "workspace_write": "写入工作区文件",
+            "workspace_patch": "修改工作区文件",
+            "shell_run": "执行 PowerShell 命令",
         }.get(self.name, self.name)
 
     @property
@@ -94,6 +102,35 @@ class ProposedAction:
                 text = text[:500] + "…"
             return "元素：{}\n填写内容：{}".format(
                 self.arguments["ref"], text)
+        if self.name == "browser_screenshot":
+            return "截取当前网页可见区域并用于视觉分析。"
+        if self.name == "browser_upload":
+            paths = self.arguments["paths"]
+            return "元素：{}\n上传文件数：{}".format(
+                self.arguments["ref"], len(paths))
+        if self.name == "workspace_list":
+            return "工作区路径：{}".format(
+                self.arguments.get("path", "."))
+        if self.name == "workspace_read":
+            return "文件：{}\n行：{}–{}".format(
+                self.arguments["path"],
+                self.arguments.get("start_line", 1),
+                self.arguments.get("end_line", "自动"))
+        if self.name == "workspace_search":
+            return "搜索：{}".format(self.arguments["query"])
+        if self.name == "workspace_write":
+            return "文件：{}\n内容长度：{}".format(
+                self.arguments["path"],
+                len(self.arguments["content"]))
+        if self.name == "workspace_patch":
+            return "文件：{}\n替换 {} 个字符".format(
+                self.arguments["path"],
+                len(self.arguments["old_text"]))
+        if self.name == "shell_run":
+            command = self.arguments["command"]
+            if len(command) > 500:
+                command = command[:500] + "…"
+            return "PowerShell：\n{}".format(command)
         return self.name
 
 
@@ -385,6 +422,183 @@ TOOL_DEFINITIONS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_screenshot",
+            "description": (
+                "截取安小护浏览器当前标签页的可见区域，返回截图文件"
+                "供你进行视觉分析。读取已加载页面时可使用；不得假装"
+                "看到了截图，必须以工具实际返回为准。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_upload",
+            "description": (
+                "把安小护工作区内的一个或多个普通文件上传到当前网页"
+                "带 eN 引用的 file 输入框。上传路径必须位于配置的"
+                "工作区内；用户已明确要求上传时可直接执行。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": "string",
+                        "description": "file 输入框引用，例如 e5。",
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "工作区内的文件路径。",
+                    },
+                },
+                "required": ["ref", "paths"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_list",
+            "description": "列出安小护受限工作区中的目录内容。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "default": ".",
+                        "description": "工作区内的相对路径。",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_read",
+            "description": (
+                "读取安小护工作区中的文本文件，按行返回并保留行号。"
+                "只允许工作区内不超过 2 MB 的文本文件。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {
+                        "type": "integer", "minimum": 1, "default": 1},
+                    "end_line": {
+                        "type": "integer", "minimum": 1},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_search",
+            "description": (
+                "在安小护工作区内按文本搜索文件，返回路径、行号和匹配行。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "path": {
+                        "type": "string", "default": ".",
+                    },
+                    "glob": {
+                        "type": "string",
+                        "default": "*",
+                        "description": "例如 *.py。",
+                    },
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_write",
+            "description": (
+                "在安小护工作区内创建或覆盖 UTF-8 文本文件。"
+                "写入属于有副作用操作，执行前遵守当前权限模式。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "overwrite": {
+                        "type": "boolean", "default": False},
+                },
+                "required": ["path", "content"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_patch",
+            "description": (
+                "在安小护工作区内精确替换文本文件中的一个唯一片段。"
+                "old_text 必须恰好出现一次；修改属于有副作用操作。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                },
+                "required": ["path", "old_text", "new_text"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "shell_run",
+            "description": (
+                "在安小护工作区根目录执行一条 PowerShell 命令，"
+                "返回合并后的输出和退出码。适合构建、运行测试和查看"
+                "版本控制状态；命令执行属于有副作用操作，遵守当前权限模式。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 300,
+                        "default": 120,
+                        "description": "超时秒数。",
+                    },
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 
@@ -568,6 +782,158 @@ def parse_tool_calls(calls):
             except BrowserPolicyError as exc:
                 raise ActionValidationError(str(exc)) from exc
             checked = {"ref": ref, "text": text}
+        elif name == "browser_screenshot":
+            if arguments:
+                raise ActionValidationError("网页截图不接受参数。")
+            checked = {}
+        elif name == "browser_upload":
+            unknown = set(arguments) - {"ref", "paths"}
+            if unknown:
+                raise ActionValidationError(
+                    "上传文件包含未知参数：{}".format(
+                        "、".join(sorted(unknown))))
+            try:
+                ref = normalize_element_ref(arguments.get("ref"))
+            except BrowserPolicyError as exc:
+                raise ActionValidationError(str(exc)) from exc
+            raw_paths = arguments.get("paths")
+            if not isinstance(raw_paths, list) or not 1 <= len(raw_paths) <= 20:
+                raise ActionValidationError(
+                    "上传文件必须提供 1 到 20 个路径。")
+            paths = []
+            for value in raw_paths:
+                path = str(value or "").strip()
+                if not path or "\x00" in path or len(path) > 32767:
+                    raise ActionValidationError("上传文件路径无效。")
+                paths.append(path)
+            checked = {"ref": ref, "paths": paths}
+        elif name == "workspace_list":
+            unknown = set(arguments) - {"path"}
+            if unknown:
+                raise ActionValidationError(
+                    "查看目录包含未知参数。")
+            path = str(arguments.get("path") or ".").strip()
+            if not path or "\x00" in path or len(path) > 4096:
+                raise ActionValidationError("工作区路径无效。")
+            checked = {"path": path}
+        elif name == "workspace_read":
+            unknown = set(arguments) - {
+                "path", "start_line", "end_line"}
+            if unknown:
+                raise ActionValidationError(
+                    "读取文件包含未知参数。")
+            path = str(arguments.get("path") or "").strip()
+            if not path or "\x00" in path or len(path) > 4096:
+                raise ActionValidationError("工作区文件路径无效。")
+            start = _integer(
+                arguments.get("start_line", 1),
+                "起始行", 1, 10_000_000)
+            end = arguments.get("end_line")
+            if end is not None:
+                end = _integer(
+                    end, "结束行", start, 10_000_000)
+                if end - start > 2000:
+                    raise ActionValidationError(
+                        "单次最多读取 2000 行。")
+            checked = {"path": path, "start_line": start}
+            if end is not None:
+                checked["end_line"] = end
+        elif name == "workspace_search":
+            unknown = set(arguments) - {
+                "query", "path", "glob"}
+            if unknown:
+                raise ActionValidationError(
+                    "搜索工作区包含未知参数。")
+            query = str(arguments.get("query") or "")
+            if not query or "\x00" in query or len(query) > 300:
+                raise ActionValidationError("搜索内容无效。")
+            checked = {
+                "query": query,
+                "path": str(arguments.get("path") or ".").strip(),
+                "glob": str(arguments.get("glob") or "*").strip(),
+            }
+            if (
+                not checked["path"]
+                or "\x00" in checked["path"]
+                or len(checked["path"]) > 4096
+            ):
+                raise ActionValidationError("搜索路径无效。")
+            if (
+                not checked["glob"]
+                or "\x00" in checked["glob"]
+                or len(checked["glob"]) > 200
+                or ".." in checked["glob"]
+                or "/" in checked["glob"]
+                or "\\" in checked["glob"]
+            ):
+                raise ActionValidationError("搜索 glob 无效。")
+        elif name == "workspace_write":
+            unknown = set(arguments) - {
+                "path", "content", "overwrite"}
+            if unknown:
+                raise ActionValidationError(
+                    "写入文件包含未知参数。")
+            path = str(arguments.get("path") or "").strip()
+            content = arguments.get("content")
+            if not path or "\x00" in path or len(path) > 4096:
+                raise ActionValidationError("写入文件路径无效。")
+            if not isinstance(content, str):
+                raise ActionValidationError("写入内容必须是文本。")
+            if len(content) > 2_000_000:
+                raise ActionValidationError(
+                    "写入内容超过 200 万字符限制。")
+            overwrite = arguments.get("overwrite", False)
+            if not isinstance(overwrite, bool):
+                raise ActionValidationError(
+                    "overwrite 必须是布尔值。")
+            checked = {
+                "path": path,
+                "content": content,
+                "overwrite": overwrite,
+            }
+        elif name == "workspace_patch":
+            unknown = set(arguments) - {
+                "path", "old_text", "new_text"}
+            if unknown:
+                raise ActionValidationError(
+                    "修改文件包含未知参数。")
+            path = str(arguments.get("path") or "").strip()
+            old_text = arguments.get("old_text")
+            new_text = arguments.get("new_text")
+            if not path or "\x00" in path or len(path) > 4096:
+                raise ActionValidationError("修改文件路径无效。")
+            if (
+                not isinstance(old_text, str)
+                or not old_text
+                or not isinstance(new_text, str)
+            ):
+                raise ActionValidationError("补丁文本无效。")
+            if len(old_text) > 100_000 or len(new_text) > 2_000_000:
+                raise ActionValidationError("补丁内容超过限制。")
+            checked = {
+                "path": path,
+                "old_text": old_text,
+                "new_text": new_text,
+            }
+        elif name == "shell_run":
+            unknown = set(arguments) - {"command", "timeout"}
+            if unknown:
+                raise ActionValidationError(
+                    "执行命令包含未知参数。")
+            command = arguments.get("command")
+            if (
+                not isinstance(command, str)
+                or not command.strip()
+                or "\x00" in command
+                or len(command) > 8000
+            ):
+                raise ActionValidationError("PowerShell 命令无效。")
+            checked = {
+                "command": command,
+                "timeout": _integer(
+                    arguments.get("timeout", 120),
+                    "命令超时", 1, 300),
+            }
         else:
             raise ActionValidationError(
                 "安小护没有执行“{}”的权限。".format(

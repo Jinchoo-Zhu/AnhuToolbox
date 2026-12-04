@@ -8,6 +8,12 @@ httpx==0.28.1
 h2==4.3.0
 websocket-client==1.9.2
 msgpack==1.2.4
+winrt-runtime==4.2.1
+winrt-Windows.Globalization==4!10.0.28000.2957
+winrt-Windows.Graphics.Imaging==4!10.0.28000.2957
+winrt-Windows.Media.Ocr==4!10.0.28000.2957
+winrt-Windows.Storage==4!10.0.28000.2957
+winrt-Windows.Storage.Streams==4!10.0.28000.2957
 
 # 打包 Windows EXE 时需要
 pyinstaller==6.22.2

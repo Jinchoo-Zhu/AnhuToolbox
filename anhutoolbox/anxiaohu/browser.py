@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """安小护可读取和操作的内嵌 Qt WebEngine 浏览器。"""
 
+import base64
 import ipaddress
 import json
+import mimetypes
 import os
 import socket
+import tempfile
 from dataclasses import dataclass, field
 from email.message import Message
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -29,6 +32,10 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
+from .agent_runtime import (
+    AgentRuntimeError, PERMISSION_READ_ONLY, normalize_workspace_root,
+    permission_mode, resolve_workspace_path,
+)
 from .browser_policy import (
     BrowserPolicyError, is_allowed_resource_scheme,
     is_public_ip_address, normalize_agent_url, normalize_element_ref,
@@ -47,6 +54,7 @@ _ACTION_TIMEOUT_MS = 30_000
 _DIRECT_DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000
 _MAX_DIRECT_REDIRECTS = 10
 _DOWNLOAD_TRIGGER_MS = 2_500
+_MAX_AGENT_UPLOAD_BYTES = 16 * 1024 * 1024
 _LOCAL_NAME_SUFFIXES = (
     ".localhost",
     ".local",
@@ -430,6 +438,8 @@ class _AgentWebPage(QWebEnginePage):
     def __init__(self, profile, parent=None):
         super().__init__(profile, parent)
         self._popup_page_factory = None
+        self._upload_paths = []
+        self._upload_consumed = False
 
     def _report_status(self, text):
         owner = self.parent()
@@ -468,7 +478,17 @@ class _AgentWebPage(QWebEnginePage):
         return False, ""
 
     def chooseFiles(self, mode, old_files, accepted_mime_types):
-        self._report_status("已阻止网页选择本地文件。")
+        paths = [
+            path for path in self._upload_paths
+            if os.path.isfile(path)
+        ]
+        self._upload_paths = []
+        self._upload_consumed = bool(paths)
+        if paths:
+            self._report_status(
+                "正在上传工作区文件：{} 个".format(len(paths)))
+            return paths
+        self._report_status("网页选择文件请求没有对应的工作区上传任务。")
         return []
 
 
@@ -482,7 +502,7 @@ class AgentBrowserWindow(QMainWindow):
     download_changed = Signal(str)
     download_finished = Signal(str, bool, object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, persist_session=False):
         super().__init__(parent)
         self.setObjectName("agentBrowserWindow")
         self.setStyleSheet(AGENT_BROWSER_STYLE)
@@ -599,11 +619,21 @@ class AgentBrowserWindow(QMainWindow):
         self.progress.hide()
         root_lo.addWidget(self.progress)
 
-        self.profile = QWebEngineProfile(self)
-        self.profile.setHttpCacheType(
-            QWebEngineProfile.HttpCacheType.MemoryHttpCache)
-        self.profile.setPersistentCookiesPolicy(
-            QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
+        if persist_session:
+            self.profile = QWebEngineProfile(
+                "AnhuToolboxAgentBrowser", self)
+            self.profile.setHttpCacheType(
+                QWebEngineProfile.HttpCacheType.DiskHttpCache)
+            self.profile.setPersistentCookiesPolicy(
+                QWebEngineProfile.PersistentCookiesPolicy
+                .ForcePersistentCookies)
+        else:
+            self.profile = QWebEngineProfile(self)
+            self.profile.setHttpCacheType(
+                QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+            self.profile.setPersistentCookiesPolicy(
+                QWebEngineProfile.PersistentCookiesPolicy
+                .NoPersistentCookies)
         self.profile.downloadRequested.connect(self._on_download_requested)
         self.interceptor = _RequestInterceptor(self)
         self.profile.setUrlRequestInterceptor(self.interceptor)
@@ -1172,24 +1202,60 @@ class AgentBrowserWindow(QMainWindow):
             String(value || '').replace(/\s+/g, ' ').trim().slice(0, limit);
           const visible = (el) => {
             if (!el || !el.isConnected) return false;
-            const style = window.getComputedStyle(el);
+            const view = el.ownerDocument && el.ownerDocument.defaultView;
+            const style = (view || window).getComputedStyle(el);
             const rect = el.getBoundingClientRect();
             return style.display !== 'none'
               && style.visibility !== 'hidden'
               && Number(style.opacity || 1) !== 0
               && rect.width > 0 && rect.height > 0;
           };
-          document.querySelectorAll('[data-anhu-agent-ref]').forEach(
-            el => el.removeAttribute('data-anhu-agent-ref'));
+          const roots = [];
+          const seenRoots = new Set();
+          const registerRoot = (root) => {
+            if (!root || seenRoots.has(root)) return;
+            seenRoots.add(root);
+            roots.push(root);
+            let nodes = [];
+            try {
+              nodes = Array.from(root.querySelectorAll('*'));
+            } catch (_error) {
+              return;
+            }
+            for (const node of nodes) {
+              if (node.shadowRoot) registerRoot(node.shadowRoot);
+              if (String(node.tagName || '').toLowerCase() === 'iframe') {
+                try {
+                  if (node.contentDocument)
+                    registerRoot(node.contentDocument);
+                } catch (_error) {}
+              }
+            }
+          };
+          registerRoot(document);
+          const candidates = [];
+          const seenElements = new Set();
+          for (const root of roots) {
+            let nodes = [];
+            try {
+              nodes = root.querySelectorAll(
+                'a[href],button,input,textarea,select,iframe,' +
+                '[role="button"],[contenteditable="true"]');
+            } catch (_error) {}
+            for (const el of nodes) {
+              if (!seenElements.has(el)) {
+                seenElements.add(el);
+                candidates.push(el);
+              }
+            }
+          }
+          window.__anhuAgentElements = [];
           const elements = [];
-          const candidates = document.querySelectorAll(
-            'a[href],button,input,textarea,select,' +
-            '[role="button"],[contenteditable="true"]');
           for (const el of candidates) {
             if (elements.length >= 80) break;
             if (!visible(el)) continue;
             const ref = 'e' + (elements.length + 1);
-            el.setAttribute('data-anhu-agent-ref', ref);
+            window.__anhuAgentElements.push(el);
             const tag = String(el.tagName || '').toLowerCase();
             const role = clean(
               el.getAttribute('role') || tag || 'element', 32);
@@ -1216,8 +1282,17 @@ class AgentBrowserWindow(QMainWindow):
               href: tag === 'a' ? clean(el.href, 500) : ''
             });
           }
+          const textParts = [];
+          if (document.body && document.body.innerText)
+            textParts.push(document.body.innerText);
+          for (const root of roots.slice(1)) {
+            if (root.body && root.body.innerText)
+              textParts.push(root.body.innerText);
+            else if (root.host)
+              textParts.push(root.textContent || '');
+          }
           const text = clean(
-            (document.body && document.body.innerText) || '',
+            textParts.join('\n'),
             12000);
           return JSON.stringify({
             ok: true,
@@ -1283,8 +1358,8 @@ class AgentBrowserWindow(QMainWindow):
         (() => {
           const clean = (value, limit) =>
             String(value || '').replace(/\\s+/g, ' ').trim().slice(0, limit);
-          const el = document.querySelector(
-            '[data-anhu-agent-ref=' + %s + ']');
+          const index = parseInt(String(%s || '').slice(1), 10) - 1;
+          const el = (window.__anhuAgentElements || [])[index];
           if (!el) return JSON.stringify({ok: false, error: '网页元素已失效，请重新读取页面。'});
           if (el.disabled) return JSON.stringify({ok: false, error: '网页元素当前不可用。'});
           if ((el.getAttribute('aria-disabled') || '').toLowerCase() === 'true')
@@ -1345,8 +1420,8 @@ class AgentBrowserWindow(QMainWindow):
         (() => {
           const clean = (value, limit) =>
             String(value || '').replace(/\\s+/g, ' ').trim().slice(0, limit);
-          const el = document.querySelector(
-            '[data-anhu-agent-ref=' + %s + ']');
+          const index = parseInt(String(%s || '').slice(1), 10) - 1;
+          const el = (window.__anhuAgentElements || [])[index];
           if (!el) return JSON.stringify({ok: false, error: '网页元素已失效，请重新读取页面。'});
           if (el.disabled) return JSON.stringify({ok: false, error: '网页元素当前不可用。'});
           if ((el.getAttribute('aria-disabled') || '').toLowerCase() === 'true')
@@ -1408,6 +1483,171 @@ class AgentBrowserWindow(QMainWindow):
         """ % (ref_json, expected_json, text_json)
         tab.page.runJavaScript(
             script, self._json_callback(callback))
+
+    def arm_upload(self, paths):
+        tab = self._active_tab()
+        if tab is None:
+            return False
+        values = [
+            os.path.abspath(str(path))
+            for path in (paths or [])
+            if os.path.isfile(str(path))
+        ]
+        tab.page._upload_paths = values
+        tab.page._upload_consumed = False
+        return bool(values)
+
+    def upload_ref(self, ref, callback):
+        tab = self._active_tab()
+        if tab is None:
+            callback({"ok": False, "error": "浏览器还没有活动标签页。"})
+            return
+        try:
+            ref = normalize_element_ref(ref)
+        except BrowserPolicyError as exc:
+            callback({"ok": False, "error": str(exc)})
+            return
+        expected = tab.element_signatures.get(ref)
+        if expected is None:
+            callback({
+                "ok": False,
+                "error": "网页元素快照已失效，请重新读取页面。",
+            })
+            return
+        paths = [
+            path for path in tab.page._upload_paths
+            if os.path.isfile(path)
+        ]
+        if not paths:
+            callback({
+                "ok": False,
+                "error": "当前没有待上传的工作区文件。",
+            })
+            return
+        payload = []
+        total_bytes = 0
+        for path in paths:
+            try:
+                total_bytes += os.path.getsize(path)
+            except OSError:
+                callback({
+                    "ok": False,
+                    "error": "无法读取待上传文件：{}".format(
+                        os.path.basename(path)),
+                })
+                return
+            if total_bytes > _MAX_AGENT_UPLOAD_BYTES:
+                callback({
+                    "ok": False,
+                    "error": "本次上传文件总大小超过 16 MB 限制。",
+                })
+                return
+            try:
+                with open(path, "rb") as stream:
+                    encoded = base64.b64encode(
+                        stream.read()).decode("ascii")
+            except OSError:
+                callback({
+                    "ok": False,
+                    "error": "无法读取待上传文件：{}".format(
+                        os.path.basename(path)),
+                })
+                return
+            mime, _encoding = mimetypes.guess_type(path)
+            payload.append({
+                "name": os.path.basename(path),
+                "mime": mime or "application/octet-stream",
+                "data": encoded,
+            })
+        tab.page._upload_paths = []
+        ref_json = json.dumps(ref)
+        expected_json = json.dumps(expected)
+        payload_json = json.dumps(payload, ensure_ascii=True)
+        script = """
+        (() => {
+          const clean = (value, limit) =>
+            String(value || '').replace(/\\s+/g, ' ').trim().slice(0, limit);
+          const index = parseInt(String(%s || '').slice(1), 10) - 1;
+          const el = (window.__anhuAgentElements || [])[index];
+          if (!el || !el.isConnected)
+            return JSON.stringify({ok: false, error: '网页元素已失效，请重新读取页面。'});
+          const tag = String(el.tagName || '').toLowerCase();
+          const role = clean(el.getAttribute('role') || tag || 'element', 32);
+          const label = clean(
+            el.innerText || el.getAttribute('aria-label') ||
+            el.getAttribute('title') || el.getAttribute('name') || '',
+            240) || '(无标签)';
+          const type = tag === 'input'
+            ? clean(el.type || 'text', 32).toLowerCase() : '';
+          const actual = {
+            role,
+            label,
+            type,
+            href: tag === 'a' ? clean(el.href, 500) : ''
+          };
+          const expected = %s;
+          if (Object.keys(expected).some(key => actual[key] !== expected[key]))
+            return JSON.stringify({ok: false, error: '网页元素已变化，请重新读取页面并确认。'});
+          if (!(el instanceof HTMLInputElement) ||
+              String(el.type || '').toLowerCase() !== 'file')
+            return JSON.stringify({ok: false, error: '该元素不是文件上传框。'});
+          if (el.disabled)
+            return JSON.stringify({ok: false, error: '文件上传框当前不可用。'});
+          const payload = %s;
+          const transfer = new DataTransfer();
+          for (const item of payload) {
+            const binary = atob(item.data);
+            const bytes = new Uint8Array(binary.length);
+            for (let index = 0; index < binary.length; index += 1)
+              bytes[index] = binary.charCodeAt(index);
+            transfer.items.add(new File(
+              [bytes], item.name,
+              {type: item.mime || 'application/octet-stream'}
+            ));
+          }
+          el.files = transfer.files;
+          el.dispatchEvent(new Event('input', {bubbles: true}));
+          el.dispatchEvent(new Event('change', {bubbles: true}));
+          return JSON.stringify({ok: true, count: payload.length});
+        })()
+        """ % (ref_json, expected_json, payload_json)
+
+        def injected(result):
+            if isinstance(result, dict) and result.get("ok"):
+                tab.page._upload_consumed = True
+            callback(result)
+
+        tab.page.runJavaScript(
+            script, self._json_callback(injected))
+
+    def screenshot(self):
+        tab = self._active_tab()
+        if tab is None:
+            return {"ok": False, "error": "浏览器还没有活动标签页。"}
+        descriptor, path = tempfile.mkstemp(
+            prefix="anhu_browser_", suffix=".png")
+        os.close(descriptor)
+        try:
+            image = tab.view.grab()
+            if image.isNull() or not image.save(path, "PNG"):
+                return {
+                    "ok": False,
+                    "error": "无法截取当前网页画面。",
+                }
+            return {
+                "ok": True,
+                "path": path,
+                "width": int(image.width()),
+                "height": int(image.height()),
+                "size": int(os.path.getsize(path)),
+                "title": str(tab.title or ""),
+                "url": tab.page.url().toString(),
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "error": "无法保存网页截图：{}".format(exc),
+            }
 
     @staticmethod
     def _json_callback(callback):
@@ -1591,9 +1831,10 @@ class BrowserController(QObject):
 
     command_finished = Signal(str, bool, str, object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, settings_provider=None):
         super().__init__(parent)
         self._window = None
+        self._settings_provider = settings_provider
         self._pending = None
         self._snapshot_url = None
         self._network_manager = None
@@ -1658,7 +1899,8 @@ class BrowserController(QObject):
             if callable(tab_id_getter) else "")
         self._pending = pending
         self._timer.start()
-        if name in ("browser_click", "browser_fill"):
+        if name in (
+                "browser_click", "browser_fill", "browser_upload"):
             if (
                 self._snapshot_url is None
                 or not self._same_url(
@@ -1699,6 +1941,21 @@ class BrowserController(QObject):
                     arguments.get("text"),
                 ))
             return
+        if name == "browser_screenshot":
+            pending["stage"] = "screenshot"
+            self._with_public_page(
+                pending, lambda: self._screenshot(pending))
+            return
+        if name == "browser_upload":
+            pending["stage"] = "uploading"
+            self._with_public_page(
+                pending,
+                lambda: self._upload(
+                    pending,
+                    arguments.get("ref"),
+                    arguments.get("paths"),
+                ))
+            return
         self._finish(False, "不支持的浏览器操作。")
 
     def shutdown(self):
@@ -1732,7 +1989,18 @@ class BrowserController(QObject):
             return self._window
         # BrowserController 是 QObject，不能作为 QMainWindow 的 QWidget
         # parent。窗口由控制器持有并在 shutdown() 中显式释放。
-        window = AgentBrowserWindow()
+        persist_session = False
+        provider = self._settings_provider
+        if callable(provider):
+            try:
+                values = provider()
+                if isinstance(values, dict):
+                    persist_session = bool(
+                        values.get("browser_persist_session"))
+            except Exception:
+                persist_session = False
+        window = AgentBrowserWindow(
+            persist_session=persist_session)
         window.load_finished.connect(self._on_load_finished)
         window.active_tab_load_started.connect(self._on_load_started)
         window.active_tab_changed.connect(
@@ -1867,7 +2135,7 @@ class BrowserController(QObject):
         )
         request.setHeader(
             QNetworkRequest.KnownHeaders.UserAgentHeader,
-            "Mozilla/5.0 AnhuToolbox/1.1.5",
+            "Mozilla/5.0 AnhuToolbox/1.1.6",
         )
         request.setTransferTimeout(_DIRECT_DOWNLOAD_TIMEOUT_MS)
         reply = self._network_manager.get(request)
@@ -2408,7 +2676,7 @@ class BrowserController(QObject):
         if pending.get("stage") == "downloading":
             return
         if pending.get("stage") not in (
-                "after_click", "after_fill"):
+                "after_click", "after_fill", "after_upload"):
             return
         if self._window.is_loading() and attempt < 20:
             QTimer.singleShot(
@@ -2445,3 +2713,142 @@ class BrowserController(QObject):
                     "已填写 {}，".format(ref)))
 
         self._window.fill_ref(ref, text, filled)
+
+    def _screenshot(self, pending):
+        if not self._current_pending(pending):
+            return
+        result = self._window.screenshot()
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._finish(
+                False,
+                str(
+                    result.get("error")
+                    if isinstance(result, dict)
+                    else "无法截取网页画面。"
+                ),
+            )
+            return
+        try:
+            url = normalize_agent_url(result.get("url"))
+        except BrowserPolicyError as exc:
+            self._finish(False, str(exc))
+            return
+        observation = {
+            "title": str(result.get("title") or "网页截图")[:300],
+            "url": url,
+            "screenshot": {
+                "path": str(result.get("path") or ""),
+                "width": int(result.get("width") or 0),
+                "height": int(result.get("height") or 0),
+                "size": int(result.get("size") or 0),
+            },
+            "truncated": False,
+        }
+        provider = self._settings_provider
+        input_image = True
+        if callable(provider):
+            try:
+                values = provider()
+                if isinstance(values, dict):
+                    input_image = bool(
+                        values.get("ai_input_image", True))
+            except Exception:
+                input_image = True
+        screenshot_path = observation["screenshot"]["path"]
+        if (
+                input_image
+                and screenshot_path
+                and observation["screenshot"]["size"] <= 8 * 1024 * 1024
+        ):
+            try:
+                with open(screenshot_path, "rb") as handle:
+                    image_data = base64.b64encode(
+                        handle.read()).decode("ascii")
+                observation["screenshot"]["data_url"] = (
+                    "data:image/png;base64," + image_data)
+            except OSError:
+                pass
+        self._finish(
+            True,
+            "已截取当前网页画面：{}×{}".format(
+                observation["screenshot"]["width"],
+                observation["screenshot"]["height"],
+            ),
+            observation,
+        )
+
+    def _upload(self, pending, ref, paths):
+        if not self._current_pending(pending):
+            return
+        provider = self._settings_provider
+        settings = {}
+        if callable(provider):
+            try:
+                values = provider()
+                if isinstance(values, dict):
+                    settings = values
+            except Exception:
+                settings = {}
+        if permission_mode(settings) == PERMISSION_READ_ONLY:
+            self._finish(
+                False,
+                "当前权限模式为只读，不能把工作区文件上传到网页。",
+            )
+            return
+        workspace = normalize_workspace_root(
+            settings.get("ai_agent_workspace"))
+        if not workspace:
+            self._finish(
+                False,
+                "请先在模型设置中选择安小护工作区，再上传文件。",
+            )
+            return
+        values = []
+        try:
+            for path in paths or []:
+                resolved = resolve_workspace_path(
+                    workspace, path, must_exist=True)
+                if not resolved.is_file():
+                    raise AgentRuntimeError(
+                        "上传目标不是普通文件：{}".format(resolved))
+                values.append(str(resolved))
+        except AgentRuntimeError as exc:
+            self._finish(False, str(exc))
+            return
+        if not values:
+            self._finish(False, "没有可上传的工作区文件。")
+            return
+        if not self._window.arm_upload(values):
+            self._finish(False, "无法准备网页文件上传。")
+            return
+        pending["upload_paths"] = values
+        pending["stage"] = "uploading"
+
+        def uploaded(result):
+            if not self._current_pending(pending):
+                return
+            if not isinstance(result, dict) or not result.get("ok"):
+                self._finish(
+                    False,
+                    str(
+                        result.get("error")
+                        if isinstance(result, dict)
+                        else "无法触发网页文件上传。"
+                    ),
+                )
+                return
+            page = self._window.page
+            if page is None or not bool(
+                    getattr(page, "_upload_consumed", False)):
+                self._finish(
+                    False,
+                    "网页没有接受本次工作区文件上传。")
+                return
+            pending["stage"] = "after_upload"
+            QTimer.singleShot(
+                250,
+                lambda: self._snapshot_after_click(
+                    pending, ref, 0,
+                    "已上传 {} 个文件，".format(len(values))))
+
+        self._window.upload_ref(ref, uploaded)

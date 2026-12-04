@@ -222,6 +222,7 @@ class MainWindow(QMainWindow):
         self._download_purpose = None
         self._pending_ai_action = None
         self._ai_browser_controller = None
+        self._ai_agent_runtime = None
         self._about_dialog = None
         self._pet_controller = DesktopPetController(self)
 
@@ -595,7 +596,7 @@ class MainWindow(QMainWindow):
         self._ai_chat.action_requested.connect(
             self._on_ai_action_requested)
         self._ai_chat.action_cancel_requested.connect(
-            self._cancel_ai_browser_action)
+            self._cancel_ai_action)
         self._ai_chat.browser_requested.connect(
             self._open_ai_browser)
         self._tab_widget.addTab(self._ai_chat, "安小护")
@@ -1657,7 +1658,8 @@ class MainWindow(QMainWindow):
         self._pending_ai_action = None
         if name in (
             "browser_open", "browser_download", "browser_read",
-            "browser_click", "browser_fill",
+            "browser_click", "browser_fill", "browser_screenshot",
+            "browser_upload",
         ):
             try:
                 controller = self._ensure_ai_browser_controller()
@@ -1665,6 +1667,17 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self._notify_ai_action(
                     False, "无法启动安小护浏览器：{}".format(exc))
+            return
+        if name in (
+            "workspace_list", "workspace_read", "workspace_search",
+            "workspace_write", "workspace_patch", "shell_run",
+        ):
+            try:
+                controller = self._ensure_ai_agent_runtime()
+                controller.execute(name, arguments)
+            except Exception as exc:
+                self._notify_ai_action(
+                    False, "无法启动工作区代理：{}".format(exc))
             return
         if name == "start_tcp_server":
             try:
@@ -1900,10 +1913,33 @@ class MainWindow(QMainWindow):
             return self._ai_browser_controller
         from .anxiaohu.browser import BrowserController
 
-        controller = BrowserController(self)
+        controller = BrowserController(
+            self,
+            settings_provider=(
+                self._ai_chat.runtime_settings
+                if hasattr(self, "_ai_chat") else None
+            ),
+        )
         controller.command_finished.connect(
             self._on_ai_browser_finished)
         self._ai_browser_controller = controller
+        return controller
+
+    def _ensure_ai_agent_runtime(self):
+        if self._ai_agent_runtime is not None:
+            return self._ai_agent_runtime
+        from .anxiaohu.agent_runtime import AgentWorkspaceController
+
+        controller = AgentWorkspaceController(
+            settings_provider=(
+                self._ai_chat.runtime_settings
+                if hasattr(self, "_ai_chat") else None
+            ),
+            parent=self,
+        )
+        controller.command_finished.connect(
+            self._on_ai_agent_finished)
+        self._ai_agent_runtime = controller
         return controller
 
     def _open_ai_browser(self):
@@ -1922,6 +1958,22 @@ class MainWindow(QMainWindow):
 
     def _cancel_ai_browser_action(self):
         controller = self._ai_browser_controller
+        if controller is not None:
+            controller.cancel()
+
+    def _cancel_ai_action(self, name):
+        if str(name or "").startswith("browser_"):
+            self._cancel_ai_browser_action()
+        else:
+            self._cancel_ai_agent_action()
+
+    def _on_ai_agent_finished(
+            self, name, ok, message, observation):
+        self._notify_ai_action(
+            ok, message, observation=observation)
+
+    def _cancel_ai_agent_action(self):
+        controller = self._ai_agent_runtime
         if controller is not None:
             controller.cancel()
 
@@ -3811,6 +3863,9 @@ class MainWindow(QMainWindow):
         if self._ai_browser_controller is not None:
             self._ai_browser_controller.shutdown()
             self._ai_browser_controller = None
+        if self._ai_agent_runtime is not None:
+            self._ai_agent_runtime.shutdown()
+            self._ai_agent_runtime = None
         self._save_current_project()
         self._save_global()
         close_child_processes()

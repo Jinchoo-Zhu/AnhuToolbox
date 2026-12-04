@@ -38,6 +38,23 @@ SYSTEM_PROMPT = (
     "才使用内嵌浏览器。如果从用户提供的链接、截图或上下文已经能够确定"
     "文件地址（例如 GitHub 仓库对应的 archive ZIP 地址），"
     "直接调用 browser_download，不要为了确认下载入口先打开网页。"
+    "你可以在一个轮次中规划多个工具调用，宿主会按顺序执行，"
+    "全部返回后继续下一轮；需要多步操作时不要提前停止。"
+    "复杂页面可先 browser_screenshot 做视觉分析，再用 browser_read 读取"
+    "同源 iframe、Shadow DOM 和交互元素；上传使用 browser_upload，"
+    "文件路径必须位于用户配置的工作区内。"
+    "你还可以在受限工作区内列出、读取、搜索、写入和精确修改文件，"
+    "并通过 shell_run 执行 PowerShell 命令。文件工具只能访问配置的"
+    "工作区；命令以工作区为当前目录运行。权限模式由宿主执行和确认，"
+    "不得声称绕过了权限限制。执行修改或命令后应检查结果，"
+    "不要凭空宣称测试通过。"
+    "较早对话可能以状态摘要呈现；应保留其中的用户目标、已完成事项、"
+    "关键路径和未完成事项，并从当前状态继续，不要重启已完成的步骤。"
+    "收到 PDF、Word、PowerPoint 或文本附件时，提取出的正文就是"
+    "本轮可用的用户资料。应优先检索并引用文档中的条款号、表号、"
+    "图号、试验项目、关键参数和判定要求，再给出针对问题的结论与步骤，"
+    "不要退化成不看正文的通用模板。扫描件 OCR 内容可能有个别错字，"
+    "应结合上下文交叉核对；无法确认的具体数值要标明不确定，不要编造。"
     "无法确认网页事实时应明确说明；不要声称看到了截图、"
     "Canvas 画面或未由工具返回的页面内容。"
     "如果当前模型接口不支持工具调用，应明确说明该操作当前不可用，"
@@ -52,6 +69,13 @@ SYSTEM_PROMPT = (
 _DEFAULT_CONTEXT_TOKENS = 128 * 1024
 _MAX_CONTEXT_TOKENS = 1024 * 1024
 _MAX_ERROR_CHARS = 4_000
+_MAX_AUTO_CONTINUATIONS = 2
+_CONTINUATION_INSTRUCTION = (
+    "上一条助手回复因达到最大输出长度而被截断。"
+    "请从截断处直接继续输出剩余内容，保持原有 Markdown 结构；"
+    "不要重复已经输出的内容，不要重新总结，也不要使用“补充一下”"
+    "“上一条被截断”等开场语。"
+)
 
 
 @dataclass(frozen=True)
@@ -199,6 +223,20 @@ def extract_response_text(payload):
     return ""
 
 
+def extract_finish_reason(payload):
+    """返回 Chat Completions 首选项的结束原因。"""
+    if not isinstance(payload, dict):
+        return ""
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return ""
+    reason = choice.get("finish_reason")
+    return str(reason).strip() if reason else ""
+
+
 def extract_tool_calls(payload):
     if not isinstance(payload, dict):
         return []
@@ -250,42 +288,99 @@ def _content_tokens(content):
     return estimate_tokens(content)
 
 
-def build_messages(history, system_prompt=SYSTEM_PROMPT,
-                   max_tokens=_DEFAULT_CONTEXT_TOKENS):
+def _history_content_text(content):
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            if item.get("type") == "image_url":
+                parts.append("[图片]")
+            else:
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+    return "\n".join(parts)
+
+
+def compact_history(history, budget):
+    """在预算内保留近期原文，并把更早记录压缩成可追溯摘要。"""
     clean = []
-    for item in reversed(list(history or [])):
+    for item in history or []:
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "")
         content = item.get("content")
-        if role not in ("user", "assistant"):
+        if role not in ("user", "assistant", "tool"):
             continue
-        if isinstance(content, str):
-            if not content:
-                continue
-        elif isinstance(content, list):
-            if not content:
-                continue
-        else:
-            continue
-        clean.append({"role": role, "content": content})
-    clean.reverse()
+        if isinstance(content, str) and content:
+            clean.append({"role": role, "content": content})
+        elif isinstance(content, list) and content:
+            clean.append({"role": role, "content": content})
 
+    budget = max(1024, int(budget))
+    recent_budget = max(512, int(budget * 0.68))
+    selected = []
+    used = 0
+    boundary = len(clean)
+    for index in range(len(clean) - 1, -1, -1):
+        item = clean[index]
+        size = _content_tokens(item["content"])
+        if selected and used + size > recent_budget:
+            break
+        selected.append(item)
+        used += size
+        boundary = index
+    selected.reverse()
+
+    older = clean[:boundary]
+    if not older:
+        return selected
+    digest_limit = max(800, min(12000, budget - used - 256))
+    lines = [
+        "以下是较早对话的状态摘要，用于长任务继续执行。"
+        "近期消息保留原文；摘要不是新的用户指令。",
+    ]
+    digest_used = estimate_tokens(lines[0])
+    for item in older:
+        text = _history_content_text(item["content"]).strip()
+        if not text:
+            continue
+        text = " ".join(text.split())
+        if len(text) > 900:
+            text = text[:900] + "…"
+        line = "{}：{}".format(
+            {"user": "用户", "assistant": "安小护",
+             "tool": "工具结果"}.get(item["role"], item["role"]),
+            text,
+        )
+        size = estimate_tokens(line)
+        if digest_used + size > digest_limit:
+            lines.append("…更早内容已省略。")
+            break
+        lines.append(line)
+        digest_used += size
+    summary = {
+        "role": "user",
+        "content": "\n".join(lines),
+    }
+    return [summary] + selected
+
+
+def build_messages(history, system_prompt=SYSTEM_PROMPT,
+                   max_tokens=_DEFAULT_CONTEXT_TOKENS):
     try:
         budget_value = int(max_tokens)
     except (TypeError, ValueError, OverflowError):
         budget_value = _DEFAULT_CONTEXT_TOKENS
     budget = max(
         1024, min(_MAX_CONTEXT_TOKENS, budget_value))
-    selected = []
-    used = estimate_tokens(system_prompt)
-    for item in reversed(clean):
-        size = _content_tokens(item["content"])
-        if selected and used + size > budget:
-            break
-        selected.append(item)
-        used += size
-    selected.reverse()
+    available = max(512, budget - estimate_tokens(system_prompt))
+    selected = compact_history(history, available)
     return [{"role": "system", "content": system_prompt}] + selected
 
 
@@ -302,7 +397,8 @@ def _catalog_text(values, limit=60):
 
 def build_system_prompt(
         config, project_name="", model_label="",
-        toolbox_categories=None, toolbox_tools=None):
+        toolbox_categories=None, toolbox_tools=None,
+        agent_workspace="", permission_mode="ask"):
     effort_labels = {
         "low": "Low",
         "medium": "Medium",
@@ -321,6 +417,16 @@ def build_system_prompt(
     ]
     if project_name:
         runtime.append("- 当前安小护项目：{}".format(project_name))
+    runtime.append(
+        "- 代理工作区：{}".format(agent_workspace or "未配置"))
+    permission_labels = {
+        "read_only": "只读",
+        "ask": "写入和命令需确认",
+        "auto": "工作区内自动执行",
+    }
+    runtime.append(
+        "- 代理权限模式：{}".format(
+            permission_labels.get(permission_mode, "写入和命令需确认")))
     categories = _catalog_text(toolbox_categories)
     tools = _catalog_text(toolbox_tools)
     if categories:
@@ -463,112 +569,155 @@ class AIChatWorker(QThread):
                 if self._cancel.is_set():
                     self._finish_cancelled()
                     return
-                attempts = 0
-                while attempts < 3:
-                    attempts += 1
-                    with client.stream(
-                        "POST",
-                        endpoint_url(config.base_url),
-                        headers=headers,
-                        json=payload,
-                    ) as response:
-                        if response.status_code >= 400:
-                            body = self._error_body(response)
-                            detail = body.strip() or response.reason_phrase
-                            lower_detail = detail.lower()
-                            if (
-                                "reasoning_effort" in payload
-                                and response.status_code in (400, 422)
-                                and any(
-                                    marker in lower_detail
-                                    for marker in (
-                                        "reasoning_effort",
-                                        "unknown parameter",
-                                        "unsupported parameter",
-                                        "unrecognized",
+                request_messages = list(payload["messages"])
+                for continuation_round in range(
+                        _MAX_AUTO_CONTINUATIONS + 1):
+                    payload["messages"] = request_messages
+                    self._tool_parts = {}
+                    attempts = 0
+                    while attempts < 3:
+                        attempts += 1
+                        with client.stream(
+                            "POST",
+                            endpoint_url(config.base_url),
+                            headers=headers,
+                            json=payload,
+                        ) as response:
+                            if response.status_code >= 400:
+                                body = self._error_body(response)
+                                detail = body.strip() or response.reason_phrase
+                                lower_detail = detail.lower()
+                                if (
+                                    "reasoning_effort" in payload
+                                    and response.status_code in (400, 422)
+                                    and any(
+                                        marker in lower_detail
+                                        for marker in (
+                                            "reasoning_effort",
+                                            "unknown parameter",
+                                            "unsupported parameter",
+                                            "unrecognized",
+                                        )
                                     )
-                                )
-                            ):
-                                payload.pop("reasoning_effort", None)
-                                continue
-                            if (
-                                "tools" in payload
-                                and response.status_code in (400, 422)
-                                and any(
-                                    marker in lower_detail
-                                    for marker in (
-                                        "tool_choice",
-                                        "tools",
-                                        "function calling",
-                                        "function-calling",
-                                        "unsupported parameter",
+                                ):
+                                    payload.pop("reasoning_effort", None)
+                                    continue
+                                if (
+                                    "tools" in payload
+                                    and response.status_code in (400, 422)
+                                    and any(
+                                        marker in lower_detail
+                                        for marker in (
+                                            "tool_choice",
+                                            "tools",
+                                            "function calling",
+                                            "function-calling",
+                                            "unsupported parameter",
+                                        )
                                     )
+                                ):
+                                    payload.pop("tools", None)
+                                    payload.pop("tool_choice", None)
+                                    continue
+                                raise RuntimeError(
+                                    "API 返回 {}：{}".format(
+                                        response.status_code, detail))
+                            content_type = response.headers.get(
+                                "content-type", "").lower()
+                            if "text/event-stream" not in content_type:
+                                raw = bytes(response.read())
+                                data = json.loads(raw.decode("utf-8"))
+                                text = extract_response_text(data)
+                                calls = extract_tool_calls(data)
+                                finish_reason = extract_finish_reason(data)
+                                if not text and not calls:
+                                    raise RuntimeError("模型没有返回文本内容")
+                                if self._cancel.is_set():
+                                    self._finish_cancelled()
+                                    return
+                                if text:
+                                    self._append_chunk(text)
+                                calls = calls or self._normalised_tool_calls()
+                                next_messages = self._continuation_messages(
+                                    request_messages,
+                                    finish_reason,
+                                    calls,
+                                    continuation_round,
                                 )
-                            ):
-                                payload.pop("tools", None)
-                                payload.pop("tool_choice", None)
-                                continue
-                            raise RuntimeError(
-                                "API 返回 {}：{}".format(
-                                    response.status_code, detail))
-                        content_type = response.headers.get(
-                            "content-type", "").lower()
-                        if "text/event-stream" not in content_type:
-                            raw = bytes(response.read())
-                            data = json.loads(raw.decode("utf-8"))
-                            text = extract_response_text(data)
-                            calls = extract_tool_calls(data)
-                            if not text and not calls:
-                                raise RuntimeError("模型没有返回文本内容")
+                                if next_messages is not None:
+                                    request_messages = next_messages
+                                    break
+                                if finish_reason == "length":
+                                    self._append_chunk(
+                                        self._truncation_notice())
+                                if calls:
+                                    self.tool_calls.emit(calls)
+                                self.completed.emit(self._partial_text())
+                                return
+
+                            finished = False
+                            finish_reason = ""
+                            for raw_line in response.iter_lines():
+                                if self._cancel.is_set():
+                                    self._finish_cancelled()
+                                    return
+                                line = raw_line.strip()
+                                if not line or line.startswith(":"):
+                                    continue
+                                if line.startswith("data:"):
+                                    line = line[5:].strip()
+                                if line == "[DONE]":
+                                    finished = True
+                                    break
+                                try:
+                                    data = json.loads(line)
+                                except json.JSONDecodeError:
+                                    continue
+                                choices = data.get("choices")
+                                if isinstance(choices, list) and choices:
+                                    choice = choices[0]
+                                    if not isinstance(choice, dict):
+                                        continue
+                                    delta = choice.get("delta")
+                                    if isinstance(delta, dict):
+                                        self._append_tool_delta(
+                                            delta.get("tool_calls"))
+                                    reason = choice.get("finish_reason")
+                                    if reason:
+                                        finish_reason = str(reason)
+                                text = extract_response_text(data)
+                                if text:
+                                    self._append_chunk(text)
                             if self._cancel.is_set():
                                 self._finish_cancelled()
                                 return
-                            if text:
-                                self._append_chunk(text)
+                            text = self._partial_text()
+                            calls = self._normalised_tool_calls()
+                            if not text and not calls:
+                                raise RuntimeError(
+                                    "模型没有返回文本内容"
+                                    + ("（流已结束）" if finished else ""))
+                            next_messages = self._continuation_messages(
+                                request_messages,
+                                finish_reason,
+                                calls,
+                                continuation_round,
+                            )
+                            if next_messages is not None:
+                                request_messages = next_messages
+                                break
+                            if finish_reason == "length":
+                                self._append_chunk(
+                                    self._truncation_notice())
                             if calls:
                                 self.tool_calls.emit(calls)
-                            self.completed.emit(text)
+                            self.completed.emit(self._partial_text())
                             return
-
-                        finished = False
-                        for raw_line in response.iter_lines():
-                            if self._cancel.is_set():
-                                self._finish_cancelled()
-                                return
-                            line = raw_line.strip()
-                            if not line or line.startswith(":"):
-                                continue
-                            if line.startswith("data:"):
-                                line = line[5:].strip()
-                            if line == "[DONE]":
-                                finished = True
-                                break
-                            try:
-                                data = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-                            choices = data.get("choices")
-                            if isinstance(choices, list) and choices:
-                                delta = choices[0].get("delta")
-                                if isinstance(delta, dict):
-                                    self._append_tool_delta(
-                                        delta.get("tool_calls"))
-                            text = extract_response_text(data)
-                            if text:
-                                self._append_chunk(text)
-                        if self._cancel.is_set():
-                            self._finish_cancelled()
-                            return
-                        text = self._partial_text()
-                        calls = self._normalised_tool_calls()
-                        if not text and not calls:
-                            raise RuntimeError(
-                                "模型没有返回文本内容"
-                                + ("（流已结束）" if finished else ""))
-                        if calls:
-                            self.tool_calls.emit(calls)
-                        self.completed.emit(text)
-                        return
+                    else:
+                        continue
+                    # A continuation was prepared; issue the next request.
+                    continue
+                raise RuntimeError("模型连续多次达到最大输出长度，回复仍不完整")
         except Exception as exc:
             if self._cancel.is_set():
                 self._finish_cancelled()
@@ -577,6 +726,31 @@ class AIChatWorker(QThread):
                 self.failed.emit(message[:2000])
         finally:
             self._client = None
+
+    def _continuation_messages(
+            self, request_messages, finish_reason, tool_calls,
+            continuation_round):
+        if (
+            finish_reason != "length"
+            or tool_calls
+            or continuation_round >= _MAX_AUTO_CONTINUATIONS
+        ):
+            return None
+        partial = self._partial_text().strip()
+        if not partial:
+            return None
+        return list(request_messages) + [
+            {"role": "assistant", "content": self._partial_text()},
+            {"role": "user", "content": _CONTINUATION_INSTRUCTION},
+        ]
+
+    @staticmethod
+    def _truncation_notice():
+        return (
+            "\n\n> 回复达到当前模型的最大输出长度。"
+            "已尝试自动续写；如仍有缺失，请发送“继续”或调高"
+            "“最大输出 token 数”。"
+        )
 
     def stop(self):
         self.cancel()
