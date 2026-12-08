@@ -29,6 +29,7 @@ from anhutoolbox.main_window import MainWindow, _profile_bool, _profile_int
 from anhutoolbox.app_paths import choose_data_root
 from anhutoolbox import dialogs, toolbox
 from anhutoolbox.dialogs import AnhuInputDialog
+from anhutoolbox.live_file import LiveFileTool
 from anhutoolbox.panels import LogPanel, PresetPanel, SendBar, parse_hex_bytes
 from anhutoolbox.log_writer import AsyncLogWriter
 from anhutoolbox.projects import ProjectManager
@@ -391,7 +392,8 @@ class ToolTests(unittest.TestCase):
         page_classes = (
             HardwareInfoPage, TimestampTool, BaseTool, EncodeTool,
             ChecksumTool, AmountTool, JsonTool, RegexTool, DiffTool,
-            SortTool, QRTool, BarcodeTool, NetworkTool, PacketCaptureTool,
+            SortTool, LiveFileTool, QRTool, BarcodeTool, NetworkTool,
+            PacketCaptureTool,
         )
         for page_class in page_classes:
             page = page_class()

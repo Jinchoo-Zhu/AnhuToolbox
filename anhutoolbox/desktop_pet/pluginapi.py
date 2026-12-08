@@ -46,16 +46,27 @@ KNOWN_PLUGINS = [
     {
         "id": "farm_game",
         "name": "种菜小游戏",
-        "version": "2.0.0",
+        "version": "2.0.1",
         "author": "Anhu 百宝箱",
         "description": "手绘风桌面种菜小游戏：9 种作物、浇水施肥除草除虫、"
-                       "等级土地升级、一键收获。右键小狗即可从桌宠切换到游戏。",
+                       "等级土地升级、一键收获。支持最小化，右键小狗即可"
+                       "从桌宠切换到游戏，也可以随时返回桌宠。",
         "entry": "farmgame.py",
         "menu_label": "🥕 玩种菜小游戏",
         "download_url": "",
-        "bundled_package": "plugin_packages/farm_game-v2.0.0-pyside6.zip",
+        "bundled_package": "plugin_packages/farm_game-v2.0.1-pyside6.zip",
     },
 ]
+
+
+def _version_key(value):
+    """比较插件清单里的数字版本，忽略非数字后缀。"""
+    parts = []
+    for chunk in str(value or "").replace("-", ".").split("."):
+        digits = "".join(ch for ch in chunk if ch.isdigit())
+        if digits:
+            parts.append(int(digits))
+    return tuple(parts)
 
 
 def plugins_root():
@@ -235,6 +246,7 @@ class PluginManager:
         os.makedirs(plugins_root(), exist_ok=True)
         os.makedirs(plugin_data_root(), exist_ok=True)
         self.rescan()
+        self._sync_bundled_plugins()
 
     # ---------------- 在线仓库 ----------------
     def refresh_remote(self):
@@ -270,6 +282,24 @@ class PluginManager:
             info = PluginInfo(d, meta)
             self._installed[info.id] = info
         return self._installed
+
+    def _sync_bundled_plugins(self):
+        """升级旧版内置插件，让已安装用户也能获得随程序修复的版本。"""
+        for meta in KNOWN_PLUGINS:
+            pid = _safe_id(meta.get("id"))
+            info = self._installed.get(pid)
+            if not pid or info is None:
+                continue
+            bundled_version = str(meta.get("version") or "")
+            if _version_key(info.version) >= _version_key(bundled_version):
+                continue
+            package = self.bundled_package_path(pid)
+            if not package:
+                continue
+            try:
+                self.install_from_path(package)
+            except Exception as exc:
+                print("[AnhuToolbox] 自动升级内置插件失败:", exc)
 
     def installed(self):
         return list(self._installed.values())
@@ -482,8 +512,7 @@ class PluginManager:
         if not info:
             return False
         if pid in self._active:
-            self._active[pid][0].show()
-            self._active[pid][0].raise_()
+            self._present_view(self._active[pid][0])
             return True
         try:
             spec = importlib.util.spec_from_file_location(
@@ -509,10 +538,18 @@ class PluginManager:
         self._active[pid] = (view, ctx)
         # 视图关闭时清理登记（用户点窗口 X / 或 request_exit 触发 close）
         view.destroyed.connect(lambda *_: self._forget(pid))
-        view.show()
+        self._present_view(view)
+        return True
+
+    @staticmethod
+    def _present_view(view):
+        """显示插件窗口；最小化时先恢复，随后置顶并激活。"""
+        if view.isMinimized():
+            view.showNormal()
+        else:
+            view.show()
         view.raise_()
         view.activateWindow()
-        return True
 
     def _forget(self, pid):
         self._active.pop(pid, None)

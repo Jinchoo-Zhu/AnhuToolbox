@@ -551,6 +551,7 @@ class PetApp(QObject):
     def _launch_plugin(self, pid):
         """从桌宠切换到插件（游戏）模式：隐藏桌宠相关层，再打开插件窗口。"""
         if self.plugins.is_active(pid):
+            self.plugins.launch(pid)
             return
         self._game_mode = True
         self.set_pet_visible(False)

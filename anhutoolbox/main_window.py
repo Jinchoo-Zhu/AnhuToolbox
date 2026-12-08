@@ -29,6 +29,7 @@ from .tools import (
     DiffTool, SortTool, EncodeTool, ChecksumTool, AmountTool,
     HardwareInfoPage, NetworkTool, PacketCaptureTool,
 )
+from .live_file import LiveFileTool
 from .styles import (GLOBAL_STYLE, STATUS_BAR_STYLE, BG_SIDEBAR, BORDER,
                      TEXT_PRIMARY, TEXT_SECONDARY, prepare_menu)
 from . import settings as cfg
@@ -66,6 +67,7 @@ LIBRARY_GROUPS = [
         ("regex", "正则测试"),
         ("diff", "文本对比"),
         ("sort", "列表排序"),
+        ("live_file", "实时日志"),
     ]),
     ("生成工具", [
         ("qr", "二维码生成"),
@@ -79,7 +81,7 @@ LIBRARY_GROUPS = [
 
 # 工具库默认展示顺序 (与分组一致)
 LIBRARY_ORDER = ["hardware", "timestamp", "base", "encode", "checksum", "amount",
-                 "json", "regex", "diff", "sort", "qr", "barcode",
+                 "json", "regex", "diff", "sort", "live_file", "qr", "barcode",
                  "network", "capture"]
 
 COMM_MODE_INDEX = {
@@ -507,6 +509,7 @@ class MainWindow(QMainWindow):
             "regex": RegexTool(),
             "diff": DiffTool(),
             "sort": SortTool(),
+            "live_file": LiveFileTool(),
             "qr": QRTool(),
             "barcode": BarcodeTool(),
             "network": NetworkTool(self._base_dir),
@@ -3857,6 +3860,9 @@ class MainWindow(QMainWindow):
             hardware = self._library_pages.get("hardware")
             if hardware is not None:
                 hardware.cleanup()
+            live_file = self._library_pages.get("live_file")
+            if live_file is not None:
+                live_file.cleanup()
         self._http_page.cleanup()
         if hasattr(self, "_ai_chat"):
             self._ai_chat.cleanup()

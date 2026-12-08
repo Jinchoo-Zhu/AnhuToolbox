@@ -196,6 +196,50 @@ QDialog QPushButton:default:hover {{
 }}
 """
 
+# 复选框统一规则。独立顶层弹窗不会自动继承主窗口 QSS，因此把这份规则单独
+# 暴露给需要的弹窗复用，保证指示器尺寸、边框和选中图标与主界面一致。
+CHECKBOX_STYLE = f"""
+QCheckBox {{
+    color: {TEXT_SECONDARY};
+    spacing: 5px;
+    background: transparent;
+}}
+QCheckBox:hover {{
+    color: {TEXT_PRIMARY};
+}}
+QCheckBox::indicator {{
+    width: 15px;
+    height: 15px;
+    border-radius: 3px;
+    border: 1px solid {BORDER};
+    background-color: {BG_INPUT};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {BG_INPUT};
+    border-color: {ACCENT};
+    image: url({_CHECK_MARK});
+}}
+QCheckBox::indicator:checked:hover {{
+    background-color: {BG_HOVER};
+}}
+QCheckBox::indicator:checked:disabled {{
+    background-color: {BG_CARD};
+    border-color: {BORDER};
+    image: url({_CHECK_MARK_MUTED});
+}}
+QCheckBox::indicator:hover {{
+    border-color: {BORDER_FOCUS};
+}}
+QCheckBox::indicator:disabled {{
+    background-color: {BG_CARD};
+    border-color: {BORDER};
+}}
+/* 放在 hover 之后：禁用控件即使被鼠标悬停也保持灰色。 */
+QCheckBox:disabled {{
+    color: {TEXT_MUTED};
+}}
+"""
+
 
 def prepare_menu(menu):
     """把 QMenu 统一成主界面风格。
@@ -409,45 +453,7 @@ QPushButton.mode_btn:checked {{
     font-weight: 600;
 }}
 
-QCheckBox {{
-    color: {TEXT_SECONDARY};
-    spacing: 5px;
-    background: transparent;
-}}
-QCheckBox:hover {{
-    color: {TEXT_PRIMARY};
-}}
-QCheckBox::indicator {{
-    width: 15px;
-    height: 15px;
-    border-radius: 3px;
-    border: 1px solid {BORDER};
-    background-color: {BG_INPUT};
-}}
-QCheckBox::indicator:checked {{
-    background-color: {BG_INPUT};
-    border-color: {ACCENT};
-    image: url({_CHECK_MARK});
-}}
-QCheckBox::indicator:checked:hover {{
-    background-color: {BG_HOVER};
-}}
-QCheckBox::indicator:checked:disabled {{
-    background-color: {BG_CARD};
-    border-color: {BORDER};
-    image: url({_CHECK_MARK_MUTED});
-}}
-QCheckBox::indicator:hover {{
-    border-color: {BORDER_FOCUS};
-}}
-QCheckBox::indicator:disabled {{
-    background-color: {BG_CARD};
-    border-color: {BORDER};
-}}
-/* 放在 hover 之后：禁用控件即使被鼠标悬停也保持灰色。 */
-QCheckBox:disabled {{
-    color: {TEXT_MUTED};
-}}
+{CHECKBOX_STYLE}
 
 QFrame#separator {{
     background-color: {BORDER};

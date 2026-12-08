@@ -23,6 +23,7 @@ from anhutoolbox import settings as cfg
 from anhutoolbox import version as toolbox_version
 from anhutoolbox.desktop_pet import config as pet_config
 from anhutoolbox.desktop_pet import assets as pet_assets
+from anhutoolbox.desktop_pet import diary as pet_diary
 from anhutoolbox.desktop_pet import pet as pet_runtime
 from anhutoolbox.desktop_pet.app import PetApp
 from anhutoolbox.desktop_pet.panels import SettingsDialog
@@ -90,6 +91,35 @@ class DesktopPetSettingsTests(unittest.TestCase):
         finally:
             dialog.deleteLater()
             APP.processEvents()
+
+
+class DesktopPetDiaryTests(unittest.TestCase):
+    def test_diary_records_more_events_and_adds_emo_reflection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = pet_diary.DiaryDB(str(Path(temp, "diary.db"))).initialize()
+            today = pet_diary._today_str()
+            try:
+                for kind in pet_diary.EVENT_SENTENCES:
+                    db.record(kind, mood=32, energy=35)
+
+                text = db.diary_text(today)
+                shown = sum(
+                    sentence in text
+                    for sentence in pet_diary.EVENT_SENTENCES.values()
+                )
+
+                self.assertEqual(shown, pet_diary.DIARY_MAX_EVENTS)
+                self.assertIn("3 件", text)
+                self.assertIn("今天心里有点沉", text)
+                self.assertTrue(any(
+                    line in text for line in pet_diary._LOW_ENERGY_LINES
+                ))
+                self.assertTrue(any(
+                    line in text for line in pet_diary._NIGHT_REFLECTIONS
+                ))
+                self.assertEqual(text, db.diary_text(today))
+            finally:
+                db.close()
 
 
 class DesktopPetTrayTests(unittest.TestCase):
@@ -441,7 +471,7 @@ class EmbeddedPetRuntimeTests(unittest.TestCase):
             farm = next(
                 item for item in KNOWN_PLUGINS
                 if item.get("id") == "farm_game")
-            self.assertEqual(farm["version"], "2.0.0")
+            self.assertEqual(farm["version"], "2.0.1")
             package = manager.bundled_package_path("farm_game")
             self.assertTrue(package)
             self.assertTrue(Path(package).is_file())
@@ -453,7 +483,7 @@ class EmbeddedPetRuntimeTests(unittest.TestCase):
             info = manager.install_from_path(package)
             try:
                 self.assertIsNotNone(info)
-                self.assertEqual(info.version, "2.0.0")
+                self.assertEqual(info.version, "2.0.1")
                 self.assertEqual(
                     manager.menu_entries(),
                     [("farm_game", "🥕 玩种菜小游戏")],
@@ -461,6 +491,116 @@ class EmbeddedPetRuntimeTests(unittest.TestCase):
             finally:
                 manager.close_all()
                 APP.processEvents()
+
+    def test_bundled_farm_game_upgrades_legacy_install(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            manager = PluginManager(
+                copy.deepcopy(pet_config.DEFAULT_CONFIG), {})
+            legacy = Path(temp, "legacy_farm_game")
+            legacy.mkdir()
+            (legacy / "plugin.json").write_text(
+                json.dumps({
+                    "id": "farm_game",
+                    "name": "种菜小游戏",
+                    "version": "2.0.0",
+                    "entry": "farmgame.py",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (legacy / "farmgame.py").write_text(
+                "def create_view(ctx):\n    return None\n",
+                encoding="utf-8",
+            )
+            try:
+                manager.install_from_path(legacy)
+                self.assertEqual(manager.get("farm_game").version, "2.0.0")
+            finally:
+                manager.close_all()
+
+            upgraded = PluginManager(
+                copy.deepcopy(pet_config.DEFAULT_CONFIG), {})
+            try:
+                info = upgraded.get("farm_game")
+                self.assertIsNotNone(info)
+                self.assertEqual(info.version, "2.0.1")
+                source = Path(
+                    info.path, "farmgame.py").read_text(encoding="utf-8")
+                self.assertIn("最小化", source)
+                self.assertIn("showMinimized", source)
+            finally:
+                upgraded.close_all()
+                APP.processEvents()
+
+    def test_active_plugin_is_restored_after_minimize(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            manager = PluginManager(
+                copy.deepcopy(pet_config.DEFAULT_CONFIG), {})
+            view = mock.Mock()
+            view.isMinimized.return_value = True
+            manager._installed["farm_game"] = object()
+            manager._active["farm_game"] = (view, None)
+            self.assertTrue(manager.launch("farm_game"))
+            view.showNormal.assert_called_once_with()
+            view.raise_.assert_called_once_with()
+            view.activateWindow.assert_called_once_with()
+            view.show.assert_not_called()
+
+    def test_launch_from_tray_reopens_active_minimized_plugin(self):
+        app = mock.Mock(spec=PetApp)
+        app.plugins = mock.Mock()
+        app.plugins.is_active.return_value = True
+        app.plugins.launch.return_value = True
+        PetApp._launch_plugin(app, "farm_game")
+        app.plugins.launch.assert_called_once_with("farm_game")
+
+    def test_return_to_pet_closes_plugin_and_restores_visuals(self):
+        app = mock.Mock(spec=PetApp)
+        app.plugins = mock.Mock()
+        app._exit_game_visuals = mock.Mock()
+        PetApp._on_plugin_exit(app, "farm_game")
+        app.plugins.close_plugin.assert_called_once_with("farm_game")
+        app._exit_game_visuals.assert_called_once_with()
+
+    def test_farm_game_minimizes_and_returns_to_visible_pet(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            tray = QSystemTrayIcon(QIcon(), None)
+            with mock.patch(
+                    "anhutoolbox.desktop_pet.app.QTimer.singleShot"), \
+                    mock.patch(
+                        "anhutoolbox.desktop_pet.app.winapi.register_hotkey",
+                        return_value=True), \
+                    mock.patch(
+                        "anhutoolbox.desktop_pet.app.winapi.unregister_hotkey"):
+                pet = PetApp(APP, host_tray=tray)
+                try:
+                    package = pet.plugins.bundled_package_path("farm_game")
+                    pet.plugins.install_from_path(package)
+                    pet._launch_plugin("farm_game")
+                    APP.processEvents()
+                    view = pet.plugins._active["farm_game"][0]
+                    minimize = next(
+                        button for button in view.findChildren(QPushButton)
+                        if button.text() == "最小化"
+                    )
+                    self.assertFalse(pet.pet.isVisible())
+                    minimize.click()
+                    APP.processEvents()
+                    self.assertTrue(pet.plugins.is_active("farm_game"))
+                    pet._launch_plugin("farm_game")
+                    APP.processEvents()
+                    self.assertFalse(view.isMinimized())
+                    view.ctx.request_exit()
+                    APP.processEvents()
+                    self.assertFalse(pet.plugins.is_active("farm_game"))
+                    self.assertTrue(pet.pet.isVisible())
+                finally:
+                    pet.shutdown()
+                    APP.processEvents()
+            tray.deleteLater()
+            APP.processEvents()
 
     def test_plugin_update_failure_restores_previous_version(self):
         with tempfile.TemporaryDirectory() as temp:

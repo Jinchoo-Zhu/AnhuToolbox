@@ -2135,7 +2135,7 @@ class BrowserController(QObject):
         )
         request.setHeader(
             QNetworkRequest.KnownHeaders.UserAgentHeader,
-            "Mozilla/5.0 AnhuToolbox/1.1.6",
+            "Mozilla/5.0 AnhuToolbox/1.1.7",
         )
         request.setTransferTimeout(_DIRECT_DOWNLOAD_TIMEOUT_MS)
         reply = self._network_manager.get(request)

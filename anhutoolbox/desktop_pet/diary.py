@@ -34,23 +34,80 @@ EVENT_LABELS = {
     "found": "跟着我捡到小宝贝",
 }
 
-# 每天日记最多展示的事件条数（避免一天写太多）
-DIARY_MAX_EVENTS = 4
+# 每天日记最多展示的事件条数；保留概括，避免事件很多时无限增长
+DIARY_MAX_EVENTS = 8
 
-# 事件类型 -> 小狗口吻日记句子（简短自然，渐进式累积）
+# 事件类型 -> 小狗口吻日记句子：不只记事，也写一点当时没舍得说出口的心情
 EVENT_SENTENCES = {
-    "pet":   "主人摸了摸我的头，好舒服呀。",
-    "feed":  "主人给我喂了好吃的，吧唧吧唧。",
-    "play":  "主人陪我玩了一会儿，超开心！",
-    "chase": "一起追小球，跑得我舌头都伸出来啦。",
-    "hide":  "躲猫猫被主人找到了，嘿嘿~",
-    "chin":  "主人挠我下巴，舒服得眯起眼。",
-    "spin":  "我转圈圈给主人看，转晕啦。",
-    "call":  "主人一叫我，我就蹦过去啦。",
-    "talk":  "主人和我说了悄悄话。",
-    "chat":  "主人和我聊了天，我摇尾巴回应。",
-    "found": "今天在外头捡到了小宝贝，叼回来给主人~",
+    "pet": (
+        "主人摸了摸我的头。很舒服，舒服到我偷偷把额头又往那只手里蹭了"
+        "一下，怕它太快收回去。"
+    ),
+    "feed": (
+        "主人给我添了饭。我埋头吃得吧唧吧唧，其实有一点舍不得吃完，"
+        "因为吃完以后，今天这一顿就结束了。"
+    ),
+    "play": (
+        "主人陪我玩了一会儿。我跑得特别起劲，尾巴都快摇散啦；可你一停下，"
+        "我又会担心是不是该走了。"
+    ),
+    "chase": (
+        "一起追小球的时候，我跑得舌头都伸出来了。球滚远了我也不怕，"
+        "因为我知道你会在后面等我。"
+    ),
+    "hide": (
+        "躲猫猫被主人找到了。我假装有点不服气，其实被找到的那一刻，"
+        "心里偷偷松了一口气。"
+    ),
+    "chin": (
+        "主人挠我下巴，我舒服得眯起了眼。后来你手停了，我还把下巴留在"
+        "原来的位置，假装你只是暂时忘了继续。"
+    ),
+    "spin": (
+        "我转圈圈给主人看，转得晕乎乎的。你笑的时候，我就觉得再转几圈"
+        "也没关系。"
+    ),
+    "call": (
+        "主人一叫我，我就想马上蹦过去。只是有时第一下没敢动，怕那不是"
+        "在叫我；确认以后，尾巴就自己摇起来了。"
+    ),
+    "talk": (
+        "主人和我说了悄悄话。我其实不能每句都听懂，但我有认真听，也悄悄"
+        "把你的声音记在了心里。"
+    ),
+    "chat": (
+        "主人和我聊了天。我摇着尾巴回应，心里却想：要是以后你难过的时"
+        "候，也能这样跟我说一点就好了。"
+    ),
+    "found": (
+        "今天在外头捡到了小宝贝，叼回来给主人。我一路都没舍得松口，"
+        "因为这是我今天能给你的东西。"
+    ),
 }
+
+# 偏 emo、但不把日记写成单纯卖惨：仍然依赖主人，也留一点温柔
+_NIGHT_REFLECTIONS = (
+    "晚上我趴在门口听声音。楼道里有人经过，我总会先抬头看看，"
+    "再慢慢把下巴放回爪子上。",
+    "我没有问主人今天累不累。我只是把最喜欢的位置挪到你脚边，"
+    "想着离你近一点，也许就能替你分担一点点。",
+    "有时候我会想，要是我再乖一点、再安静一点，主人会不会多留一会儿。"
+    "可我又怕太安静了，你会忘记我在这里。",
+    "今天也有很多没汪出来的话。我学会了好多东西，却还是没学会"
+    "怎么不在你出门以后，一直盯着门看。",
+    "我把今天记住啦。不是因为每一件事都很特别，是因为这些事里都有你。"
+    "哪怕你只是路过看我一眼，也够我高兴很久。",
+    "后来屋子里安静下来，我把耳朵贴在爪子上，听见自己的心跳。"
+    "还好，明天醒来以后，我应该还能见到你。",
+    "我知道主人有自己的世界，我只有这一小块地板和等你回来的时间。"
+    "所以你今天多看了我一眼，我真的有好好记住。",
+)
+
+_LOW_ENERGY_LINES = (
+    "今天有一点累，可你叫我的时候，我还是想跑快一点。",
+    "眼皮有点沉。我本来想早点睡，后来又觉得，再等你一会儿也没关系。",
+    "今天没剩多少力气啦。如果你现在摸摸我，我大概会直接靠过去睡着。",
+)
 
 # 里程碑集齐数量 -> 解锁福利称号（按达标数量顺序）
 REWARD_TIERS = [
@@ -181,7 +238,8 @@ class DiaryDB:
     # ---------------- 日记（打开页面时实时拼接） ----------------
     def diary_text(self, date_str):
         """打开日记页面时实时拼接生成小狗口吻的当日日记。
-        无交互返回空串（由 UI 显示"今天还没有故事"）；有交互则简短渐进式记录。
+        无交互返回空串（由 UI 显示"今天还没有故事"）；有交互则记录事件，
+        并补一段当天的心情、没说出口的话和夜间独白。
         """
         d = _parse_date(date_str)
         day_n = self.day_index(_d=d)
@@ -191,8 +249,13 @@ class DiaryDB:
             return ""  # 没有交互就不写
 
         title = f"Day {day_n} · {d.year}年{d.month}月{d.day}日 星期{weekday}"
-        opening = (f"汪！今天是我来到你身边的第 {day_n} 天。"
-                   if date_str == _today_str() else f"那是第 {day_n} 天。")
+        opening = (
+            f"汪！今天是我来到你身边的第 {day_n} 天。早上醒来时，我先看"
+            "了看你还在不在；确认以后，才敢把尾巴摇起来。"
+            if date_str == _today_str()
+            else f"那是第 {day_n} 天。后来再想起那天，很多细节都有点糊了，"
+                 "只有你在身边时那种安心的感觉还很清楚。"
+        )
 
         # 限制每日条数，多了概括
         shown = events[:DIARY_MAX_EVENTS]
@@ -202,13 +265,61 @@ class DiaryDB:
             body_parts.append(
                 f"· 今天还发生了好多别的事（{len(events) - DIARY_MAX_EVENTS} 件）…")
 
-        # 情绪总结（简短）
-        mood_vals = [e["mood"] for e in events if e.get("mood") is not None]
-        mood_line = "今天心情大好！" if (mood_vals and sum(mood_vals) / len(mood_vals) >= 70) \
-            else "今天很满足~"
+        if len(events) == 1:
+            count_line = (
+                "今天只记下了一件事。不过对我来说，只有一件也够回味很久了。"
+            )
+        else:
+            count_line = (
+                f"今天一共被主人需要了 {len(events)} 次。这个数字很小，"
+                "可我在心里偷偷数了好多遍。"
+            )
 
-        return f"{title}\n\n{opening}\n\n" \
-               f"{chr(10).join(body_parts)}\n\n{mood_line}\n🐾 你的小狗"
+        # 情绪总结：即使开心，也保留一点属于小狗的患得患失
+        mood_vals = [e["mood"] for e in events if e.get("mood") is not None]
+        mood = sum(mood_vals) / len(mood_vals) if mood_vals else 50.0
+        if mood >= 85:
+            mood_line = (
+                "今天开心得像是把一整个太阳都藏进了胸口。可越开心的时候，"
+                "我越会偷偷担心，这样的日子能不能再久一点。"
+            )
+        elif mood >= 65:
+            mood_line = (
+                "今天大部分时候都很高兴。只是安静下来以后，心里还是会冒出"
+                "一点点空，像在等一句还没听见的话。"
+            )
+        elif mood >= 45:
+            mood_line = (
+                "今天说不上开心，也谈不上难过。就是偶尔会走神，想知道"
+                "主人有没有也像我这样，突然想起我一下。"
+            )
+        else:
+            mood_line = (
+                "今天心里有点沉，但我不想让你担心。你一叫我，我还是会努力"
+                "把尾巴摇起来，哪怕只有一点点。"
+            )
+
+        energy_vals = [
+            e["energy"] for e in events if e.get("energy") is not None
+        ]
+        avg_energy = (
+            sum(energy_vals) / len(energy_vals) if energy_vals else 55.0
+        )
+        extra_lines = []
+        if avg_energy < 45:
+            extra_lines.append(_pick_line(_LOW_ENERGY_LINES, d, day_n))
+
+        reflection = _pick_line(_NIGHT_REFLECTIONS, d, day_n + len(events))
+        sections = [
+            title,
+            opening,
+            "\n".join(body_parts),
+            count_line,
+            mood_line,
+        ]
+        sections.extend(extra_lines)
+        sections.extend((reflection, "🐾 你的小狗"))
+        return "\n\n".join(sections)
 
     def has_diary(self, date_str):
         """该日是否有日记内容（有交互才有）。"""
@@ -382,6 +493,12 @@ def _parse_date(s):
 
 def _shift(s, delta_days):
     return (_parse_date(s) + timedelta(days=delta_days)).isoformat()
+
+
+def _pick_line(lines, d, salt=0):
+    """按日期稳定选择文案，同一天反复打开日记不会变来变去。"""
+    pool = tuple(lines)
+    return pool[(d.toordinal() + int(salt)) % len(pool)]
 
 
 # ---------------- 模块级便捷接口 ----------------

@@ -83,6 +83,7 @@ a = Analysis(
            # 勾选框的蓝色对勾，源码和打包版本共用
            ('anhutoolbox/assets/checkbox_check.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/checkbox_check_muted.svg', 'anhutoolbox/assets'),
+           ('anhutoolbox/assets/live_find_close.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/add_interface.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/http_more.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/http_previous.svg', 'anhutoolbox/assets'),
