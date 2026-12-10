@@ -980,6 +980,30 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("comparetimestamp", installer)
         self.assertIn("AnhuToolbox_Setup_{#MyAppVersion}", installer)
 
+    def test_silent_installer_force_closes_legacy_application_instances(self):
+        installer = (ROOT / "installer.iss").read_text(encoding="utf-8")
+        self.assertIn(
+            "function PrepareToInstall(var NeedsRestart: Boolean): String;",
+            installer,
+        )
+        self.assertIn("if not WizardSilent() then", installer)
+        self.assertIn(
+            "TaskKill := ExpandConstant('{sys}\\taskkill.exe');",
+            installer,
+        )
+        self.assertIn(
+            "'/F /T /IM \"' + ExpandConstant('{#MyAppExeName}') + '\"'",
+            installer,
+        )
+        self.assertIn(
+            "ewWaitUntilTerminated, ResultCode)",
+            installer,
+        )
+        self.assertIn(
+            "if (ResultCode <> 0) and (ResultCode <> 128) then",
+            installer,
+        )
+
     def test_skip_version_is_persisted(self):
         release = ReleaseInfo(
             version="9.9.9",

@@ -204,6 +204,43 @@ begin
       mbInformation, MB_OK);
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TaskKill: String;
+  TaskKillParams: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  NeedsRestart := False;
+
+  // 1.1.7 的旧更新器只传 /CLOSEAPPLICATIONS；百宝箱可能仍有隐藏的
+  // 托盘实例占用文件，导致静默安装退出。
+  // 静默升级时由安装包自身清理残留实例，不依赖旧更新器的新参数。
+  if not WizardSilent() then
+    exit;
+
+  TaskKill := ExpandConstant('{sys}\taskkill.exe');
+  TaskKillParams :=
+    '/F /T /IM "' + ExpandConstant('{#MyAppExeName}') + '"';
+  Log('Stopping legacy application processes before silent update.');
+  if not Exec(
+      TaskKill, TaskKillParams, '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode) then
+  begin
+    Result :=
+      '无法清理正在运行的 Anhu百宝箱，系统更新已停止。' +
+      '请关闭所有百宝箱窗口后重试。';
+    exit;
+  end;
+  Log(Format('Legacy application cleanup exit code: %d', [ResultCode]));
+
+  // taskkill 在没有匹配进程时返回 128；其他非零值表示清理失败。
+  if (ResultCode <> 0) and (ResultCode <> 128) then
+    Result :=
+      '无法关闭正在运行的 Anhu百宝箱，系统更新已停止。' +
+      '请手动退出百宝箱后重试。';
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   StateFile: String;
