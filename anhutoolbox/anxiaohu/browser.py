@@ -32,6 +32,7 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
+from .agent_policy import PERMISSION_SCOPE_FULL, permission_scope
 from .agent_runtime import (
     AgentRuntimeError, PERMISSION_READ_ONLY, normalize_workspace_root,
     permission_mode, resolve_workspace_path,
@@ -42,6 +43,7 @@ from .browser_policy import (
     normalize_fill_text,
 )
 from ..styles import _find_assets_dir
+from ..version import __version__
 from ..path_actions import reveal_path
 from ..ui_tokens import AGENT_BROWSER_STYLE
 
@@ -112,6 +114,43 @@ def unique_download_file_name(directory, file_name, exists=None):
         if number > 9_999:
             raise OSError("无法生成不重复的下载文件名。")
     return candidate
+
+
+def _download_directory(settings_provider):
+    """按当前对话权限返回下载目录，错误时返回空目录和原因。"""
+    settings = {}
+    if callable(settings_provider):
+        try:
+            values = settings_provider()
+            if isinstance(values, dict):
+                settings = values
+        except Exception:
+            settings = {}
+    scope = permission_scope(settings) if callable(settings_provider) else (
+        PERMISSION_SCOPE_FULL)
+    if scope == PERMISSION_SCOPE_FULL:
+        directory = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation)
+        if not directory:
+            return "", "无法确定下载文件夹。"
+    else:
+        try:
+            workspace = normalize_workspace_root(
+                settings.get("ai_agent_workspace"))
+        except (OSError, ValueError):
+            workspace = ""
+        if not workspace:
+            return "", "请先在当前对话下方选择项目文件夹，再下载文件。"
+        try:
+            directory = str(resolve_workspace_path(
+                workspace, "下载", permission_scope=scope))
+        except AgentRuntimeError as exc:
+            return "", str(exc)
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError:
+        return "", "无法创建下载文件夹。"
+    return directory, ""
 
 
 def _format_download_bytes(value):
@@ -486,9 +525,9 @@ class _AgentWebPage(QWebEnginePage):
         self._upload_consumed = bool(paths)
         if paths:
             self._report_status(
-                "正在上传工作区文件：{} 个".format(len(paths)))
+                "正在上传文件：{} 个".format(len(paths)))
             return paths
-        self._report_status("网页选择文件请求没有对应的工作区上传任务。")
+        self._report_status("网页选择文件请求没有对应的上传任务。")
         return []
 
 
@@ -515,6 +554,7 @@ class AgentBrowserWindow(QMainWindow):
         self._next_download_id = 1
         self._downloads_dialog = None
         self._download_trigger_ai = False
+        self._settings_provider = None
         self.setWindowTitle("安小护浏览器")
         self.resize(1120, 760)
         self.setMinimumSize(760, 520)
@@ -989,6 +1029,9 @@ class AgentBrowserWindow(QMainWindow):
         self._downloads.pop(record.download_id, None)
         self.download_changed.emit(record.download_id)
 
+    def set_settings_provider(self, provider):
+        self._settings_provider = provider
+
     def _on_download_requested(self, request):
         ai_triggered = bool(self._download_trigger_ai)
         self._clear_download_trigger()
@@ -999,23 +1042,13 @@ class AgentBrowserWindow(QMainWindow):
                 pass
             self.set_status("已阻止网页在空闲时自动下载。")
             return
-        directory = QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.DownloadLocation)
-        if not directory:
+        directory, error = _download_directory(self._settings_provider)
+        if error:
             try:
                 request.cancel()
             except Exception:
                 pass
-            self.set_status("无法确定下载文件夹。")
-            return
-        try:
-            os.makedirs(directory, exist_ok=True)
-        except OSError:
-            try:
-                request.cancel()
-            except Exception:
-                pass
-            self.set_status("无法创建下载文件夹。")
+            self.set_status(error)
             return
         suggested = sanitize_download_file_name(
             getattr(request, "suggestedFileName", lambda: "")())
@@ -1521,7 +1554,7 @@ class AgentBrowserWindow(QMainWindow):
         if not paths:
             callback({
                 "ok": False,
-                "error": "当前没有待上传的工作区文件。",
+                "error": "当前没有待上传的文件。",
             })
             return
         payload = []
@@ -1872,6 +1905,13 @@ class BrowserController(QObject):
             pending["stage"] = "direct_dns"
             pending["direct_redirects"] = 0
             pending["direct_committed"] = False
+            if callable(self._settings_provider):
+                try:
+                    values = self._settings_provider()
+                    if isinstance(values, dict):
+                        pending["execution_settings"] = dict(values)
+                except Exception:
+                    pending["execution_settings"] = {}
             pending["download_id"] = "direct-{}".format(
                 self._next_direct_download_id)
             self._next_direct_download_id += 1
@@ -2001,6 +2041,7 @@ class BrowserController(QObject):
                 persist_session = False
         window = AgentBrowserWindow(
             persist_session=persist_session)
+        window.set_settings_provider(self._settings_provider)
         window.load_finished.connect(self._on_load_finished)
         window.active_tab_load_started.connect(self._on_load_started)
         window.active_tab_changed.connect(
@@ -2135,7 +2176,7 @@ class BrowserController(QObject):
         )
         request.setHeader(
             QNetworkRequest.KnownHeaders.UserAgentHeader,
-            "Mozilla/5.0 AnhuToolbox/1.1.7",
+            f"Mozilla/5.0 AnhuToolbox/{__version__}",
         )
         request.setTransferTimeout(_DIRECT_DOWNLOAD_TIMEOUT_MS)
         reply = self._network_manager.get(request)
@@ -2203,15 +2244,13 @@ class BrowserController(QObject):
             return False
         if pending.get("direct_file") is not None:
             return True
-        directory = QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.DownloadLocation)
-        if not directory:
-            self._direct_fail(pending, "无法确定下载文件夹。")
-            return False
-        try:
-            os.makedirs(directory, exist_ok=True)
-        except OSError:
-            self._direct_fail(pending, "无法创建下载文件夹。")
+        execution_settings = pending.get("execution_settings")
+        settings_provider = self._settings_provider
+        if isinstance(execution_settings, dict):
+            settings_provider = lambda: execution_settings
+        directory, error = _download_directory(settings_provider)
+        if error:
+            self._direct_fail(pending, error)
             return False
 
         suggested = ""
@@ -2792,22 +2831,24 @@ class BrowserController(QObject):
         if permission_mode(settings) == PERMISSION_READ_ONLY:
             self._finish(
                 False,
-                "当前权限模式为只读，不能把工作区文件上传到网页。",
+                "当前权限模式为只读，不能把文件上传到网页。",
             )
             return
+        scope = permission_scope(settings)
         workspace = normalize_workspace_root(
             settings.get("ai_agent_workspace"))
-        if not workspace:
+        if not workspace and scope != PERMISSION_SCOPE_FULL:
             self._finish(
                 False,
-                "请先在模型设置中选择安小护工作区，再上传文件。",
+                "请先在当前对话下方选择项目文件夹，再上传文件。",
             )
             return
         values = []
         try:
             for path in paths or []:
                 resolved = resolve_workspace_path(
-                    workspace, path, must_exist=True)
+                    workspace, path, must_exist=True,
+                    permission_scope=scope)
                 if not resolved.is_file():
                     raise AgentRuntimeError(
                         "上传目标不是普通文件：{}".format(resolved))
@@ -2816,7 +2857,7 @@ class BrowserController(QObject):
             self._finish(False, str(exc))
             return
         if not values:
-            self._finish(False, "没有可上传的工作区文件。")
+            self._finish(False, "没有可上传的文件。")
             return
         if not self._window.arm_upload(values):
             self._finish(False, "无法准备网页文件上传。")
@@ -2842,7 +2883,7 @@ class BrowserController(QObject):
                     getattr(page, "_upload_consumed", False)):
                 self._finish(
                     False,
-                    "网页没有接受本次工作区文件上传。")
+                    "网页没有接受本次文件上传。")
                 return
             pending["stage"] = "after_upload"
             QTimer.singleShot(

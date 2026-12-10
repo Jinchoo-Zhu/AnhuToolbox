@@ -2621,13 +2621,19 @@ class DiaryDialog(QDialog):
 class MilestoneDialog(QDialog):
     """🌟 里程碑《第一次》：隐藏彩蛋时间线，集齐数量解锁福利称号。"""
 
-    def __init__(self, cfg=None, parent=None):
+    def __init__(self, cfg=None, parent=None, collection_view=False):
         super().__init__(parent)
         self.setObjectName("root")
-        self.setWindowTitle("🌟 里程碑 · 第一次")
+        self._collection_view = bool(collection_view)
+        self.setWindowTitle(
+            "🐾 狗狗收藏册" if self._collection_view
+            else "🌟 里程碑 · 第一次")
         self.cfg = cfg or cfgmod.DEFAULT_CONFIG
         apply_theme(self, self.cfg)
-        self.resize(840, 580)
+        if self._collection_view:
+            self.resize(560, 660)
+        else:
+            self.resize(840, 580)
 
         self.db = diary_mod.get_db()
         self._build()
@@ -2661,6 +2667,8 @@ class MilestoneDialog(QDialog):
         }
 
         title = QLabel(
+            "<b style='color:#d6497a; font-size:14pt;'>🐾 狗狗收藏册</b>"
+            if self._collection_view else
             "<b style='color:#d6497a; font-size:14pt;'>🌟 关于我们的「第一次」</b>")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(title)
@@ -2754,6 +2762,11 @@ class MilestoneDialog(QDialog):
         rv.addWidget(g_coll, 1)
 
         cols.addWidget(right)
+
+        if self._collection_view:
+            left.hide()
+            g_badge.hide()
+            right.setFixedWidth(480)
 
         close_btn = QPushButton("关闭")
         close_btn.clicked.connect(self.accept)

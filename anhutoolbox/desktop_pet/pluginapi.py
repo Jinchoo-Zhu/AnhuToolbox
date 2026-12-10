@@ -37,6 +37,8 @@ import zipfile
 import tempfile
 import importlib.util
 
+from PySide6.QtCore import QEvent, QObject, Signal
+
 from . import config as cfgmod
 
 MANIFEST = "plugin.json"
@@ -233,14 +235,18 @@ class PluginContext:
             fn(self.id)
 
 
-class PluginManager:
+class PluginManager(QObject):
     """扫描/安装/卸载/加载插件；本体在启动时创建一个实例并常驻。"""
 
+    plugin_closed = Signal(str)
+
     def __init__(self, cfg, hooks=None):
+        super().__init__()
         self.cfg = cfg
         self.hooks = hooks or {}
         self._installed = {}     # id -> PluginInfo
         self._active = {}        # id -> (view, handle) 正在运行的插件窗口
+        self._closing = {}       # id -> view，用户已点关闭、等待隐藏事件
         self._remote = []        # 在线仓库索引条目（refresh_remote 填充）
         self._remote_note = ""   # 最近一次拉取结果说明
         os.makedirs(plugins_root(), exist_ok=True)
@@ -503,6 +509,9 @@ class PluginManager:
     def is_active(self, pid):
         return pid in self._active
 
+    def has_active_plugins(self):
+        return bool(self._active)
+
     def create_context(self, info):
         return PluginContext(self, info, self.cfg, self.hooks)
 
@@ -536,8 +545,9 @@ class PluginManager:
         if view is None:
             return False
         self._active[pid] = (view, ctx)
-        # 视图关闭时清理登记（用户点窗口 X / 或 request_exit 触发 close）
-        view.destroyed.connect(lambda *_: self._forget(pid))
+        view.installEventFilter(self)
+        view.destroyed.connect(
+            lambda *_: self._handle_view_destroyed(pid))
         self._present_view(view)
         return True
 
@@ -551,8 +561,37 @@ class PluginManager:
         view.raise_()
         view.activateWindow()
 
-    def _forget(self, pid):
+    def eventFilter(self, watched, event):
+        """用户点插件窗口 X 时，关闭后通知宿主恢复桌宠。"""
+        pid = next(
+            (key for key, (view, _ctx) in self._active.items()
+             if view is watched),
+            "",
+        )
+        if pid and event.type() == QEvent.Type.Close:
+            self._closing[pid] = watched
+        elif pid and event.type() == QEvent.Type.Hide:
+            if self._closing.pop(pid, None) is watched:
+                self._finish_user_close(pid, watched)
+        return super().eventFilter(watched, event)
+
+    def _finish_user_close(self, pid, view):
+        entry = self._active.get(pid)
+        if entry is None or entry[0] is not view:
+            return
+        try:
+            visible = view.isVisible()
+        except RuntimeError:
+            visible = False
+        if visible:
+            return
         self._active.pop(pid, None)
+        self.plugin_closed.emit(pid)
+
+    def _handle_view_destroyed(self, pid):
+        self._closing.pop(pid, None)
+        if self._active.pop(pid, None) is not None:
+            self.plugin_closed.emit(pid)
 
     def close_plugin(self, pid):
         entry = self._active.get(pid)

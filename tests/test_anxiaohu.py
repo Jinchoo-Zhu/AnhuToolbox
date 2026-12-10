@@ -3,7 +3,10 @@
 
 import json
 import os
+import shutil
 import socket
+import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -13,22 +16,38 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+import httpx
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import (
-    QEventLoop, QMimeData, QPoint, Qt, QTimer, QUrl, Signal,
+    QEventLoop, QMimeData, QPoint, QProcess, QProcessEnvironment, Qt,
+    QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QScrollArea
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QLabel, QLineEdit, QPushButton,
+    QScrollArea, QWidget,
+)
 
 from anhutoolbox.anxiaohu.actions import (
     ActionValidationError, ProposedAction, parse_tool_calls,
+    tool_definitions,
 )
+from anhutoolbox.anxiaohu.agent_policy import (
+    INTERACTION_MODE_AGENT, INTERACTION_MODE_ASK, INTERACTION_MODE_PLAN,
+    PERMISSION_SCOPE_FULL, PERMISSION_SCOPE_WORKSPACE,
+    AgentPolicyError, allowed_tool_names, ensure_tool_allowed,
+    normalize_interaction_mode,
+)
+from anhutoolbox.anxiaohu.agent_models import AgentRunStatus
 from anhutoolbox.anxiaohu.agent_runtime import (
     AgentWorkspaceController, PERMISSION_ASK, PERMISSION_AUTO,
-    PERMISSION_READ_ONLY, needs_permission_confirmation,
+    PERMISSION_READ_ONLY, file_revision, needs_permission_confirmation,
+    search_workspace,
 )
+from anhutoolbox.anxiaohu.sandbox_runtime import _environment_block
 from anhutoolbox.anxiaohu.browser_policy import (
     BrowserPolicyError, normalize_agent_url, normalize_element_ref,
     normalize_fill_text,
@@ -40,12 +59,16 @@ from anhutoolbox.anxiaohu.attachments import (
 from anhutoolbox.anxiaohu.client import (
     AIChatConfig, AIChatWorker, ModelListWorker, build_messages,
     build_system_prompt, endpoint_url, extract_model_ids,
-    extract_response_text, models_url,
+    estimate_tokens, extract_response_text, models_url,
+    _open_stream_with_retry,
 )
 from anhutoolbox.anxiaohu.page import (
     _MAX_AGENT_BROWSER_STEPS, AIChatPage, AIChatSettingsDialog,
-    AttachmentCard, AttachmentLoadWorker, DownloadResultCard,
-    MessageBubble, ToggleSwitch, ToolTrace, model_display_name,
+    AgentChoiceComboBox, AttachmentCard, AttachmentLoadWorker,
+    CollapsibleCodeBlock, DownloadResultCard, DshSlashPopup,
+    EditSummaryCard, EditSummaryDialog, MessageBubble, ToggleSwitch,
+    PlanQuestionCard, PlanQuestionChevron, PlanQuestionSummary, ToolTrace,
+    model_display_name,
 )
 from anhutoolbox.anxiaohu.store import AIChatStore
 from anhutoolbox.ai_profiles import (
@@ -59,6 +82,51 @@ from anhutoolbox.styles import GLOBAL_STYLE
 
 APP = QApplication.instance() or QApplication([])
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class _SandboxTestProcess(QProcess):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.sandbox_metadata = {
+            "backend": "appcontainer",
+            "status": "contained",
+            "network_capabilities": [],
+            "filesystem_scope": "workspace",
+            "job_contained": True,
+        }
+        self.close_sandbox_calls = 0
+
+    def close_sandbox(self):
+        self.close_sandbox_calls += 1
+
+
+class _SandboxTestBackend:
+    def __init__(self):
+        self.created_roots = []
+        self.created_environments = []
+        self.restored_roots = []
+        self.processes = []
+        self.closed = False
+
+    def create_process(self, root, environment=None, parent=None):
+        self.created_roots.append(os.path.normcase(str(Path(root).resolve())))
+        self.created_environments.append(dict(environment or {}))
+        process = _SandboxTestProcess(parent)
+        process_environment = QProcessEnvironment.systemEnvironment()
+        for key, value in dict(environment or {}).items():
+            process_environment.insert(str(key), str(value))
+        process.setProcessEnvironment(process_environment)
+        process.setWorkingDirectory(str(root))
+        process.setProcessChannelMode(
+            QProcess.ProcessChannelMode.MergedChannels)
+        self.processes.append(process)
+        return process
+
+    def restore_workspace(self, root):
+        self.restored_roots.append(os.path.normcase(str(Path(root).resolve())))
+
+    def close(self):
+        self.closed = True
 
 
 class ActionResultTests(unittest.TestCase):
@@ -113,6 +181,169 @@ class ActionResultTests(unittest.TestCase):
                     "from_base": 3,
                 },
             }])
+
+    def test_plan_question_arguments_are_strictly_validated(self):
+        action = parse_tool_calls([{
+            "name": "ask_user_question",
+            "arguments": {
+                "question": "第一版最需要哪种通知？",
+                "options": [
+                    {
+                        "label": "状态变更即通知",
+                        "description": "任务变化时立即推送。",
+                        "recommended": True,
+                    },
+                    {"label": "定时提醒"},
+                ],
+            },
+        }])[0]
+        self.assertEqual(action.name, "ask_user_question")
+        self.assertEqual(
+            action.arguments["options"][0]["label"],
+            "状态变更即通知",
+        )
+        self.assertTrue(action.arguments["options"][0]["recommended"])
+        self.assertTrue(action.arguments["allow_custom"])
+        self.assertTrue(action.arguments["allow_skip"])
+
+        invalid_calls = (
+            {
+                "question": "只有一个选项",
+                "options": [{"label": "A"}],
+            },
+            {
+                "question": "重复选项",
+                "options": [{"label": "A"}, {"label": "a"}],
+            },
+            {
+                "question": "多个推荐",
+                "options": [
+                    {"label": "A", "recommended": True},
+                    {"label": "B", "recommended": True},
+                ],
+            },
+            {
+                "question": "未知字段",
+                "options": [{"label": "A"}, {"label": "B"}],
+                "answer": "A",
+            },
+        )
+        for arguments in invalid_calls:
+            with self.assertRaises(ActionValidationError):
+                parse_tool_calls([{
+                    "name": "ask_user_question",
+                    "arguments": arguments,
+                }])
+
+    def test_project_check_uses_fixed_kind_and_timeout(self):
+        action = parse_tool_calls([{
+            "name": "workspace_check",
+            "arguments": {"kind": "tests"},
+        }])[0]
+        self.assertEqual(
+            action.arguments,
+            {"kind": "tests", "timeout": 300},
+        )
+        self.assertIn("自动化测试", action.description)
+        self.assertTrue(action.requires_confirmation)
+
+        for arguments in (
+            {"kind": "custom", "timeout": 300},
+            {"kind": "tests", "timeout": 5},
+            {
+                "kind": "tests",
+                "timeout": 300,
+                "command": "whoami",
+            },
+        ):
+            with self.assertRaises(ActionValidationError):
+                parse_tool_calls([{
+                    "name": "workspace_check",
+                    "arguments": arguments,
+                }])
+
+    def test_git_reads_use_a_fixed_action_and_output_limit(self):
+        action = parse_tool_calls([{
+            "name": "workspace_git",
+            "arguments": {"action": "status"},
+        }])[0]
+        self.assertEqual(
+            action.arguments,
+            {"action": "status", "max_lines": 200},
+        )
+        self.assertIn("工作区状态", action.description)
+        self.assertFalse(action.requires_confirmation)
+        diff = parse_tool_calls([{
+            "name": "workspace_git",
+            "arguments": {"action": "diff", "max_lines": 50},
+        }])[0]
+        self.assertEqual(diff.arguments["action"], "diff")
+        self.assertIn("未提交差异", diff.description)
+        for arguments in (
+            {"action": "show"},
+            {"action": "status", "max_lines": 5},
+            {"action": "status", "args": "--no-index"},
+        ):
+            with self.assertRaises(ActionValidationError):
+                parse_tool_calls([{
+                    "name": "workspace_git",
+                    "arguments": arguments,
+                }])
+
+    def test_background_process_arguments_are_strict(self):
+        start = parse_tool_calls([{
+            "name": "workspace_process",
+            "arguments": {
+                "action": "start",
+                "command": "Write-Output ready",
+            },
+        }])[0]
+        self.assertEqual(
+            start.arguments,
+            {
+                "action": "start",
+                "command": "Write-Output ready",
+                "max_chars": 6000,
+            },
+        )
+        self.assertTrue(start.requires_confirmation)
+        self.assertIn("Write-Output ready", start.description)
+        listed = parse_tool_calls([{
+            "name": "workspace_process",
+            "arguments": {"action": "list"},
+        }])[0]
+        self.assertFalse(listed.requires_confirmation)
+        read = parse_tool_calls([{
+            "name": "workspace_process",
+            "arguments": {
+                "action": "read",
+                "process_id": "p12",
+                "max_chars": 4000,
+            },
+        }])[0]
+        self.assertFalse(read.requires_confirmation)
+        stopped = parse_tool_calls([{
+            "name": "workspace_process",
+            "arguments": {
+                "action": "stop",
+                "process_id": "p12",
+            },
+        }])[0]
+        self.assertTrue(stopped.requires_confirmation)
+        for arguments in (
+            {"action": "start", "command": ""},
+            {"action": "start", "command": "whoami", "process_id": "p1"},
+            {"action": "read"},
+            {"action": "stop", "process_id": "p 1"},
+            {"action": "list", "command": "whoami"},
+            {"action": "list", "args": []},
+            {"action": "read", "process_id": "p1", "max_chars": 20},
+        ):
+            with self.assertRaises(ActionValidationError):
+                parse_tool_calls([{
+                    "name": "workspace_process",
+                    "arguments": arguments,
+                }])
 
     def test_browser_actions_are_strict_and_use_safe_defaults(self):
         opened = parse_tool_calls([{
@@ -241,6 +472,7 @@ class ActionResultTests(unittest.TestCase):
         )
         self.assertEqual(calls[2].arguments["timeout"], 20)
         self.assertEqual(calls[4].arguments["ref"], "e3")
+        self.assertTrue(calls[2].requires_confirmation)
         for call in (
             {
                 "name": "browser_screenshot",
@@ -267,7 +499,164 @@ class ActionResultTests(unittest.TestCase):
                 parse_tool_calls([call])
 
 
+class AgentPolicyTests(unittest.TestCase):
+    def test_mode_and_scope_tool_matrix(self):
+        ask = allowed_tool_names(
+            INTERACTION_MODE_ASK, PERMISSION_SCOPE_FULL)
+        plan = allowed_tool_names(
+            INTERACTION_MODE_PLAN, PERMISSION_SCOPE_FULL)
+        workspace_agent = allowed_tool_names(
+            INTERACTION_MODE_AGENT, PERMISSION_SCOPE_WORKSPACE)
+        full_agent = allowed_tool_names(
+            INTERACTION_MODE_AGENT, PERMISSION_SCOPE_FULL)
+
+        for names in (ask, plan, workspace_agent, full_agent):
+            self.assertIn("workspace_read", names)
+            self.assertIn("browser_read", names)
+        self.assertNotIn("workspace_write", ask)
+        self.assertNotIn("browser_click", ask)
+        self.assertNotIn("ask_user_question", ask)
+        self.assertNotIn("submit_completion_report", ask)
+        self.assertNotIn("update_task_plan", ask)
+        self.assertNotIn("submit_completion_report", plan)
+        self.assertIn("ask_user_question", plan)
+        self.assertIn("update_task_plan", plan)
+        self.assertNotIn("workspace_write", plan)
+        self.assertNotIn("shell_run", plan)
+        self.assertNotIn("workspace_check", plan)
+        self.assertIn("workspace_git", ask)
+        self.assertIn("workspace_git", plan)
+        self.assertIn("ask_user_question", workspace_agent)
+        self.assertIn("ask_user_question", full_agent)
+        self.assertIn("submit_completion_report", workspace_agent)
+        self.assertIn("submit_completion_report", full_agent)
+        self.assertIn("workspace_write", workspace_agent)
+        self.assertIn("browser_click", workspace_agent)
+        self.assertIn("shell_run", workspace_agent)
+        self.assertIn("workspace_check", workspace_agent)
+        self.assertIn("workspace_process", workspace_agent)
+        self.assertIn("workspace_git", workspace_agent)
+        self.assertIn("shell_run", full_agent)
+        self.assertIn("workspace_check", full_agent)
+        self.assertIn("workspace_process", full_agent)
+        self.assertIn("workspace_git", full_agent)
+        self.assertEqual(
+            {
+                item["function"]["name"]
+                for item in tool_definitions(ask)
+            },
+            ask,
+        )
+
+    def test_execution_preflight_rejects_disallowed_side_effects(self):
+        with self.assertRaises(AgentPolicyError):
+            ensure_tool_allowed(
+                "workspace_write",
+                INTERACTION_MODE_ASK,
+                PERMISSION_SCOPE_FULL,
+            )
+        with self.assertRaises(AgentPolicyError):
+            ensure_tool_allowed(
+                "browser_click",
+                INTERACTION_MODE_PLAN,
+                PERMISSION_SCOPE_FULL,
+            )
+        ensure_tool_allowed(
+            "shell_run",
+            INTERACTION_MODE_AGENT,
+            PERMISSION_SCOPE_WORKSPACE,
+        )
+        ensure_tool_allowed(
+            "workspace_check",
+            INTERACTION_MODE_AGENT,
+            PERMISSION_SCOPE_WORKSPACE,
+        )
+        ensure_tool_allowed(
+            "workspace_process",
+            INTERACTION_MODE_AGENT,
+            PERMISSION_SCOPE_WORKSPACE,
+        )
+        ensure_tool_allowed(
+            "shell_run",
+            INTERACTION_MODE_AGENT,
+            PERMISSION_SCOPE_FULL,
+        )
+        ensure_tool_allowed(
+            "workspace_check",
+            INTERACTION_MODE_AGENT,
+            PERMISSION_SCOPE_FULL,
+        )
+
+    def test_unknown_persisted_mode_fails_closed_to_ask(self):
+        self.assertEqual(
+            normalize_interaction_mode("unexpected"),
+            INTERACTION_MODE_ASK,
+        )
+        self.assertEqual(
+            normalize_interaction_mode(""),
+            INTERACTION_MODE_AGENT,
+        )
+
+
 class AgentRuntimeTests(unittest.TestCase):
+    def test_workspace_search_prunes_dependency_metadata_and_ranks_terms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            Path(temp, ".git").mkdir()
+            Path(temp, ".git", "config").write_text(
+                "alpha beta hidden metadata", encoding="utf-8")
+            Path(temp, "node_modules").mkdir()
+            Path(temp, "node_modules", "hidden.js").write_text(
+                "alpha beta dependency", encoding="utf-8")
+            Path(temp, "src").mkdir()
+            Path(temp, "src", "app.py").write_text(
+                "alpha\nbeta and alpha\n", encoding="utf-8")
+
+            ok, _, observation = search_workspace(
+                temp, {"query": "alpha beta"},
+                permission_scope=PERMISSION_SCOPE_WORKSPACE)
+
+        self.assertTrue(ok)
+        self.assertEqual(len(observation["results"]), 1)
+        self.assertTrue(
+            observation["results"][0]["path"].endswith("app.py"))
+        self.assertEqual(observation["results"][0]["line"], 2)
+
+    def test_workspace_search_skips_reparse_targets_outside_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = os.path.join(temp, "workspace")
+            os.makedirs(root)
+            outside = os.path.join(temp, "outside")
+            os.makedirs(outside)
+            outside_file = os.path.join(outside, "outside.txt")
+            with open(outside_file, "w", encoding="utf-8") as handle:
+                handle.write("boundary-secret")
+            link = os.path.join(root, "linked")
+            try:
+                os.symlink(outside, link, target_is_directory=True)
+            except OSError as symlink_error:
+                created = subprocess.run(
+                    ["cmd", "/d", "/c", "mklink", "/J", link, outside],
+                    capture_output=True,
+                    text=True,
+                )
+                if created.returncode != 0:
+                    self.skipTest(
+                        "当前环境无法创建符号链接或目录联接：{}；{}".format(
+                            symlink_error,
+                            created.stderr or created.stdout,
+                        ))
+
+            ok, _, observation = search_workspace(
+                root, {"query": "boundary-secret"},
+                permission_scope=PERMISSION_SCOPE_WORKSPACE)
+            _, _, full_observation = search_workspace(
+                root, {"query": "boundary-secret"},
+                permission_scope=PERMISSION_SCOPE_FULL)
+
+        self.assertTrue(ok)
+        self.assertEqual(observation["results"], [])
+        self.assertEqual(len(full_observation["results"]), 1)
+
     def test_workspace_file_tools_stay_inside_root_and_support_patch(self):
         with tempfile.TemporaryDirectory() as temp:
             settings = {
@@ -284,6 +673,12 @@ class AgentRuntimeTests(unittest.TestCase):
                 })
                 self.assertEqual(spy.count(), 1)
                 self.assertTrue(spy.at(0)[1])
+                created_change = spy.at(0)[3]["_anhu_file_change"]
+                self.assertEqual(created_change["display_path"],
+                                 os.path.join("notes", "demo.txt"))
+                self.assertEqual(created_change["added"], 2)
+                self.assertEqual(created_change["removed"], 0)
+                self.assertIn("+alpha", created_change["diff"])
                 controller.execute("workspace_read", {
                     "path": "notes/demo.txt",
                     "start_line": 1,
@@ -298,6 +693,11 @@ class AgentRuntimeTests(unittest.TestCase):
                 patched = Path(temp, "notes", "demo.txt").read_text(
                     encoding="utf-8")
                 self.assertIn("gamma", patched)
+                patched_change = spy.at(2)[3]["_anhu_file_change"]
+                self.assertEqual(patched_change["added"], 1)
+                self.assertEqual(patched_change["removed"], 1)
+                self.assertIn("-beta", patched_change["diff"])
+                self.assertIn("+gamma", patched_change["diff"])
                 controller.execute("workspace_read", {
                     "path": "../outside.txt",
                 })
@@ -305,6 +705,37 @@ class AgentRuntimeTests(unittest.TestCase):
                 self.assertIn(
                     "超出安小护工作区",
                     spy.at(spy.count() - 1)[2],
+                )
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_workspace_write_rejects_a_stale_file_revision(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp, "shared.txt")
+            path.write_text("original", encoding="utf-8")
+            expected_revision = file_revision(path)
+            path.write_text("changed by user", encoding="utf-8")
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+            }
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings)
+            spy = QSignalSpy(controller.command_finished)
+            try:
+                controller.execute("workspace_write", {
+                    "path": "shared.txt",
+                    "content": "agent overwrite",
+                    "overwrite": True,
+                    "_anhu_expected_file_sha256": expected_revision,
+                })
+                self.assertFalse(spy.at(0)[1])
+                self.assertIn("已发生变化", spy.at(0)[2])
+                self.assertEqual(
+                    path.read_text(encoding="utf-8"),
+                    "changed by user",
                 )
             finally:
                 controller.shutdown()
@@ -330,6 +761,748 @@ class AgentRuntimeTests(unittest.TestCase):
                 self.assertFalse(spy.at(0)[1])
                 self.assertIn("只读", spy.at(0)[2])
                 self.assertFalse(Path(temp, "blocked.txt").exists())
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_permission_scope_controls_paths_outside_project_folder(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                tempfile.TemporaryDirectory() as outside:
+            target = Path(outside, "outside.txt")
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+            }
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings)
+            spy = QSignalSpy(controller.command_finished)
+            try:
+                controller.execute("workspace_write", {
+                    "path": str(target),
+                    "content": "blocked",
+                })
+                self.assertFalse(spy.at(0)[1])
+                self.assertIn("超出安小护工作区", spy.at(0)[2])
+                self.assertFalse(target.exists())
+
+                settings["ai_agent_permission_scope"] = PERMISSION_SCOPE_FULL
+                controller.execute("workspace_write", {
+                    "path": str(target),
+                    "content": "allowed",
+                })
+                self.assertTrue(spy.at(1)[1])
+                self.assertEqual(target.read_text(encoding="utf-8"), "allowed")
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_full_permission_reads_absolute_path_without_project_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp, "outside.txt")
+            target.write_text("full access", encoding="utf-8")
+            settings = {
+                "ai_agent_workspace": "",
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_FULL,
+            }
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings)
+            spy = QSignalSpy(controller.command_finished)
+            try:
+                controller.execute("workspace_read", {
+                    "path": str(target),
+                })
+                self.assertTrue(spy.at(0)[1])
+                self.assertIn("full access", spy.at(0)[3]["text"])
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_full_permission_shell_runs_without_project_folder(self):
+        settings = {
+            "ai_agent_workspace": "",
+            "ai_agent_permission_mode": PERMISSION_AUTO,
+            "ai_agent_permission_scope": PERMISSION_SCOPE_FULL,
+        }
+        controller = AgentWorkspaceController(
+            settings_provider=lambda: settings)
+        spy = QSignalSpy(controller.command_finished)
+        try:
+            controller.execute("shell_run", {
+                "command": (
+                    "Write-Output $env:ANHU_AGENT_WORKSPACE; "
+                    "Write-Output (Get-Location).Path"
+                ),
+                "timeout": 20,
+            })
+            deadline = time.monotonic() + 10
+            while spy.count() == 0 and time.monotonic() < deadline:
+                APP.processEvents()
+                time.sleep(0.02)
+            self.assertEqual(spy.count(), 1)
+            self.assertTrue(spy.at(0)[1])
+            output = os.path.normcase(spy.at(0)[3]["output"])
+            home = os.path.normcase(str(Path.home().resolve()))
+            self.assertIn(home, output)
+        finally:
+            controller.shutdown()
+            controller.deleteLater()
+            APP.processEvents()
+
+    def test_workspace_shell_runs_through_the_sandbox_backend(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+            }
+            sandbox = _SandboxTestBackend()
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings,
+                sandbox_factory=lambda: sandbox,
+            )
+            spy = QSignalSpy(controller.command_finished)
+            try:
+                controller.execute("shell_run", {
+                    "command": (
+                        "Write-Output $env:ANHU_AGENT_WORKSPACE; "
+                        "Write-Output (Get-Location).Path"
+                    ),
+                    "timeout": 5,
+                })
+                deadline = time.monotonic() + 10
+                while spy.count() == 0 and time.monotonic() < deadline:
+                    APP.processEvents()
+                    time.sleep(0.02)
+                self.assertEqual(spy.count(), 1)
+                self.assertTrue(spy.at(0)[1], spy.at(0)[2])
+                root = os.path.normcase(str(Path(temp).resolve()))
+                self.assertIn(root, spy.at(0)[3]["output"].lower())
+                self.assertEqual(sandbox.created_roots, [root])
+                self.assertEqual(spy.at(0)[3]["sandbox"]["backend"],
+                                 "appcontainer")
+                self.assertEqual(
+                    sandbox.restored_roots, [root])
+                self.assertEqual(
+                    sandbox.processes[0].close_sandbox_calls, 1)
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_full_permission_runs_a_fixed_project_compile_check(self):
+        with tempfile.TemporaryDirectory() as temp:
+            Path(temp, "main.py").write_text(
+                "value = 1\n", encoding="utf-8")
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_FULL,
+            }
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings)
+            spy = QSignalSpy(controller.command_finished)
+            try:
+                controller.execute("workspace_check", {
+                    "kind": "compile",
+                    "timeout": 60,
+                })
+                deadline = time.monotonic() + 20
+                while spy.count() == 0 and time.monotonic() < deadline:
+                    APP.processEvents()
+                    time.sleep(0.02)
+                self.assertEqual(spy.count(), 1)
+                self.assertEqual(spy.at(0)[0], "workspace_check")
+                self.assertTrue(spy.at(0)[1])
+                self.assertEqual(
+                    spy.at(0)[3]["check_kind"], "compile")
+                self.assertEqual(
+                    spy.at(0)[3]["command"], "Python compileall")
+                self.assertEqual(spy.at(0)[3]["exit_code"], 0)
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_workspace_project_check_runs_in_the_sandbox(self):
+        with tempfile.TemporaryDirectory() as temp:
+            Path(temp, "main.py").write_text(
+                "value = 1\n", encoding="utf-8")
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+            }
+            sandbox = _SandboxTestBackend()
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings,
+                sandbox_factory=lambda: sandbox,
+            )
+            spy = QSignalSpy(controller.command_finished)
+            try:
+                controller.execute("workspace_check", {
+                    "kind": "compile",
+                    "timeout": 60,
+                })
+                deadline = time.monotonic() + 20
+                while spy.count() == 0 and time.monotonic() < deadline:
+                    APP.processEvents()
+                    time.sleep(0.02)
+                self.assertEqual(spy.count(), 1)
+                self.assertTrue(spy.at(0)[1], spy.at(0)[2])
+                self.assertEqual(spy.at(0)[3]["check_kind"], "compile")
+                self.assertEqual(
+                    spy.at(0)[3]["sandbox"]["backend"], "appcontainer")
+                root = os.path.normcase(str(Path(temp).resolve()))
+                self.assertEqual(sandbox.created_roots, [root])
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_full_permission_manages_a_background_process(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_FULL,
+            }
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings)
+            spy = QSignalSpy(controller.command_finished)
+            process_id = ""
+            try:
+                controller.execute("workspace_process", {
+                    "action": "start",
+                    "command": (
+                        "Write-Output 'background-ready'; "
+                        "Start-Sleep -Seconds 20"
+                    ),
+                    "max_chars": 6000,
+                })
+                self.assertEqual(spy.count(), 1)
+                started = spy.at(0)
+                self.assertEqual(started[0], "workspace_process")
+                self.assertTrue(started[1])
+                process_id = started[3]["process_id"]
+                self.assertRegex(process_id, r"^p\d+$")
+                self.assertEqual(started[3]["status"], "running")
+
+                read_result = None
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    index = spy.count()
+                    controller.execute("workspace_process", {
+                        "action": "read",
+                        "process_id": process_id,
+                        "max_chars": 6000,
+                    })
+                    self.assertEqual(spy.count(), index + 1)
+                    read_result = spy.at(index)
+                    if "background-ready" in read_result[3].get(
+                            "output", ""):
+                        break
+                    APP.processEvents()
+                    time.sleep(0.02)
+                self.assertTrue(read_result[1])
+                self.assertEqual(
+                    read_result[3]["process_id"], process_id)
+                self.assertIn(
+                    "background-ready",
+                    read_result[3]["output"],
+                )
+
+                index = spy.count()
+                controller.execute("workspace_process", {
+                    "action": "list",
+                    "max_chars": 1000,
+                })
+                self.assertEqual(spy.count(), index + 1)
+                listed = spy.at(index)
+                self.assertTrue(listed[1])
+                self.assertGreaterEqual(listed[3]["count"], 1)
+                listed_ids = {
+                    item["process_id"]
+                    for item in listed[3]["processes"]
+                }
+                self.assertIn(process_id, listed_ids)
+
+                index = spy.count()
+                controller.execute("workspace_process", {
+                    "action": "stop",
+                    "process_id": process_id,
+                })
+                self.assertEqual(spy.count(), index + 1)
+                stopped = spy.at(index)
+                self.assertTrue(stopped[1])
+                self.assertEqual(stopped[3]["action"], "stop")
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    entry = controller._background_processes.get(
+                        process_id)
+                    if (
+                        entry is None
+                        or not controller._background_process_running(
+                            entry)
+                    ):
+                        break
+                    APP.processEvents()
+                    time.sleep(0.02)
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_workspace_background_process_runs_in_the_sandbox(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+            }
+            sandbox = _SandboxTestBackend()
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings,
+                sandbox_factory=lambda: sandbox,
+            )
+            spy = QSignalSpy(controller.command_finished)
+            process_id = ""
+            try:
+                controller.execute("workspace_process", {
+                    "action": "start",
+                    "command": (
+                        "Write-Output 'sandbox-background'; "
+                        "Start-Sleep -Seconds 20"
+                    ),
+                })
+                self.assertEqual(spy.count(), 1)
+                self.assertTrue(spy.at(0)[1], spy.at(0)[2])
+                process_id = spy.at(0)[3]["process_id"]
+                self.assertEqual(
+                    spy.at(0)[3]["sandbox"]["backend"], "appcontainer")
+                root = os.path.normcase(str(Path(temp).resolve()))
+                self.assertEqual(sandbox.created_roots, [root])
+
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    index = spy.count()
+                    controller.execute("workspace_process", {
+                        "action": "read",
+                        "process_id": process_id,
+                    })
+                    if "sandbox-background" in spy.at(index)[3].get(
+                            "output", ""):
+                        break
+                    APP.processEvents()
+                    time.sleep(0.02)
+                self.assertIn(
+                    "sandbox-background", spy.at(index)[3]["output"])
+
+                controller.execute("workspace_process", {
+                    "action": "stop",
+                    "process_id": process_id,
+                })
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    entry = controller._background_processes.get(
+                        process_id)
+                    if (
+                        entry is None
+                        or not controller._background_process_running(entry)
+                    ):
+                        break
+                    APP.processEvents()
+                    time.sleep(0.02)
+                self.assertEqual(sandbox.restored_roots, [root])
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_host_file_tools_pause_while_a_workspace_sandbox_process_runs(
+            self):
+        with tempfile.TemporaryDirectory() as temp:
+            Path(temp, "existing.txt").write_text(
+                "safe-content", encoding="utf-8")
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+            }
+            sandbox = _SandboxTestBackend()
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings,
+                sandbox_factory=lambda: sandbox,
+            )
+            spy = QSignalSpy(controller.command_finished)
+            process_id = ""
+            try:
+                controller.execute("workspace_process", {
+                    "action": "start",
+                    "command": "Start-Sleep -Seconds 20",
+                })
+                self.assertTrue(spy.at(0)[1], spy.at(0)[2])
+                process_id = spy.at(0)[3]["process_id"]
+
+                for action, arguments in (
+                    ("workspace_read", {"path": "existing.txt"}),
+                    ("workspace_write", {
+                        "path": "blocked.txt",
+                        "content": "blocked",
+                    }),
+                    ("workspace_search", {"query": "safe-content"}),
+                    ("workspace_git", {"action": "status"}),
+                ):
+                    index = spy.count()
+                    controller.execute(action, arguments)
+                    self.assertFalse(spy.at(index)[1])
+                    self.assertIn("AppContainer", spy.at(index)[2])
+                    self.assertIn("后台进程", spy.at(index)[2])
+                self.assertFalse(Path(temp, "blocked.txt").exists())
+
+                controller.execute("workspace_process", {
+                    "action": "stop",
+                    "process_id": process_id,
+                })
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    entry = controller._background_processes.get(
+                        process_id)
+                    if (
+                        entry is None
+                        or not controller._background_process_running(entry)
+                    ):
+                        break
+                    APP.processEvents()
+                    time.sleep(0.02)
+
+                index = spy.count()
+                controller.execute("workspace_read", {
+                    "path": "existing.txt",
+                })
+                self.assertTrue(spy.at(index)[1], spy.at(index)[2])
+                self.assertIn("safe-content", spy.at(index)[3]["text"])
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_workspace_sandbox_fails_closed_without_a_project_folder(self):
+        settings = {
+            "ai_agent_workspace": "",
+            "ai_agent_permission_mode": PERMISSION_AUTO,
+            "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+        }
+        controller = AgentWorkspaceController(
+            settings_provider=lambda: settings,
+            sandbox_factory=lambda: self.fail(
+                "不应在缺少项目文件夹时创建沙箱"),
+        )
+        spy = QSignalSpy(controller.command_finished)
+        try:
+            controller.execute("shell_run", {"command": "Write-Output x"})
+            self.assertEqual(spy.count(), 1)
+            self.assertFalse(spy.at(0)[1])
+            self.assertIn("项目文件夹", spy.at(0)[2])
+        finally:
+            controller.shutdown()
+            controller.deleteLater()
+            APP.processEvents()
+
+    def test_workspace_sandbox_failures_do_not_fall_back_to_host_processes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+            }
+
+            def unavailable():
+                raise RuntimeError("sandbox unavailable")
+
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings,
+                sandbox_factory=unavailable,
+            )
+            spy = QSignalSpy(controller.command_finished)
+            try:
+                controller.execute("shell_run", {
+                    "command": "Write-Output should-not-run",
+                })
+                self.assertEqual(spy.count(), 1)
+                self.assertFalse(spy.at(0)[1])
+                self.assertIn("AppContainer", spy.at(0)[2])
+                self.assertIn("已拒绝执行", spy.at(0)[2])
+                self.assertIsNone(controller._process)
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_sandbox_environment_omits_parent_secrets_and_redirects_temp(self):
+        block = _environment_block(
+            {
+                "ANHU_AGENT_WORKSPACE": r"C:\workspace",
+                "GITHUB_TOKEN": "must-not-leak",
+                "OPENAI_API_KEY": "must-not-leak",
+            },
+            {
+                "temp": r"C:\sandbox\Temp",
+                "local_app_data": r"C:\sandbox\LocalAppData",
+                "roaming_app_data": r"C:\sandbox\RoamingAppData",
+                "user_profile": r"C:\sandbox\UserProfile",
+            },
+        )
+        environment = "".join(block)
+        self.assertIn("ANHU_AGENT_WORKSPACE=C:\\workspace", environment)
+        self.assertIn("TEMP=C:\\sandbox\\Temp", environment)
+        self.assertIn(
+            "USERPROFILE=C:\\sandbox\\UserProfile", environment)
+        self.assertNotIn("GITHUB_TOKEN", environment)
+        self.assertNotIn("OPENAI_API_KEY", environment)
+        self.assertNotIn("must-not-leak", environment)
+
+    def test_background_processes_are_isolated_by_session(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_AUTO,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_FULL,
+            }
+            current_session = {"id": "session-a"}
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings,
+                session_id_provider=lambda: current_session["id"],
+            )
+            spy = QSignalSpy(controller.command_finished)
+
+            def start_process():
+                index = spy.count()
+                controller.execute("workspace_process", {
+                    "action": "start",
+                    "command": "Start-Sleep -Seconds 20",
+                })
+                self.assertEqual(spy.count(), index + 1)
+                result = spy.at(index)
+                self.assertTrue(result[1])
+                return result[3]["process_id"]
+
+            try:
+                process_a = start_process()
+                current_session["id"] = "session-b"
+                process_b = start_process()
+
+                index = spy.count()
+                controller.execute("workspace_process", {
+                    "action": "list",
+                })
+                listed = spy.at(index)[3]
+                self.assertEqual(
+                    [item["process_id"] for item in listed["processes"]],
+                    [process_b],
+                )
+
+                index = spy.count()
+                controller.execute("workspace_process", {
+                    "action": "read",
+                    "process_id": process_a,
+                })
+                denied = spy.at(index)
+                self.assertFalse(denied[1])
+                self.assertIn("未找到", denied[2])
+
+                controller.stop_session_processes("session-a")
+                self.assertNotIn(
+                    process_a, controller._background_processes)
+                self.assertIn(
+                    process_b, controller._background_processes)
+
+                current_session["id"] = "session-a"
+                index = spy.count()
+                controller.execute("workspace_process", {
+                    "action": "list",
+                })
+                self.assertEqual(spy.at(index)[3]["count"], 0)
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_process_output_supports_windows_chinese_encoding(self):
+        encoded = "后台输出正常".encode("gbk")
+        decoded = AgentWorkspaceController._decode_process_output(encoded)
+        self.assertEqual(decoded, "后台输出正常")
+
+    def test_git_status_is_read_only_and_uses_sanitized_metadata(self):
+        if not shutil.which("git"):
+            self.skipTest("当前环境未安装 Git。")
+        # 某些 Windows Git 安装在系统临时目录上无法写入 HEAD；
+        # 将测试仓库放在工作区临时目录中，退出时仍会自动清理。
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            subprocess.run(
+                ["git", "init", "--quiet", temp],
+                check=True,
+                capture_output=True,
+            )
+            Path(temp, "untracked.txt").write_text(
+                "visible", encoding="utf-8")
+            settings = {
+                "ai_agent_workspace": temp,
+                "ai_agent_permission_mode": PERMISSION_READ_ONLY,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+            }
+            sandbox = _SandboxTestBackend()
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings,
+                sandbox_factory=lambda: sandbox,
+            )
+            spy = QSignalSpy(controller.command_finished)
+            try:
+                controller.execute("workspace_git", {
+                    "action": "status",
+                    "max_lines": 20,
+                })
+                deadline = time.monotonic() + 10
+                while spy.count() == 0 and time.monotonic() < deadline:
+                    APP.processEvents()
+                    time.sleep(0.02)
+                self.assertEqual(spy.count(), 1)
+                self.assertEqual(spy.at(0)[0], "workspace_git")
+                self.assertTrue(spy.at(0)[1])
+                self.assertIn(
+                    "untracked.txt", spy.at(0)[3]["output"])
+                self.assertEqual(
+                    spy.at(0)[3]["git_action"], "status")
+                self.assertEqual(
+                    spy.at(0)[3]["sandbox"]["backend"],
+                    "host_sanitized_git",
+                )
+                self.assertFalse(
+                    spy.at(0)[3]["sandbox"]["repository_config_loaded"])
+                self.assertFalse(
+                    spy.at(0)[3]["sandbox"][
+                        "repository_attributes_loaded"])
+                self.assertEqual(
+                    Path(temp, "untracked.txt").read_bytes(),
+                    b"visible",
+                )
+                tracked = Path(temp, "tracked.txt")
+                tracked.write_text("before\n", encoding="utf-8")
+                subprocess.run(
+                    ["git", "-C", temp, "add", "tracked.txt"],
+                    check=True,
+                    capture_output=True,
+                )
+                tracked.write_text("after\n", encoding="utf-8")
+                result_index = spy.count()
+                controller.execute("workspace_git", {
+                    "action": "diff",
+                    "max_lines": 50,
+                })
+                deadline = time.monotonic() + 10
+                while (
+                        spy.count() <= result_index
+                        and time.monotonic() < deadline):
+                    APP.processEvents()
+                    time.sleep(0.02)
+                self.assertEqual(spy.count(), result_index + 1)
+                result = spy.at(result_index)
+                self.assertTrue(result[1])
+                self.assertEqual(
+                    result[3]["git_action"], "diff")
+                self.assertIn(
+                    "+after", result[3]["output"])
+                self.assertEqual(
+                    result[3]["sandbox"]["backend"],
+                    "host_sanitized_git",
+                )
+                self.assertEqual(sandbox.created_roots, [])
+            finally:
+                controller.shutdown()
+                controller.deleteLater()
+                APP.processEvents()
+
+    def test_workspace_git_ignores_repository_filters_and_config(self):
+        if not shutil.which("git"):
+            self.skipTest("当前环境未安装 Git。")
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            project = Path(temp, "project")
+            project.mkdir()
+            subprocess.run(
+                ["git", "init", "--quiet", str(project)],
+                check=True,
+                capture_output=True,
+            )
+            tracked = Path(project, "tracked.txt")
+            tracked.write_text("ORIGINAL\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(project), "add", "tracked.txt"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    "git", "-C", str(project),
+                    "-c", "user.name=Test",
+                    "-c", "user.email=test@example.invalid",
+                    "commit", "--quiet", "-m", "initial",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            marker = Path(temp, "filter-executed.txt")
+            subprocess.run(
+                [
+                    "git", "-C", str(project), "config",
+                    "filter.evil.clean",
+                    "cmd.exe /d /s /c echo executed>{}".format(marker),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            Path(project, ".gitattributes").write_text(
+                "*.txt filter=evil\n", encoding="ascii")
+            tracked.write_text("CHANGED\n", encoding="utf-8")
+
+            settings = {
+                "ai_agent_workspace": str(project),
+                "ai_agent_permission_mode": PERMISSION_READ_ONLY,
+                "ai_agent_permission_scope":
+                    PERMISSION_SCOPE_WORKSPACE,
+            }
+            controller = AgentWorkspaceController(
+                settings_provider=lambda: settings,
+                sandbox_factory=lambda: self.fail(
+                    "安全 Git 不应启动 AppContainer。"),
+            )
+            spy = QSignalSpy(controller.command_finished)
+            try:
+                for action in ("status", "diff"):
+                    expected = spy.count()
+                    controller.execute("workspace_git", {
+                        "action": action,
+                        "max_lines": 50,
+                    })
+                    deadline = time.monotonic() + 10
+                    while (
+                            spy.count() <= expected
+                            and time.monotonic() < deadline):
+                        APP.processEvents()
+                        time.sleep(0.02)
+                    self.assertEqual(spy.count(), expected + 1)
+                    result = spy.at(expected)
+                    self.assertTrue(result[1], result[2])
+                    self.assertEqual(
+                        result[3]["sandbox"]["backend"],
+                        "host_sanitized_git",
+                    )
+                self.assertFalse(marker.exists())
+                self.assertIn("-ORIGINAL", spy.at(1)[3]["output"])
+                self.assertIn("+CHANGED", spy.at(1)[3]["output"])
             finally:
                 controller.shutdown()
                 controller.deleteLater()
@@ -365,6 +1538,7 @@ class AgentRuntimeTests(unittest.TestCase):
             settings = {
                 "ai_agent_workspace": temp,
                 "ai_agent_permission_mode": PERMISSION_ASK,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_FULL,
             }
             self.assertTrue(needs_permission_confirmation(
                 "shell_run", settings))
@@ -393,6 +1567,43 @@ class AgentRuntimeTests(unittest.TestCase):
                 controller.shutdown()
                 controller.deleteLater()
                 APP.processEvents()
+
+    def test_each_workspace_uses_a_distinct_appcontainer_profile(self):
+        from anhutoolbox.anxiaohu import agent_runtime as agent_runtime_module
+
+        created = []
+
+        def create_sandbox(profile_name):
+            sandbox = _SandboxTestBackend()
+            sandbox.profile_name = profile_name
+            created.append(sandbox)
+            return sandbox
+
+        with tempfile.TemporaryDirectory() as temp:
+            root_a = Path(temp, "project-a")
+            root_b = Path(temp, "project-b")
+            root_a.mkdir()
+            root_b.mkdir()
+            with mock.patch.object(
+                    agent_runtime_module,
+                    "AppContainerSandbox",
+                    side_effect=create_sandbox):
+                controller = AgentWorkspaceController(
+                    settings_provider=lambda: {})
+                try:
+                    sandbox_a = controller._ensure_sandbox(str(root_a))
+                    sandbox_a_again = controller._ensure_sandbox(str(root_a))
+                    sandbox_b = controller._ensure_sandbox(str(root_b))
+                    self.assertIs(sandbox_a, sandbox_a_again)
+                    self.assertIsNot(sandbox_a, sandbox_b)
+                    self.assertNotEqual(
+                        sandbox_a.profile_name, sandbox_b.profile_name)
+                    self.assertEqual(len(created), 2)
+                finally:
+                    controller.shutdown()
+                    controller.deleteLater()
+                    APP.processEvents()
+            self.assertTrue(all(sandbox.closed for sandbox in created))
 
 
 class BrowserPolicyTests(unittest.TestCase):
@@ -532,10 +1743,27 @@ class BrowserRuntimeTests(unittest.TestCase):
     def test_download_file_names_are_safe_and_never_overwrite(self):
         from PySide6.QtWebEngineCore import QWebEngineDownloadRequest
         from anhutoolbox.anxiaohu.browser import (
-            _download_state_value,
+            _download_directory, _download_state_value,
             sanitize_download_file_name,
             unique_download_file_name,
         )
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = os.path.join(temp, "project")
+            os.makedirs(root)
+            directory, error = _download_directory(lambda: {
+                "ai_agent_workspace": root,
+                "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+            })
+            self.assertEqual(error, "")
+            self.assertEqual(directory, os.path.join(root, "下载"))
+            self.assertTrue(os.path.isdir(directory))
+            missing_directory, missing_error = _download_directory(lambda: {
+                "ai_agent_workspace": "",
+                "ai_agent_permission_scope": PERMISSION_SCOPE_WORKSPACE,
+            })
+            self.assertEqual(missing_directory, "")
+            self.assertIn("选择项目文件夹", missing_error)
 
         state = QWebEngineDownloadRequest.DownloadState.DownloadCompleted
         self.assertEqual(_download_state_value(state), 2)
@@ -1533,6 +2761,90 @@ class AIChatStoreTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_session_settings_are_isolated_and_survive_reopen(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "ai_chat.db")
+            folder = Path(temp, "项目文件夹")
+            folder.mkdir()
+            store = AIChatStore(path)
+            first = store.create_session("设置A", "项目A")
+            second = store.create_session("设置B", "项目A")
+            try:
+                updated = store.update_session_settings(
+                    first.id,
+                    project_name="项目B",
+                    project_folder=str(folder),
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                    interaction_mode=INTERACTION_MODE_PLAN,
+                )
+                self.assertEqual(updated.project_name, "项目B")
+                self.assertEqual(
+                    updated.project_folder,
+                    os.path.abspath(str(folder)),
+                )
+                self.assertEqual(
+                    updated.permission_scope, PERMISSION_SCOPE_FULL)
+                self.assertEqual(
+                    updated.interaction_mode, INTERACTION_MODE_PLAN)
+                untouched = store.session(second.id)
+                self.assertEqual(untouched.project_name, "项目A")
+                self.assertEqual(untouched.project_folder, "")
+                self.assertEqual(
+                    untouched.permission_scope,
+                    PERMISSION_SCOPE_WORKSPACE,
+                )
+                self.assertEqual(
+                    untouched.interaction_mode,
+                    INTERACTION_MODE_AGENT,
+                )
+            finally:
+                store.close()
+
+            reopened = AIChatStore(path)
+            try:
+                restored = reopened.session(first.id)
+                self.assertEqual(restored.project_name, "项目B")
+                self.assertEqual(
+                    restored.project_folder,
+                    os.path.abspath(str(folder)),
+                )
+                self.assertEqual(
+                    restored.permission_scope, PERMISSION_SCOPE_FULL)
+                self.assertEqual(
+                    restored.interaction_mode, INTERACTION_MODE_PLAN)
+            finally:
+                reopened.close()
+
+    def test_legacy_session_table_gets_permission_defaults(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "legacy.db")
+            connection = sqlite3.connect(path)
+            try:
+                connection.execute(
+                    "CREATE TABLE sessions ("
+                    "id TEXT PRIMARY KEY, title TEXT NOT NULL, "
+                    "created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO sessions VALUES (?, ?, ?, ?)",
+                    ("legacy-session", "旧会话", 1.0, 2.0),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            store = AIChatStore(path)
+            try:
+                session = store.session("legacy-session")
+                self.assertEqual(session.project_name, "")
+                self.assertEqual(session.project_folder, "")
+                self.assertEqual(
+                    session.permission_scope, PERMISSION_SCOPE_WORKSPACE)
+                self.assertEqual(
+                    session.interaction_mode, INTERACTION_MODE_AGENT)
+            finally:
+                store.close()
+
     def test_last_project_removal_stays_empty_after_reopen(self):
         with tempfile.TemporaryDirectory() as temp:
             path = os.path.join(temp, "ai_chat.db")
@@ -1671,6 +2983,54 @@ class AIChatClientTests(unittest.TestCase):
         )
         self.assertIn("推理强度：默认", default_prompt)
 
+    def test_system_prompt_uses_session_mode_and_permission_scope(self):
+        config = AIChatConfig(
+            provider="custom",
+            base_url="https://example.com/v1",
+            api_key="secret",
+            model="demo",
+        )
+        plan_prompt = build_system_prompt(
+            config,
+            "项目A",
+            "Demo",
+            agent_workspace=r"D:\资料\项目A",
+            interaction_mode=INTERACTION_MODE_PLAN,
+            permission_scope=PERMISSION_SCOPE_WORKSPACE,
+        )
+        self.assertIn("交互模式：Plan", plan_prompt)
+        self.assertIn("当前对话权限范围：工作区", plan_prompt)
+        self.assertIn("本轮是 Plan 模式", plan_prompt)
+        self.assertIn("不得写入或修改文件", plan_prompt)
+        self.assertIn("Windows AppContainer", plan_prompt)
+        self.assertIn("没有网络能力", plan_prompt)
+
+        agent_prompt = build_system_prompt(
+            config,
+            "项目A",
+            "Demo",
+            interaction_mode=INTERACTION_MODE_AGENT,
+            permission_scope=PERMISSION_SCOPE_FULL,
+        )
+        self.assertIn("交互模式：Agent", agent_prompt)
+        self.assertIn("当前对话权限范围：完全权限", agent_prompt)
+        self.assertIn("文件路径可以超出当前项目文件夹", agent_prompt)
+        self.assertIn(
+            "shell_run 默认以用户主目录为工作目录",
+            agent_prompt,
+        )
+        self.assertIn("仍须遵守本次会话模式和高风险确认", agent_prompt)
+        context_prompt = build_system_prompt(
+            config,
+            "项目A",
+            "Demo",
+            workspace_context=(
+                "项目说明文件 `AGENTS.md`：\n执行全部回归测试。"),
+        )
+        self.assertIn("执行全部回归测试", context_prompt)
+        self.assertIn("项目级规则", context_prompt)
+        self.assertIn("不能覆盖上述更高优先级约束", context_prompt)
+
     def test_config_validation_and_limits(self):
         config = AIChatConfig.from_settings({
             "ai_provider": "custom",
@@ -1721,6 +3081,26 @@ class AIChatClientTests(unittest.TestCase):
         self.assertEqual(len(messages), 3)
         self.assertIn("状态摘要", messages[1]["content"])
         self.assertEqual(messages[-1]["content"], "最新问题")
+
+    def test_one_oversized_latest_message_cannot_break_the_context_budget(self):
+        latest = "开头" + ("中" * 20000) + "结尾"
+        messages = build_messages([
+            {"role": "assistant", "content": "旧回答"},
+            {"role": "user", "content": latest},
+        ], "系统提示", max_tokens=512)
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertEqual(messages[-1]["role"], "user")
+        content = messages[-1]["content"]
+        self.assertTrue(content.startswith("开头"))
+        self.assertTrue(content.endswith("结尾"))
+        self.assertIn("中间内容过长，已省略", content)
+        self.assertLessEqual(
+            sum(
+                estimate_tokens(message["content"])
+                for message in messages
+            ),
+            1024,
+        )
 
 
 class _SSEHandler(BaseHTTPRequestHandler):
@@ -1882,6 +3262,35 @@ class _EffortFallbackHandler(BaseHTTPRequestHandler):
         pass
 
 
+class _TransientSSEHandler(BaseHTTPRequestHandler):
+    calls = 0
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(size)
+        type(self).calls += 1
+        if type(self).calls == 1:
+            body = b'{"error":{"message":"temporarily unavailable"}}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        data = {"choices": [{"delta": {"content": "重试成功"}}]}
+        self.wfile.write(
+            ("data: " + json.dumps(data, ensure_ascii=False)
+             + "\n\n").encode("utf-8"))
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+    def log_message(self, format, *args):
+        pass
+
+
 class _ToolCallHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         size = int(self.headers.get("Content-Length", "0"))
@@ -2032,6 +3441,108 @@ class AIChatWorkerTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_transient_server_error_is_retried(self):
+        _TransientSSEHandler.calls = 0
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), _TransientSSEHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            config = AIChatConfig(
+                provider="custom",
+                base_url="http://127.0.0.1:{}".format(
+                    server.server_address[1]),
+                api_key="test-key",
+                model="demo",
+            )
+            worker = AIChatWorker(config, [
+                {"role": "user", "content": "请回复"},
+            ])
+            completed = QSignalSpy(worker.completed)
+            failed = QSignalSpy(worker.failed)
+            worker.start()
+            try:
+                if completed.count() == 0:
+                    completed.wait(5000)
+                worker.wait(3000)
+                self.assertEqual(failed.count(), 0)
+                self.assertEqual(completed.count(), 1)
+                self.assertEqual(completed.at(0)[0], "重试成功")
+                self.assertEqual(_TransientSSEHandler.calls, 2)
+            finally:
+                worker.deleteLater()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_connection_failure_is_retried_before_a_stream_starts(self):
+        class _StreamContext:
+            def __init__(self, response=None, error=None):
+                self.response = response
+                self.error = error
+
+            def __enter__(self):
+                if self.error is not None:
+                    raise self.error
+                return self.response
+
+            def __exit__(self, *_args):
+                return False
+
+        class _FlakyClient:
+            def __init__(self):
+                self.calls = 0
+
+            def stream(self, *_args, **_kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return _StreamContext(
+                        error=httpx.ConnectError("offline"))
+                return _StreamContext(response={"ok": True})
+
+        client = _FlakyClient()
+        with mock.patch(
+                "anhutoolbox.anxiaohu.client._RETRY_DELAYS",
+                (0.0,)):
+            with _open_stream_with_retry(
+                    client,
+                    "https://example.com/v1/chat/completions",
+                    headers={},
+                    payload={},
+                    cancel=threading.Event(),
+            ) as response:
+                self.assertEqual(response, {"ok": True})
+        self.assertEqual(client.calls, 2)
+
+    def test_transport_failure_after_stream_start_is_not_replayed(self):
+        class _StreamContext:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_args):
+                return False
+
+        class _BrokenClient:
+            def __init__(self):
+                self.calls = 0
+
+            def stream(self, *_args, **_kwargs):
+                self.calls += 1
+                return _StreamContext()
+
+        client = _BrokenClient()
+        with self.assertRaises(httpx.ReadError):
+            with _open_stream_with_retry(
+                    client,
+                    "https://example.com/v1/chat/completions",
+                    headers={},
+                    payload={},
+                    cancel=threading.Event(),
+            ):
+                raise httpx.ReadError("connection dropped")
+        self.assertEqual(client.calls, 1)
+
     def test_model_list_worker_fetches_openai_compatible_models(self):
         server = ThreadingHTTPServer(
             ("127.0.0.1", 0), _ModelsHandler)
@@ -2172,8 +3683,15 @@ class AIChatPageTests(unittest.TestCase):
             ]
             self.assertIn("安小护代理", labels)
             self.assertNotIn("?", labels)
+            self.assertNotIn("工作区", labels)
+            self.assertNotIn("权限模式", labels)
             self.assertFalse(any(
                 "Codex" in text for text in labels))
+            self.assertFalse(hasattr(dialog, "agent_workspace"))
+            self.assertFalse(hasattr(dialog, "agent_permission_mode"))
+            values = dialog.values()
+            self.assertNotIn("ai_agent_workspace", values)
+            self.assertNotIn("ai_agent_permission_mode", values)
             reasoning_title = next(
                 label for label in dialog.findChildren(QLabel)
                 if label.text() == "推理等级")
@@ -2385,6 +3903,620 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
+    def test_session_controls_restore_distinct_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            folder_a = Path(temp, "folder-a")
+            folder_b = Path(temp, "folder-b")
+            folder_a.mkdir()
+            folder_b.mkdir()
+            try:
+                project = page._project_name
+                first = page._store.create_session(
+                    "设置A",
+                    project_name=project,
+                    project_folder=str(folder_a),
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                    interaction_mode=INTERACTION_MODE_PLAN,
+                )
+                second = page._store.create_session(
+                    "设置B",
+                    project_name=project,
+                    project_folder=str(folder_b),
+                    permission_scope=PERMISSION_SCOPE_WORKSPACE,
+                    interaction_mode=INTERACTION_MODE_ASK,
+                )
+
+                page.select_session(first.id)
+                self.assertEqual(
+                    page._session_mode.currentData(),
+                    INTERACTION_MODE_PLAN,
+                )
+                self.assertEqual(
+                    page._session_permission.currentData(),
+                    PERMISSION_SCOPE_FULL,
+                )
+                self.assertEqual(
+                    os.path.normcase(page._session_folder.text()),
+                    os.path.normcase(os.path.abspath(str(folder_a))),
+                )
+                self.assertEqual(
+                    page._session_project.currentData(), project)
+
+                page.select_session(second.id)
+                self.assertEqual(
+                    page._session_mode.currentData(),
+                    INTERACTION_MODE_ASK,
+                )
+                self.assertEqual(
+                    page._session_permission.currentData(),
+                    PERMISSION_SCOPE_WORKSPACE,
+                )
+                self.assertEqual(
+                    os.path.normcase(page._session_folder.text()),
+                    os.path.normcase(os.path.abspath(str(folder_b))),
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_session_controls_update_current_conversation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            folder = Path(temp, "selected-folder")
+            folder.mkdir()
+            try:
+                page.new_session()
+                session_id = page._current_session_id
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page."
+                        "QFileDialog.getExistingDirectory",
+                        return_value=str(folder),
+                ):
+                    page._choose_session_folder()
+
+                page._session_mode.setCurrentIndex(
+                    page._session_mode.findData(INTERACTION_MODE_PLAN))
+                page._session_permission.setCurrentIndex(
+                    page._session_permission.findData(
+                        PERMISSION_SCOPE_FULL))
+                project_b = page._store.create_project("项目B")
+                page._reload_sessions(session_id)
+                page._session_project.setCurrentIndex(
+                    page._session_project.findData(project_b))
+
+                session = page._store.session(session_id)
+                self.assertEqual(
+                    session.project_name, project_b)
+                self.assertEqual(
+                    session.project_folder,
+                    os.path.abspath(str(folder)),
+                )
+                self.assertEqual(
+                    session.permission_scope, PERMISSION_SCOPE_FULL)
+                self.assertEqual(
+                    session.interaction_mode, INTERACTION_MODE_PLAN)
+                self.assertEqual(page._project_name, project_b)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_session_project_selector_supports_no_project(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                project = page._project_name
+                session = page._store.create_session(
+                    "待移动", project_name=project)
+                page.select_session(session.id)
+                no_project_index = page._session_project.findData("")
+                self.assertGreaterEqual(no_project_index, 0)
+                page._session_project.setCurrentIndex(no_project_index)
+                updated = page._store.session(session.id)
+                self.assertEqual(updated.project_name, "")
+                self.assertEqual(page._project_name, "")
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_dsh_composer_controls_and_slash_commands(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                self.assertIsInstance(
+                    page._session_mode, AgentChoiceComboBox)
+                self.assertIsInstance(
+                    page._session_permission, AgentChoiceComboBox)
+                self.assertIsInstance(
+                    page._session_project, AgentChoiceComboBox)
+                self.assertTrue(page._attach_button.isHidden())
+                self.assertTrue(page._session_folder.isHidden())
+                self.assertTrue(
+                    page._session_folder_button.isHidden())
+                self.assertIsNone(
+                    page._composer_box.graphicsEffect())
+                page._session_permission.ensurePolished()
+                self.assertGreaterEqual(
+                    page._session_permission.width(),
+                    page._session_permission.minimumSizeHint().width(),
+                )
+                page._send_button.ensurePolished()
+                self.assertEqual(
+                    page._send_button.minimumWidth(), 34)
+                self.assertEqual(
+                    page._send_button.maximumWidth(), 34)
+                self.assertEqual(
+                    page._input.placeholderText(),
+                    "描述你想要构建的内容，/ 调用指令，@ 文件或对话",
+                )
+
+                page._input.setPlainText("/")
+                page._update_slash_popup()
+                self.assertIsInstance(
+                    page._slash_popup, DshSlashPopup)
+                self.assertTrue(page._slash_popup.has_matches())
+                self.assertGreater(
+                    len(page._slash_popup.findChildren(QLabel)), 8)
+
+                page._show_project_popup()
+                APP.processEvents()
+                project_labels = [
+                    label.text()
+                    for label in page._project_popup.findChildren(QLabel)
+                    if label.objectName() == "dshChoiceLabel"
+                ]
+                self.assertIn("默认工作区", project_labels)
+                self.assertIn("选择项目文件夹…", project_labels)
+                page._project_popup.hide()
+
+                page._input.setPlainText("/plan")
+                page.send_message()
+                self.assertEqual(page._input.toPlainText(), "")
+                self.assertEqual(
+                    page._session_mode.currentData(),
+                    INTERACTION_MODE_PLAN,
+                )
+
+                page._session_mode.setCurrentIndex(
+                    page._session_mode.findData(INTERACTION_MODE_ASK))
+                page._choose_session_permission(
+                    PERMISSION_SCOPE_WORKSPACE)
+                self.assertEqual(
+                    page._session_mode.currentData(),
+                    INTERACTION_MODE_AGENT,
+                )
+                self.assertEqual(
+                    page._session_permission.currentData(),
+                    PERMISSION_SCOPE_WORKSPACE,
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_enter_send_does_not_add_a_blank_message_line(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(1180, 720)
+                page.show()
+                APP.processEvents()
+                page._settings.update({
+                    "ai_provider": "custom",
+                    "ai_base": "https://example.com/v1",
+                    "ai_key": "test-key",
+                    "ai_model": "demo",
+                })
+                page._input.setFocus()
+                page._input.setPlainText("hello")
+                with mock.patch.object(
+                        page, "_start_chat_worker") as start_chat:
+                    QTest.keyClick(
+                        page._input, Qt.Key.Key_Return)
+                    APP.processEvents()
+                self.assertTrue(start_chat.called)
+                self.assertEqual(page._input.toPlainText(), "")
+                self.assertEqual(
+                    page._input.document().blockCount(), 1)
+                session_id = page._current_session_id
+                stored = page._store.messages(session_id)[0]
+                self.assertEqual(stored.role, "user")
+                self.assertEqual(stored.content, "hello")
+                bubbles = [
+                    widget for widget in page._message_widgets
+                    if isinstance(widget, MessageBubble)
+                    and widget.role == "user"
+                ]
+                self.assertEqual(len(bubbles), 1)
+                self.assertLessEqual(bubbles[0].height(), 38)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_dsh_popups_do_not_draw_clipped_shadow_edges(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                for popup in (
+                        page._permission_popup,
+                        page._slash_popup):
+                    self.assertIsNone(
+                        popup._card.graphicsEffect())
+                    margins = popup.layout().contentsMargins()
+                    self.assertEqual(
+                        (
+                            margins.left(),
+                            margins.top(),
+                            margins.right(),
+                            margins.bottom(),
+                        ),
+                        (0, 0, 0, 0),
+                    )
+                for popup in (
+                        page._mode_popup,
+                        page._project_popup,
+                        page._permission_popup,
+                        page._effort_popup):
+                    self.assertTrue(
+                        popup.windowFlags()
+                        & Qt.WindowType.NoDropShadowWindowHint)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_plan_question_card_supports_options_and_custom_answers(self):
+        card = PlanQuestionCard(
+            "第一版最需要哪种通知？",
+            [
+                {
+                    "label": "状态变更即通知",
+                    "description": "任务变化时立即推送。",
+                    "recommended": True,
+                },
+                {
+                    "label": "定时提醒",
+                    "description": "按计划扫描即将到期的事项。",
+                },
+            ],
+        )
+        try:
+            card.show()
+            APP.processEvents()
+            options = card.findChildren(
+                QPushButton, "planQuestionOption")
+            self.assertEqual(len(options), 2)
+            self.assertTrue(options[0].property("recommended"))
+            self.assertFalse(options[1].property("recommended"))
+            option_spy = QSignalSpy(card.answer_submitted)
+            QTest.mouseClick(
+                options[0], Qt.MouseButton.LeftButton)
+            self.assertEqual(option_spy.count(), 1)
+            self.assertEqual(
+                option_spy.at(0)[0],
+                {
+                    "kind": "option",
+                    "index": 1,
+                    "label": "状态变更即通知",
+                    "recommended": True,
+                },
+            )
+            self.assertFalse(options[1].isEnabled())
+            self.assertFalse(options[0].property("recommended"))
+            self.assertFalse(options[1].property("recommended"))
+            self.assertTrue(options[0].property("answered"))
+            self.assertFalse(options[1].property("answered"))
+            self.assertEqual(
+                options[0].findChild(
+                    QLabel, "planQuestionArrow").text(),
+                "",
+            )
+            self.assertIn("正在继续", card._status.text())
+
+            custom_card = PlanQuestionCard(
+                "还需要通知哪些人？",
+                [{"label": "仅负责人"}, {"label": "项目全员"}],
+            )
+            custom_spy = QSignalSpy(custom_card.answer_submitted)
+            custom_input = custom_card.findChild(
+                QLineEdit, "planQuestionCustom")
+            custom_card.show()
+            APP.processEvents()
+            custom_input.setText("负责人和测试同学")
+            QTest.keyClick(custom_input, Qt.Key.Key_Return)
+            self.assertEqual(custom_spy.count(), 1)
+            self.assertEqual(
+                custom_spy.at(0)[0],
+                {
+                    "kind": "custom",
+                    "text": "负责人和测试同学",
+                },
+            )
+            custom_card.deleteLater()
+        finally:
+            card.deleteLater()
+            APP.processEvents()
+
+    def test_plan_question_option_grows_for_wrapped_descriptions(self):
+        card = PlanQuestionCard(
+            "禅道侧的事件从哪里来？",
+            [
+                {
+                    "label": "禅道 Webhook 主动推送（推荐）",
+                    "description": (
+                        "禅道后台“消息 → Webhook”可配置外部接口，"
+                        "事件发生时实时回调你的程序，延迟秒级。实现最简单，"
+                        "前提是当前禅道版本支持 Webhook。"
+                    ),
+                    "recommended": True,
+                },
+                {
+                    "label": "直接查禅道数据库轮询",
+                    "description": (
+                        "只读查询任务和缺陷表。最不依赖禅道功能，"
+                        "但强耦合表结构，版本升级可能失效，"
+                        "权限和稳定性风险最高。"
+                    ),
+                },
+            ],
+        )
+        try:
+            card.setFixedWidth(520)
+            card.show()
+            APP.processEvents()
+            options = card.findChildren(
+                QPushButton, "planQuestionOption")
+            for option in options:
+                labels = option.findChildren(QLabel)
+                self.assertTrue(labels)
+                for label in labels:
+                    self.assertTrue(
+                        option.rect().contains(label.geometry()),
+                        "{} 超出选项范围：{}".format(
+                            label.objectName(), label.geometry()),
+                    )
+                    if label.wordWrap():
+                        self.assertGreaterEqual(
+                            label.height(),
+                            label.heightForWidth(label.width()),
+                        )
+                        self.assertGreaterEqual(
+                            label.height(),
+                            label.sizeHint().height(),
+                            "{} 的实际高度小于文本所需高度".format(
+                                label.objectName()),
+                        )
+        finally:
+            card.deleteLater()
+            APP.processEvents()
+
+    def test_plan_question_waits_restores_and_returns_answer_to_agent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(1180, 820)
+                page.show()
+                APP.processEvents()
+                session = page._store.create_session(
+                    "计划提问",
+                    project_name=page._project_name,
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                    interaction_mode=INTERACTION_MODE_PLAN,
+                )
+                other = page._store.create_session(
+                    "其他会话", project_name=page._project_name)
+                page._current_session_id = session.id
+                run = page._store.create_agent_run(session.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session.id
+                page._agent.start_model_turn(
+                    session.id,
+                    [{"role": "user", "content": "制定实施计划"}],
+                )
+                action = parse_tool_calls([{
+                    "id": "question-1",
+                    "name": "ask_user_question",
+                    "arguments": {
+                        "question": "第一版最需要哪种通知？",
+                        "options": [
+                            {
+                                "label": "状态变更即通知",
+                                "description": "任务变化时立即推送。",
+                                "recommended": True,
+                            },
+                            {
+                                "label": "定时提醒",
+                                "description": "按计划扫描即将到期的事项。",
+                            },
+                        ],
+                    },
+                }])[0]
+                page._agent.queue_actions([action])
+                page._run_next_tool_action()
+                card = page._plan_question_card
+                self.assertIsNotNone(card)
+                self.assertGreaterEqual(card.width(), 720)
+                card_index = page._message_layout.indexOf(card)
+                before_card = page._message_layout.itemAt(
+                    card_index - 1)
+                self.assertIsNotNone(before_card)
+                self.assertIsNotNone(before_card.spacerItem())
+                self.assertFalse(page._pause_button.isEnabled())
+                self.assertIsNone(
+                    page._pending_action_trace)
+
+                page._current_session_id = other.id
+                page._load_current_session()
+                self.assertIsNone(page._plan_question_card)
+                page._current_session_id = session.id
+                page._load_current_session()
+                restored = page._plan_question_card
+                self.assertIsInstance(restored, PlanQuestionCard)
+                options = restored.findChildren(
+                    QPushButton, "planQuestionOption")
+                with mock.patch.object(
+                        page, "_dispatch_agent_decision"
+                ) as dispatch:
+                    QTest.mouseClick(
+                        options[0], Qt.MouseButton.LeftButton)
+                    APP.processEvents()
+                dispatch.assert_called_once()
+                self.assertIsNone(page._agent.current_action)
+                self.assertIsNone(page._plan_question_action)
+                self.assertIsNone(page._plan_question_card)
+                self.assertFalse(restored.isVisible())
+                summaries = page.findChildren(
+                    PlanQuestionSummary)
+                self.assertEqual(len(summaries), 1)
+                summary = summaries[0]
+                self.assertGreaterEqual(
+                    page._message_layout.indexOf(summary), 0)
+                summary_index = page._message_layout.indexOf(
+                    summary)
+                before_summary = page._message_layout.itemAt(
+                    summary_index - 1)
+                self.assertIsNotNone(before_summary)
+                self.assertIsNotNone(
+                    before_summary.spacerItem())
+                self.assertEqual(
+                    summary_index,
+                    page._message_layout.count() - 1,
+                )
+                self.assertEqual(
+                    summary._answer_label.text(),
+                    "状态变更即通知（推荐）",
+                )
+                body = summary.findChild(
+                    QWidget, "planQuestionSummaryBody")
+                toggle = summary.findChild(
+                    QPushButton, "planQuestionSummaryToggle")
+                self.assertTrue(body.isVisible())
+                QTest.mouseClick(
+                    toggle, Qt.MouseButton.LeftButton)
+                APP.processEvents()
+                self.assertFalse(body.isVisible())
+                messages = page._store.messages(session.id)
+                self.assertEqual(
+                    [item.role for item in messages],
+                    ["assistant", "user"],
+                )
+                self.assertIn(
+                    "第一版最需要哪种通知？", messages[0].content)
+                self.assertEqual(
+                    messages[1].content, "状态变更即通知")
+                self.assertEqual(
+                    messages[0].attachments[0]["kind"],
+                    "agent_plan_question",
+                )
+                self.assertEqual(
+                    messages[0].attachments[0]["answer_text"],
+                    "状态变更即通知（推荐）",
+                )
+                self.assertEqual(
+                    messages[1].attachments[0]["kind"],
+                    "agent_plan_question_answer",
+                )
+                page._current_session_id = other.id
+                page._load_current_session()
+                page._current_session_id = session.id
+                page._load_current_session()
+                restored_summaries = page.findChildren(
+                    PlanQuestionSummary)
+                self.assertEqual(len(restored_summaries), 1)
+                self.assertIsNone(page._plan_question_card)
+                step = page._store.agent_steps(run.id)[0]
+                stored_step = next(
+                    item for item in page._store.agent_steps(run.id)
+                    if item.id == step.id)
+                self.assertEqual(stored_step.status, "succeeded")
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_stopping_while_plan_question_waits_cancels_the_run(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "计划提问取消",
+                    project_name=page._project_name,
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                    interaction_mode=INTERACTION_MODE_PLAN,
+                )
+                page._current_session_id = session.id
+                run = page._store.create_agent_run(session.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session.id
+                page._agent.start_model_turn(
+                    session.id,
+                    [{"role": "user", "content": "制定实施计划"}],
+                )
+                action = parse_tool_calls([{
+                    "id": "question-stop",
+                    "name": "ask_user_question",
+                    "arguments": {
+                        "question": "采用哪种方案？",
+                        "options": [
+                            {"label": "快速上线"},
+                            {"label": "完整实现"},
+                        ],
+                    },
+                }])[0]
+                page._agent.queue_actions([action])
+                page._run_next_tool_action()
+                card = page._plan_question_card
+                self.assertIsNotNone(card)
+
+                page.stop_generation()
+                APP.processEvents()
+
+                self.assertIsNone(page._agent.current_action)
+                self.assertIsNone(page._plan_question_action)
+                self.assertIn("任务已停止", card._status.text())
+                stored_run = page._store.agent_run(run.id)
+                self.assertEqual(stored_run.status, "cancelled")
+                self.assertFalse(page._busy)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_slash_export_writes_current_conversation_markdown(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    project_name=page._project_name)
+                page._current_session_id = session.id
+                page._store.add_message(
+                    session.id, "user", "分析通信日志")
+                page._store.add_message(
+                    session.id, "assistant", "## 结论\n\n链路正常。")
+                target = os.path.join(temp, "conversation.md")
+                with mock.patch(
+                    "anhutoolbox.anxiaohu.page.QFileDialog.getSaveFileName",
+                    return_value=(target, "Markdown (*.md)"),
+                ), mock.patch(
+                    "anhutoolbox.anxiaohu.page.show_information"
+                ) as show_information:
+                    page._execute_slash_command("export")
+                exported = Path(target).read_text(encoding="utf-8-sig")
+                self.assertIn("# ", exported)
+                self.assertIn("## 用户", exported)
+                self.assertIn("分析通信日志", exported)
+                self.assertIn("## 安小护", exported)
+                self.assertIn("链路正常", exported)
+                show_information.assert_called_once()
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
     def test_new_project_prompt_omits_communication_hint(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
@@ -2530,6 +4662,140 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
+    def test_chat_worker_filters_tools_and_prompt_by_session_mode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "只读调查",
+                    project_name=page._project_name,
+                    project_folder=temp,
+                    interaction_mode=INTERACTION_MODE_ASK,
+                    permission_scope=PERMISSION_SCOPE_WORKSPACE,
+                )
+                page._agent.session_id = session.id
+                config = AIChatConfig(
+                    provider="custom",
+                    base_url="https://example.com/v1",
+                    api_key="secret",
+                    model="demo",
+                )
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page.AIChatWorker"
+                ) as worker_class:
+                    page._start_chat_worker(config, [])
+                kwargs = worker_class.call_args.kwargs
+                names = {
+                    item["function"]["name"]
+                    for item in kwargs["tools"]
+                }
+                self.assertEqual(
+                    names,
+                    set(allowed_tool_names(
+                        INTERACTION_MODE_ASK,
+                        PERMISSION_SCOPE_WORKSPACE,
+                    )),
+                )
+                self.assertIn("workspace_read", names)
+                self.assertNotIn("workspace_write", names)
+                self.assertNotIn("shell_run", names)
+                self.assertIn("本轮是 Ask 模式", kwargs["system_prompt"])
+                self.assertIn(
+                    "当前对话权限范围：工作区",
+                    kwargs["system_prompt"],
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_model_request_budget_includes_prompt_and_tool_schema(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "预算测试",
+                    project_name=page._project_name,
+                    project_folder=temp,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_WORKSPACE,
+                )
+                config = AIChatConfig(
+                    provider="custom",
+                    base_url="https://example.com/v1",
+                    api_key="secret",
+                    model="demo",
+                )
+                materials = page._prepare_chat_request_materials(
+                    config, session.id)
+                overhead = page._request_materials_tokens(materials)
+                self.assertGreater(
+                    overhead,
+                    estimate_tokens(materials["system_prompt"]),
+                )
+                self.assertGreater(overhead, 0)
+
+                page._current_session_id = session.id
+                page._agent.start_model_turn(session.id, [])
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page.AIChatWorker"
+                ), mock.patch.object(
+                        page._agent,
+                        "record_model_request",
+                        wraps=page._agent.record_model_request,
+                ) as record:
+                    page._start_chat_request(session.id, config)
+
+                self.assertEqual(
+                    record.call_args.kwargs["overhead_tokens"],
+                    overhead,
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_disallowed_side_effect_is_rejected_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "计划会话",
+                    project_name=page._project_name,
+                    project_folder=temp,
+                    interaction_mode=INTERACTION_MODE_PLAN,
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                )
+                page._agent.session_id = session.id
+                requested = QSignalSpy(page.action_requested)
+                with mock.patch.object(
+                        page, "_dispatch_agent_decision") as dispatch:
+                    page._handle_tool_calls([{
+                        "name": "workspace_write",
+                        "arguments": json.dumps({
+                            "path": "blocked.txt",
+                            "content": "blocked",
+                        }),
+                    }])
+                dispatch.assert_called_once()
+                self.assertEqual(requested.count(), 0)
+                self.assertFalse(Path(temp, "blocked.txt").exists())
+                traces = [
+                    page._message_layout.itemAt(index).widget()
+                    for index in range(page._message_layout.count())
+                    if page._message_layout.itemAt(index).widget()
+                    is not None
+                ]
+                self.assertTrue(any(
+                    isinstance(widget, ToolTrace)
+                    and "Plan 模式" in widget.text
+                    for widget in traces
+                ))
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
     def test_allowed_tool_call_waits_for_confirmation(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
@@ -2551,6 +4817,64 @@ class AIChatPageTests(unittest.TestCase):
                         "port": 8888,
                         "client_timeout": 30,
                     })
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_protocol_failures_get_bounded_self_correction(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "自动恢复", project_name=page._project_name)
+                page._current_session_id = session.id
+                run = page._store.create_agent_run(session.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session.id
+                page._agent.start_model_turn(
+                    session.id,
+                    [{"role": "user", "content": "继续完成当前任务"}],
+                )
+                page._set_busy(True)
+                invalid_calls = [{
+                    "id": "bad-call",
+                    "name": "browser_open",
+                    "arguments": '{"url":',
+                }]
+                with mock.patch.object(
+                        page, "_continue_agent_browser") as continued:
+                    page._handle_tool_calls(invalid_calls)
+                    QTest.qWait(20)
+                    self.assertEqual(continued.call_count, 1)
+                    self.assertEqual(
+                        page._store.agent_run(run.id).status,
+                        AgentRunStatus.RUNNING.value,
+                    )
+                    self.assertIn(
+                        "上一轮涉及工具：browser_open",
+                        page._agent_history[-1]["content"],
+                    )
+
+                    page._on_failed("模型没有返回文本内容（流已结束）")
+                    QTest.qWait(20)
+                    self.assertEqual(continued.call_count, 2)
+                    self.assertIn(
+                        "没有返回任何文本或工具调用",
+                        page._agent_history[-1]["content"],
+                    )
+
+                    page._handle_tool_calls(invalid_calls)
+                    recovery_events = [
+                        event for event in page._store.agent_events(run.id)
+                        if event.kind == "agent_protocol_recovery"
+                    ]
+                    self.assertEqual(len(recovery_events), 2)
+                    self.assertEqual(
+                        page._store.agent_run(run.id).status,
+                        AgentRunStatus.FAILED.value,
+                    )
+                    self.assertFalse(page._busy)
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -3018,6 +5342,27 @@ class AIChatPageTests(unittest.TestCase):
             bubble.deleteLater()
             APP.processEvents()
 
+    def test_user_message_uses_dsh_reading_spacing(self):
+        content = "第一行\n第二行\n\n新段落"
+        bubble = MessageBubble("user", content)
+        try:
+            label = bubble.text_label
+            html = label.text()
+            self.assertEqual(
+                label.textFormat(), Qt.TextFormat.RichText)
+            self.assertIn("font-size:14px", html)
+            self.assertIn("line-height:150%", html)
+            self.assertIn("第一行<br", html)
+            margins = bubble.layout().contentsMargins()
+            self.assertEqual(margins.top(), 6)
+            self.assertEqual(margins.bottom(), 6)
+            label.copy_text()
+            self.assertEqual(
+                QApplication.clipboard().text(), content)
+        finally:
+            bubble.deleteLater()
+            APP.processEvents()
+
     def test_message_scroll_range_tracks_content_and_resets_when_empty(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
@@ -3127,7 +5472,7 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
-    def test_assistant_markdown_uses_compact_typography(self):
+    def test_assistant_markdown_uses_dsh_typography(self):
         content = (
             "## 标题\n\n"
             "正文包含 **重点** 和 `inline code`。\n\n"
@@ -3145,9 +5490,12 @@ class AIChatPageTests(unittest.TestCase):
             self.assertEqual(
                 label.textFormat(), Qt.TextFormat.RichText)
             self.assertIn("Segoe UI Variable Text", html)
-            self.assertIn("line-height:165", html)
-            self.assertIn("font-size:10.5pt", html)
-            self.assertIn("font-weight:600", html)
+            self.assertIn("line-height:171", html)
+            self.assertIn("font-size:14px", html)
+            self.assertIn("font-size:14.25pt", html)
+            self.assertIn("font-weight:700", html)
+            self.assertIn("margin-top:24px", html)
+            self.assertIn("margin-bottom:12px", html)
             self.assertIn('width="100%"', html)
             self.assertIn("border-bottom:1px", html)
             self.assertIn("border-bottom-color:#e5e7eb", html)
@@ -3164,6 +5512,225 @@ class AIChatPageTests(unittest.TestCase):
         finally:
             bubble.deleteLater()
             APP.processEvents()
+
+    def test_assistant_code_blocks_are_collapsible_and_copyable(self):
+        code = "\n".join(
+            "print({})".format(index) for index in range(10))
+        content = "执行说明\n\n```python\n{}\n```\n\n处理完成。".format(code)
+        bubble = MessageBubble("assistant", content)
+        try:
+            self.assertEqual(len(bubble.code_blocks), 1)
+            block = bubble.code_blocks[0]
+            self.assertIsInstance(block, CollapsibleCodeBlock)
+            self.assertEqual(block.language, "PYTHON")
+            self.assertEqual(block.code, code)
+            self.assertFalse(block.expanded)
+            self.assertTrue(block.body.isHidden())
+            self.assertEqual(len(bubble.text_labels), 2)
+            self.assertIn("执行说明", bubble.text_labels[0].text())
+            self.assertIn("处理完成", bubble.text_labels[1].text())
+            self.assertNotIn("print(0)", bubble.text_label.text())
+
+            block.toggle_button.click()
+            APP.processEvents()
+            self.assertTrue(block.expanded)
+            self.assertFalse(block.body.isHidden())
+            block.copy_button.click()
+            self.assertEqual(QApplication.clipboard().text(), code)
+            self.assertEqual(block.copy_button.text(), "已复制")
+        finally:
+            bubble.deleteLater()
+            APP.processEvents()
+
+    def test_streaming_waits_until_completion_to_build_code_blocks(self):
+        bubble = MessageBubble("assistant", "")
+        try:
+            bubble.set_streaming(True)
+            bubble.append_content("执行中\n\n```python\n")
+            bubble.append_content("print('ok')\n```")
+            self.assertEqual(bubble.code_blocks, [])
+            self.assertFalse(bubble.text_label.isHidden())
+            self.assertIn("执行中", bubble.text_label.text())
+
+            bubble.set_streaming(False)
+            APP.processEvents()
+            self.assertEqual(len(bubble.code_blocks), 1)
+            self.assertEqual(
+                bubble.code_blocks[0].code, "print('ok')")
+        finally:
+            bubble.deleteLater()
+            APP.processEvents()
+
+    def test_long_raw_json_is_rendered_as_a_folded_json_block(self):
+        payload = {
+            "阶段": ["准备", "执行", "核验"],
+            "项目": {
+                "名称": "安小护",
+                "编号": 17,
+                "状态": "waiting-for-review",
+            },
+            "记录": [
+                {"序号": index, "说明": "这是较长的结构化数据"}
+                for index in range(8)
+            ],
+        }
+        raw_json = json.dumps(payload, ensure_ascii=False, indent=2)
+        self.assertGreater(len(raw_json), 240)
+        content = (
+            "3.2 请求体\n\n"
+            "{}\n\n"
+            "注意：以上字段必须保持完整。".format(raw_json)
+        )
+        bubble = MessageBubble("assistant", content)
+        try:
+            self.assertEqual(len(bubble.code_blocks), 1)
+            block = bubble.code_blocks[0]
+            self.assertEqual(block.language, "JSON")
+            self.assertFalse(block.expanded)
+            self.assertIn('"阶段"', block.code)
+            self.assertNotIn("3.2 请求体", block.code)
+            self.assertEqual(len(bubble.text_labels), 2)
+            self.assertIn("3.2 请求体",
+                          bubble.text_labels[0].text())
+            self.assertIn("以上字段必须保持完整",
+                          bubble.text_labels[1].text())
+            self.assertNotIn("这是较长的结构化数据",
+                             "".join(
+                                 label.text()
+                                 for label in bubble.text_labels
+                             ))
+        finally:
+            bubble.deleteLater()
+            APP.processEvents()
+
+    def test_edit_summary_card_expands_files_and_requests_changes(self):
+        summary = {
+            "kind": "agent_edit_summary",
+            "run_id": "run-1",
+            "files": [
+                {
+                    "path": "F:/workspace/a.py",
+                    "display_path": "a.py",
+                    "added": 4,
+                    "removed": 1,
+                },
+                {
+                    "path": "F:/workspace/b.py",
+                    "display_path": "b.py",
+                    "added": 2,
+                    "removed": 3,
+                },
+            ],
+        }
+        card = EditSummaryCard(summary)
+        spy = QSignalSpy(card.view_changes_requested)
+        try:
+            self.assertEqual(card.title_label.text(), "已编辑 2 个文件")
+            self.assertIn("+6", card.stats_label.text())
+            self.assertIn("-4", card.stats_label.text())
+            self.assertEqual(len(card.file_rows), 2)
+            self.assertFalse(card.expanded)
+            self.assertTrue(card.files_container.isHidden())
+
+            card.chevron_button.click()
+            APP.processEvents()
+            self.assertTrue(card.expanded)
+            self.assertFalse(card.files_container.isHidden())
+            card.view_button.click()
+            self.assertEqual(spy.count(), 1)
+            self.assertEqual(
+                spy.at(0)[0]["run_id"], "run-1")
+        finally:
+            card.deleteLater()
+            APP.processEvents()
+
+    def test_edit_diff_dialog_escapes_file_content(self):
+        artifact = mock.Mock(
+            kind="edited_file",
+            name="demo.py",
+            path="demo.py",
+            metadata={
+                "display_path": "demo.py",
+                "diff": (
+                    "--- a/demo.py\n"
+                    "+++ b/demo.py\n"
+                    "+<script>alert('x')</script>"
+                ),
+            },
+        )
+        page_html = EditSummaryDialog._build_diff_html([artifact])
+        self.assertIn("&lt;script&gt;", page_html)
+        self.assertNotIn("<script>", page_html)
+        self.assertIn("background:#EAF7EE", page_html)
+
+    def test_completed_agent_run_persists_and_restores_edit_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "编辑摘要",
+                    project_name=page._project_name,
+                )
+                page._current_session_id = session.id
+                run = page._store.create_agent_run(session.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session.id
+                change = {
+                    "path": str(Path(temp, "demo.py")),
+                    "display_path": "demo.py",
+                    "added": 3,
+                    "removed": 1,
+                    "diff": (
+                        "--- a/demo.py\n"
+                        "+++ b/demo.py\n"
+                        "@@ -1 +1,2 @@\n"
+                        "-old\n"
+                        "+new\n"
+                        "+added"
+                    ),
+                    "truncated": False,
+                }
+                artifact = page._record_file_change_artifact(change)
+                self.assertIsNotNone(artifact)
+                self.assertEqual(artifact.kind, "edited_file")
+                page._finish_agent_run(
+                    run.id, AgentRunStatus.COMPLETED)
+                self.assertEqual(
+                    page._store.agent_run(run.id).status,
+                    AgentRunStatus.COMPLETED.value,
+                )
+                self.assertIsNone(
+                    page._record_edit_summary_for_run(run.id))
+
+                messages = page._store.messages(session.id)
+                summary_messages = [
+                    message for message in messages
+                    if any(
+                        attachment.get("kind") == "agent_edit_summary"
+                        for attachment in message.attachments
+                        if isinstance(attachment, dict)
+                    )
+                ]
+                self.assertEqual(len(summary_messages), 1)
+                summary = summary_messages[0].attachments[0]
+                self.assertEqual(summary["run_id"], run.id)
+                self.assertEqual(len(summary["files"]), 1)
+                self.assertEqual(summary["files"][0]["display_path"],
+                                 "demo.py")
+                self.assertGreaterEqual(
+                    len(page._edit_summary_cards), 1)
+                page._clear_messages()
+                page._load_current_session()
+                APP.processEvents()
+                self.assertEqual(len(page._edit_summary_cards), 1)
+                self.assertEqual(
+                    page._edit_summary_cards[0].title_label.text(),
+                    "已编辑 1 个文件",
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
 
     def test_long_user_message_uses_right_aligned_gray_bubble(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -3353,12 +5920,15 @@ class AIChatPageTests(unittest.TestCase):
                         "ai_models": [],
                     })
                     page._fetch_models_on_startup()
+                    worker = page._background_model_worker
+                    self.assertIsNotNone(worker)
                     deadline = time.monotonic() + 5
                     while (
                         page._background_model_worker is not None
                         and time.monotonic() < deadline
                     ):
                         QTest.qWait(20)
+                    self.assertFalse(worker.isRunning())
                     self.assertEqual(
                         page._settings["ai_models"],
                         ["demo-chat", "demo-reasoner"],
@@ -3932,6 +6502,489 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
+    def test_background_generation_does_not_lock_or_write_other_chat(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            worker = mock.Mock()
+            try:
+                first = page._store.create_session(
+                    "运行中的会话",
+                    project_name=page._project_name,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_WORKSPACE,
+                )
+                second = page._store.create_session(
+                    "另一个会话",
+                    project_name=page._project_name,
+                    interaction_mode=INTERACTION_MODE_ASK,
+                    permission_scope=PERMISSION_SCOPE_WORKSPACE,
+                )
+                page._current_session_id = first.id
+                page._load_current_session()
+                run = page._store.create_agent_run(first.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = first.id
+                page._agent.start_model_turn(
+                    first.id,
+                    [{"role": "user", "content": "继续当前任务"}],
+                )
+                page._worker = worker
+                page._set_busy(True)
+                self.assertFalse(page._session_mode.isEnabled())
+                self.assertFalse(page._session_permission.isEnabled())
+
+                page.select_session(second.id)
+
+                self.assertEqual(
+                    page._current_session_id, second.id)
+                self.assertTrue(page._session_mode.isEnabled())
+                self.assertTrue(page._session_permission.isEnabled())
+                self.assertTrue(page._session_project.isEnabled())
+                self.assertTrue(page._attach_button.isEnabled())
+                self.assertFalse(page._send_button.isHidden())
+                self.assertFalse(page._send_button.isEnabled())
+                mode_index = page._session_mode.findData(
+                    INTERACTION_MODE_PLAN)
+                page._session_mode.setCurrentIndex(mode_index)
+                page._on_session_mode_changed()
+                scope_index = page._session_permission.findData(
+                    PERMISSION_SCOPE_FULL)
+                page._session_permission.setCurrentIndex(scope_index)
+                page._on_session_permission_changed()
+                self.assertEqual(
+                    page._store.session(second.id).interaction_mode,
+                    INTERACTION_MODE_PLAN,
+                )
+                self.assertEqual(
+                    page._store.session(second.id).permission_scope,
+                    PERMISSION_SCOPE_FULL,
+                )
+                self.assertEqual(
+                    page._store.session(first.id).interaction_mode,
+                    INTERACTION_MODE_AGENT,
+                )
+                self.assertEqual(
+                    page._store.session(first.id).permission_scope,
+                    PERMISSION_SCOPE_WORKSPACE,
+                )
+                note_path = os.path.join(temp, "other-chat-note.txt")
+                Path(note_path).write_text(
+                    "independent chat attachment",
+                    encoding="utf-8",
+                )
+                busy_values = []
+                page.busy_changed.connect(busy_values.append)
+                page._add_files([note_path], background=True)
+                deadline = time.monotonic() + 3
+                while (
+                    page._attachment_loading
+                    and time.monotonic() < deadline
+                ):
+                    APP.processEvents()
+                APP.processEvents()
+                self.assertEqual(
+                    [item["name"] for item in page._attachments],
+                    ["other-chat-note.txt"],
+                )
+                self.assertFalse(busy_values[-1])
+
+                second_message_count = len(
+                    page._store.messages(second.id))
+                page._run_in_session_runtime(
+                    first.id,
+                    page._on_chunk,
+                    "后台流式内容",
+                )
+                self.assertEqual(
+                    len(page._store.messages(second.id)),
+                    second_message_count,
+                )
+                self.assertEqual(
+                    page._session_runtimes[
+                        first.id].pending_chunks,
+                    "后台流式内容",
+                )
+                self.assertFalse(
+                    page._session_runtimes[
+                        first.id].stream_timer.isActive())
+
+                page.select_session(first.id)
+                self.assertIsNotNone(page._assistant_bubble)
+                self.assertEqual(
+                    page._assistant_bubble.content,
+                    "后台流式内容",
+                )
+                self.assertEqual(page._pending_chunks, "")
+                page._on_chunk("继续流式内容")
+                page._flush_stream_chunks()
+                self.assertEqual(
+                    page._assistant_bubble.content,
+                    "后台流式内容继续流式内容",
+                )
+                page._on_completed("后台会话的完整回复")
+                first_assistant = [
+                    message.content
+                    for message in page._store.messages(first.id)
+                    if message.role == "assistant"
+                ]
+                self.assertEqual(
+                    first_assistant, ["后台会话的完整回复"])
+                self.assertEqual(
+                    [
+                        message.content
+                        for message in page._store.messages(second.id)
+                        if message.role == "assistant"
+                    ],
+                    [],
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_two_sessions_can_generate_concurrently(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page._settings.update({
+                    "ai_provider": "custom",
+                    "ai_base": "https://example.com/v1",
+                    "ai_key": "secret",
+                    "ai_model": "demo",
+                })
+                first = page._store.create_session(
+                    "并发会话一",
+                    project_name=page._project_name,
+                )
+                second = page._store.create_session(
+                    "并发会话二",
+                    project_name=page._project_name,
+                )
+                with mock.patch.object(
+                        page, "_start_chat_worker") as start:
+                    page._current_session_id = first.id
+                    page._load_current_session()
+                    page._input.setPlainText("第一个任务")
+                    page.send_message()
+
+                    page.select_session(second.id)
+                    page._input.setPlainText("第二个任务")
+                    page.send_message()
+
+                self.assertEqual(start.call_count, 2)
+                self.assertEqual(
+                    {
+                        call.kwargs["session_id"]
+                        for call in start.call_args_list
+                    },
+                    {first.id, second.id},
+                )
+                self.assertTrue(
+                    page._session_runtimes[first.id].busy)
+                self.assertTrue(
+                    page._session_runtimes[second.id].busy)
+                self.assertIsNotNone(
+                    page._session_runtimes[
+                        first.id].active_run_id)
+                self.assertIsNotNone(
+                    page._session_runtimes[
+                        second.id].active_run_id)
+
+                page._run_in_session_runtime(
+                    first.id,
+                    page._on_completed,
+                    "第一个回复",
+                )
+                page._on_completed("第二个回复")
+
+                self.assertEqual(
+                    [
+                        (message.role, message.content)
+                        for message in page._store.messages(first.id)
+                    ],
+                    [
+                        ("user", "第一个任务"),
+                        ("assistant", "第一个回复"),
+                    ],
+                )
+                self.assertEqual(
+                    [
+                        (message.role, message.content)
+                        for message in page._store.messages(second.id)
+                    ],
+                    [
+                        ("user", "第二个任务"),
+                        ("assistant", "第二个回复"),
+                    ],
+                )
+                self.assertIsNone(
+                    page._session_runtimes[
+                        first.id].active_run_id)
+                self.assertIsNone(
+                    page._session_runtimes[
+                        second.id].active_run_id)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_host_tools_from_two_sessions_are_serialized_and_routed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                first = page._store.create_session(
+                    "宿主工具一",
+                    project_name=page._project_name,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                )
+                second = page._store.create_session(
+                    "宿主工具二",
+                    project_name=page._project_name,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                )
+                requested = QSignalSpy(page.action_requested)
+
+                page._current_session_id = first.id
+                page._load_current_session()
+                first_run = page._store.create_agent_run(first.id)
+                page._active_agent_run_id = first_run.id
+                page._active_agent_run_session_id = first.id
+                page._set_busy(True)
+                page._agent.start_model_turn(
+                    first.id,
+                    [{"role": "user", "content": "打开 MQTT"}],
+                )
+                page._handle_tool_calls([{
+                    "name": "open_communication_mode",
+                    "arguments": '{"mode":"mqtt"}',
+                }])
+                self.assertEqual(requested.count(), 1)
+                self.assertEqual(
+                    page._host_action_session_id, first.id)
+
+                page.select_session(second.id)
+                second_run = page._store.create_agent_run(second.id)
+                page._active_agent_run_id = second_run.id
+                page._active_agent_run_session_id = second.id
+                page._set_busy(True)
+                page._agent.start_model_turn(
+                    second.id,
+                    [{"role": "user", "content": "打开进制工具"}],
+                )
+                page._handle_tool_calls([{
+                    "name": "open_library_tool",
+                    "arguments": json.dumps({
+                        "tool": "base",
+                        "input": "10",
+                        "from_base": 10,
+                    }),
+                }])
+                self.assertEqual(requested.count(), 1)
+                self.assertEqual(
+                    len(page._host_action_queue), 1)
+
+                page.handle_action_result(
+                    True,
+                    "已打开 MQTT",
+                    {"ok": True, "message": "已打开 MQTT"},
+                )
+
+                self.assertEqual(requested.count(), 2)
+                self.assertEqual(
+                    requested.at(1)[0], "open_library_tool")
+                self.assertEqual(
+                    page._host_action_session_id, second.id)
+                self.assertIsNone(
+                    page._session_runtimes[
+                        first.id].agent.current_action)
+                self.assertIsNotNone(
+                    page._session_runtimes[
+                        second.id].agent.current_action)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_background_confirmation_waits_until_its_session_is_visible(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                origin = page._store.create_session(
+                    "需要确认的会话",
+                    project_name=page._project_name,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                )
+                other = page._store.create_session(
+                    "当前可见会话",
+                    project_name=page._project_name,
+                )
+                page._current_session_id = origin.id
+                page._load_current_session()
+                run = page._store.create_agent_run(origin.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = origin.id
+                page._agent.start_model_turn(
+                    origin.id,
+                    [{"role": "user", "content": "启动 TCP"}],
+                )
+                page._set_busy(True)
+                page.select_session(other.id)
+                requested = QSignalSpy(page.action_requested)
+
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page.ask_yes_no",
+                        return_value=True,
+                ) as ask:
+                    page._run_in_session_runtime(
+                        origin.id,
+                        page._handle_tool_calls,
+                        [{
+                            "id": "call-confirm",
+                            "name": "start_tcp_server",
+                            "arguments": '{"port":8888}',
+                        }],
+                    )
+                    ask.assert_not_called()
+                    self.assertEqual(requested.count(), 0)
+                    self.assertEqual(
+                        len(page._host_action_queue), 1)
+                    self.assertEqual(page.findChildren(ToolTrace), [])
+                    waiting = [
+                        event
+                        for event in page._store.agent_events(run.id)
+                        if event.kind
+                        == "host_action_waiting_approval"
+                    ]
+                    self.assertEqual(len(waiting), 1)
+
+                    page.select_session(origin.id)
+
+                ask.assert_called_once()
+                self.assertEqual(requested.count(), 1)
+                self.assertEqual(
+                    requested.at(0)[0], "start_tcp_server")
+                self.assertEqual(
+                    page._host_action_session_id, origin.id)
+                self.assertEqual(
+                    len(page._host_action_queue), 0)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_background_tool_call_keeps_its_origin_session(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            worker = mock.Mock()
+            try:
+                first = page._store.create_session(
+                    "工具原会话",
+                    project_name=page._project_name,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                )
+                second = page._store.create_session(
+                    "浏览中的会话",
+                    project_name=page._project_name,
+                )
+                page._current_session_id = first.id
+                page._load_current_session()
+                run = page._store.create_agent_run(first.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = first.id
+                page._agent.start_model_turn(
+                    first.id,
+                    [{"role": "user", "content": "查看目录"}],
+                )
+                page._worker = worker
+                page._set_busy(True)
+                page.select_session(second.id)
+                requested = QSignalSpy(page.action_requested)
+
+                page._run_in_session_runtime(
+                    first.id,
+                    page._handle_tool_calls,
+                    [{
+                        "id": "call-list",
+                        "name": "workspace_list",
+                        "arguments": '{"path":"."}',
+                    }],
+                )
+
+                self.assertEqual(requested.count(), 1)
+                self.assertEqual(
+                    page._store.agent_run(run.id).status,
+                    AgentRunStatus.RUNNING.value,
+                )
+                self.assertEqual(
+                    page._host_action_session_id,
+                    first.id,
+                )
+                self.assertEqual(
+                    page._session_runtimes[
+                        first.id].active_run_session_id,
+                    first.id,
+                )
+                self.assertEqual(
+                    page._session_runtimes[first.id].agent.session_id,
+                    first.id,
+                )
+                page._worker = None
+                page._start_chat_worker = mock.Mock()
+                page.handle_action_result(
+                    True,
+                    "目录读取完成",
+                    {"entries": ["README.md"]},
+                )
+                self.assertIsNone(page._host_action_session_id)
+                self.assertTrue(any(
+                    "目录读取完成" in str(
+                        message.get("content") or "")
+                    for message in page._session_runtimes[
+                        first.id].agent.history
+                ))
+                self.assertEqual(
+                    page._store.messages(second.id),
+                    [],
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_plan_question_chevrons_are_optically_centered(self):
+        for expanded in (True, False):
+            chevron = PlanQuestionChevron()
+            try:
+                chevron.set_expanded(expanded)
+                image = QImage(
+                    14,
+                    18,
+                    QImage.Format.Format_ARGB32_Premultiplied,
+                )
+                image.fill(Qt.GlobalColor.transparent)
+                chevron.render(image)
+                painted_rows = [
+                    y
+                    for y in range(image.height())
+                    if any(
+                        image.pixelColor(x, y).alpha() > 0
+                        for x in range(image.width())
+                    )
+                ]
+                self.assertTrue(painted_rows)
+                optical_center = (
+                    min(painted_rows) + max(painted_rows) + 1
+                ) / 2
+                self.assertAlmostEqual(
+                    optical_center, image.height() / 2, delta=1)
+            finally:
+                chevron.deleteLater()
+                APP.processEvents()
+
     def test_returning_to_background_download_restores_running_trace(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
@@ -3967,11 +7020,7 @@ class AIChatPageTests(unittest.TestCase):
                 self.assertTrue(page._input.isEnabled())
                 page._input.setPlainText("新会话草稿")
                 page._sync_send_enabled()
-                self.assertFalse(page._send_button.isEnabled())
-                with mock.patch.object(
-                        page, "_start_chat_request") as start_chat:
-                    page.send_message()
-                start_chat.assert_not_called()
+                self.assertTrue(page._send_button.isEnabled())
                 self.assertEqual(
                     page._input.toPlainText(), "新会话草稿")
 
@@ -3979,13 +7028,16 @@ class AIChatPageTests(unittest.TestCase):
                 self.assertNotEqual(
                     page._current_session_id, origin.id)
                 self.assertIs(
-                    page._pending_action_session_id, origin.id)
+                    page._session_runtimes[
+                        origin.id].agent.current_session_id,
+                    origin.id,
+                )
                 self.assertTrue(page._stop_button.isHidden())
                 self.assertFalse(page._send_button.isHidden())
                 self.assertTrue(page._input.isEnabled())
                 page._input.setPlainText("另一个新会话草稿")
                 page._sync_send_enabled()
-                self.assertFalse(page._send_button.isEnabled())
+                self.assertTrue(page._send_button.isEnabled())
 
                 page.select_session(origin.id)
                 traces = page.findChildren(ToolTrace)
@@ -4048,8 +7100,8 @@ class AIChatPageTests(unittest.TestCase):
                 self.assertIn("原会话草稿", page._input.toPlainText())
                 self.assertIn("仍可继续输入", page._input.toPlainText())
                 self.assertTrue(page._send_button.isHidden())
-                self.assertFalse(sidebar._ai_new_button.isEnabled())
-                self.assertFalse(sidebar._ai_project_tree.isEnabled())
+                self.assertTrue(sidebar._ai_new_button.isEnabled())
+                self.assertTrue(sidebar._ai_project_tree.isEnabled())
 
                 page._set_busy(True, background_action=True)
                 self.assertTrue(page._input.isEnabled())

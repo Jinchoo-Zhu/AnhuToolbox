@@ -291,6 +291,12 @@ class LogPanel(QWidget):
         layout = self.layout()
         if layout is not None:
             layout.removeWidget(self._toolbar_scroll)
+            # 工具栏脱离 LogPanel 后不再继承其外边距。补回左侧间距，
+            # 使“HEX显示”与下方发送区的“HEX发送”保持同一左对齐线。
+            left_margin = layout.contentsMargins().left()
+            self._toolbar_layout.setContentsMargins(
+                left_margin, 0, 0, 0)
+            self._fit_toolbar_width()
         return self._toolbar_scroll
 
     def _on_timestamp_toggled(self, checked):

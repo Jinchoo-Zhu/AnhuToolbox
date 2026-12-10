@@ -32,7 +32,7 @@ from .pawprint import PawCanvas, StepCounter, Prank, ShotBubble
 from .effects import EffectEngine, EffectLayer, CursorLightLayer
 from .link import LinkMonitor, PAWLIVEWALL_MUTEX
 from .observe import ObserveManager, MusicDetector, NightCompanion
-from .drops import DroppedItem, random_item
+from .drops import DroppedItem, collection_pickup_message, random_item
 from .cursorpet import CursorPet
 from .bongopet import BongoPet
 from .pluginapi import PluginManager
@@ -193,7 +193,6 @@ class PetApp(QObject):
 
         # 插件系统：本体只带加载框架，插件为可单独下载的增量包。
         # hooks 把桌宠能力安全地暴露给插件，切换/返回逻辑集中在本体。
-        self._game_mode = False
         self.plugins = PluginManager(self.cfg, hooks={
             "say": self._pet_say,
             "play_sound": lambda name: self.sound.play(name),
@@ -405,6 +404,9 @@ class PetApp(QObject):
         act_diary = QAction("📖小狗日记…", self)
         act_diary.triggered.connect(self.open_diary)
         menu.addAction(act_diary)
+        self.act_collection = QAction("🐾 狗狗收藏册…", self)
+        self.act_collection.triggered.connect(self.open_collection)
+        menu.addAction(self.act_collection)
         self.act_milestone = QAction("🌟《里程碑》…", self)
         self.act_milestone.triggered.connect(self.open_milestone)
         menu.addAction(self.act_milestone)
@@ -549,49 +551,18 @@ class PetApp(QObject):
         return menu
 
     def _launch_plugin(self, pid):
-        """从桌宠切换到插件（游戏）模式：隐藏桌宠相关层，再打开插件窗口。"""
+        """打开独立插件窗口；插件不影响桌宠自身的显示状态。"""
         if self.plugins.is_active(pid):
             self.plugins.launch(pid)
             return
-        self._game_mode = True
-        self.set_pet_visible(False)
-        try:
-            self.cursor_pet.set_enabled(False)
-        except Exception:
-            pass
-        try:
-            self.fx.set_enabled(False)
-        except Exception:
-            pass
         if not self.plugins.launch(pid):
-            self._exit_game_visuals()
             if self.tray is not None:
                 self.tray.showMessage(cfgmod.APP_NAME, "这个插件没能打开…",
                                       QSystemTrayIcon.MessageIcon.Warning, 4000)
 
     def _on_plugin_exit(self, pid):
-        """插件请求退出：关闭其窗口并恢复桌宠显示。"""
+        """插件请求退出时只关闭插件窗口。"""
         self.plugins.close_plugin(pid)
-        self._exit_game_visuals()
-
-    def _exit_game_visuals(self):
-        self._game_mode = False
-        try:
-            self._apply_modes()          # 按配置恢复桌宠/Bongo 显隐
-        except Exception:
-            pass
-        self.set_pet_visible(bool(self.cfg.get("classic_enabled", True)))
-        try:
-            self.cursor_pet.set_enabled(bool(self.cfg.get("cursor_follow", False)))
-        except Exception:
-            pass
-        try:
-            self.fx.set_enabled(bool(self.cfg.get("fx_enabled", True)))
-            self.fx.apply_config()
-        except Exception:
-            pass
-        self._sync_cursor_light()
-        self.pet.raise_()
 
     def _sync_plugin_menu_visibility(self):
         """托盘主菜单弹出前：按「右键便捷显示」开关显示/隐藏 小游戏/插件 子菜单。"""
@@ -881,10 +852,13 @@ class PetApp(QObject):
         except Exception:
             pass
         try:
-            today_n, item_n = self.diary_db.record_found(name, emoji)
+            _today_n, item_n = self.diary_db.record_found(name, emoji)
+            total_n = self.diary_db.collection_total()
         except Exception:
             item_n = 0
-        self._pet_say(f"捡到 {emoji} {name}！收藏册第 {item_n} 件~")
+            total_n = 0
+        self._pet_say(collection_pickup_message(
+            name, emoji, item_n, total_n))
         try:
             self.sound.play("chime")
         except Exception:
@@ -1323,6 +1297,10 @@ class PetApp(QObject):
         dlg.exec()
         QTimer.singleShot(1200, self._release_memory)
 
+    def open_collection(self):
+        dlg = MilestoneDialog(self.cfg, collection_view=True)
+        dlg.exec()
+        QTimer.singleShot(1200, self._release_memory)
 
     def open_milestone(self):
         for name in self.diary_db.check_rewards():

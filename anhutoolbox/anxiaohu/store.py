@@ -8,8 +8,57 @@ import sqlite3
 import time
 import uuid
 
+from .agent_models import (
+    AgentApprovalStatus,
+    AgentApprovalRecord,
+    AgentArtifactRecord,
+    AgentEventRecord,
+    AgentRunRecord,
+    AgentRunStatus,
+    AgentStepRecord,
+    AgentStepStatus,
+    sanitize_agent_payload,
+)
+from .agent_policy import (
+    INTERACTION_MODE_AGENT,
+    PERMISSION_SCOPE_WORKSPACE,
+    normalize_interaction_mode,
+    normalize_permission_scope,
+)
+from .agent_planning import (
+    plan_from_dict, plan_to_dict,
+    verification_from_dict, verification_to_dict,
+)
+
 
 _PROJECTS_INITIALIZED_KEY = "projects_initialized"
+_UNSET = object()
+
+
+def _normalize_project_folder(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return os.path.normpath(
+            os.path.abspath(os.path.expanduser(text)))
+    except (OSError, ValueError):
+        return text
+
+
+def _session_from_row(row):
+    return ChatSession(
+        id=row["id"],
+        title=row["title"],
+        created_at=float(row["created_at"]),
+        updated_at=float(row["updated_at"]),
+        project_name=row["project_name"] or "",
+        project_folder=row["project_folder"] or "",
+        permission_scope=normalize_permission_scope(
+            row["permission_scope"]),
+        interaction_mode=normalize_interaction_mode(
+            row["interaction_mode"]),
+    )
 
 
 @dataclass(frozen=True)
@@ -19,6 +68,9 @@ class ChatSession:
     created_at: float
     updated_at: float
     project_name: str = ""
+    project_folder: str = ""
+    permission_scope: str = PERMISSION_SCOPE_WORKSPACE
+    interaction_mode: str = INTERACTION_MODE_AGENT
 
 
 @dataclass(frozen=True)
@@ -50,7 +102,10 @@ class AIChatStore:
                 title TEXT NOT NULL,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
-                project_name TEXT NOT NULL DEFAULT ''
+                project_name TEXT NOT NULL DEFAULT '',
+                project_folder TEXT NOT NULL DEFAULT '',
+                permission_scope TEXT NOT NULL DEFAULT 'workspace',
+                interaction_mode TEXT NOT NULL DEFAULT 'agent'
             )
             """
         )
@@ -63,6 +118,18 @@ class AIChatStore:
             self._db.execute(
                 "ALTER TABLE sessions ADD COLUMN "
                 "project_name TEXT NOT NULL DEFAULT ''")
+        if "project_folder" not in columns:
+            self._db.execute(
+                "ALTER TABLE sessions ADD COLUMN "
+                "project_folder TEXT NOT NULL DEFAULT ''")
+        if "permission_scope" not in columns:
+            self._db.execute(
+                "ALTER TABLE sessions ADD COLUMN "
+                "permission_scope TEXT NOT NULL DEFAULT 'workspace'")
+        if "interaction_mode" not in columns:
+            self._db.execute(
+                "ALTER TABLE sessions ADD COLUMN "
+                "interaction_mode TEXT NOT NULL DEFAULT 'agent'")
         self._db.execute(
             """
             CREATE TABLE IF NOT EXISTS projects (
@@ -93,6 +160,133 @@ class AIChatStore:
         )
         self._db.execute(
             """
+            CREATE TABLE IF NOT EXISTS agent_runs (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                user_message_id INTEGER,
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                finished_at REAL,
+                error TEXT NOT NULL DEFAULT '',
+                checkpoint TEXT,
+                plan TEXT,
+                verification TEXT,
+                FOREIGN KEY(session_id) REFERENCES sessions(id)
+                    ON DELETE CASCADE,
+                FOREIGN KEY(user_message_id) REFERENCES messages(id)
+                    ON DELETE SET NULL
+            )
+            """
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_runs_session "
+            "ON agent_runs(session_id, updated_at DESC)"
+        )
+        run_columns = {
+            row["name"]
+            for row in self._db.execute(
+                "PRAGMA table_info(agent_runs)").fetchall()
+        }
+        if "plan" not in run_columns:
+            self._db.execute(
+                "ALTER TABLE agent_runs ADD COLUMN plan TEXT")
+        if "verification" not in run_columns:
+            self._db.execute(
+                "ALTER TABLE agent_runs ADD COLUMN verification TEXT")
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_steps (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                arguments TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                started_at REAL,
+                finished_at REAL,
+                message TEXT NOT NULL DEFAULT '',
+                observation TEXT,
+                FOREIGN KEY(run_id) REFERENCES agent_runs(id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_steps_run "
+            "ON agent_steps(run_id, created_at, id)"
+        )
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_approvals (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                step_id TEXT,
+                title TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                decided_at REAL,
+                details TEXT,
+                FOREIGN KEY(run_id) REFERENCES agent_runs(id)
+                    ON DELETE CASCADE,
+                FOREIGN KEY(step_id) REFERENCES agent_steps(id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_approvals_run "
+            "ON agent_approvals(run_id, created_at, id)"
+        )
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_artifacts (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                step_id TEXT,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                mime TEXT NOT NULL DEFAULT '',
+                size INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                metadata TEXT,
+                FOREIGN KEY(run_id) REFERENCES agent_runs(id)
+                    ON DELETE CASCADE,
+                FOREIGN KEY(step_id) REFERENCES agent_steps(id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_artifacts_run "
+            "ON agent_artifacts(run_id, created_at, id)"
+        )
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                step_id TEXT,
+                kind TEXT NOT NULL,
+                message TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                payload TEXT,
+                FOREIGN KEY(run_id) REFERENCES agent_runs(id)
+                    ON DELETE CASCADE,
+                FOREIGN KEY(step_id) REFERENCES agent_steps(id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_events_run "
+            "ON agent_events(run_id, created_at, id)"
+        )
+        self._db.execute(
+            """
             CREATE TABLE IF NOT EXISTS app_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -119,6 +313,82 @@ class AIChatStore:
             (time.time(), time.time()),
         )
         self._db.commit()
+
+    @staticmethod
+    def _json_dump(value):
+        if value is None:
+            return None
+        return json.dumps(
+            sanitize_agent_payload(value),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+    @staticmethod
+    def _json_load(value, fallback=None):
+        if not value:
+            return fallback
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return fallback
+
+    @staticmethod
+    def _status_value(status):
+        if isinstance(status, (
+                AgentRunStatus,
+                AgentStepStatus,
+                AgentApprovalStatus)):
+            return status.value
+        return str(status or "")
+
+    @staticmethod
+    def _agent_run_from_row(row):
+        return AgentRunRecord(
+            id=row["id"],
+            session_id=row["session_id"],
+            user_message_id=row["user_message_id"],
+            status=row["status"],
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            finished_at=(
+                float(row["finished_at"])
+                if row["finished_at"] is not None else None
+            ),
+            error=row["error"],
+            checkpoint=AIChatStore._json_load(
+                row["checkpoint"], None),
+            plan=plan_from_dict(AIChatStore._json_load(
+                row["plan"], None)),
+            verification=verification_from_dict(
+                AIChatStore._json_load(
+                    row["verification"], None)),
+        )
+
+    @staticmethod
+    def _agent_step_from_row(row):
+        return AgentStepRecord(
+            id=row["id"],
+            run_id=row["run_id"],
+            call_id=row["call_id"],
+            name=row["name"],
+            arguments=AIChatStore._json_load(
+                row["arguments"], {}),
+            status=row["status"],
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            started_at=(
+                float(row["started_at"])
+                if row["started_at"] is not None else None
+            ),
+            finished_at=(
+                float(row["finished_at"])
+                if row["finished_at"] is not None else None
+            ),
+            message=row["message"],
+            observation=AIChatStore._json_load(
+                row["observation"], None),
+        )
 
     def _meta_value(self, key):
         row = self._db.execute(
@@ -228,7 +498,10 @@ class AIChatStore:
             )
         return cursor.rowcount > 0
 
-    def create_session(self, title="新对话", project_name=""):
+    def create_session(
+            self, title="新对话", project_name="", project_folder="",
+            permission_scope=PERMISSION_SCOPE_WORKSPACE,
+            interaction_mode=INTERACTION_MODE_AGENT):
         project_name = self.ensure_project(project_name)
         now = time.time()
         session = ChatSession(
@@ -237,6 +510,9 @@ class AIChatStore:
             created_at=now,
             updated_at=now,
             project_name=str(project_name or ""),
+            project_folder=_normalize_project_folder(project_folder),
+            permission_scope=normalize_permission_scope(permission_scope),
+            interaction_mode=normalize_interaction_mode(interaction_mode),
         )
         with self._db:
             self._db.execute(
@@ -245,14 +521,18 @@ class AIChatStore:
             )
             self._db.execute(
                 "INSERT INTO sessions("
-                "id, title, created_at, updated_at, project_name) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "id, title, created_at, updated_at, project_name, "
+                "project_folder, permission_scope, interaction_mode) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session.id,
                     session.title,
                     session.created_at,
                     session.updated_at,
                     session.project_name,
+                    session.project_folder,
+                    session.permission_scope,
+                    session.interaction_mode,
                 ),
             )
         return session
@@ -260,42 +540,67 @@ class AIChatStore:
     def sessions(self, project_name=None):
         if project_name is None:
             rows = self._db.execute(
-                "SELECT id, title, created_at, updated_at, project_name "
+                "SELECT id, title, created_at, updated_at, project_name, "
+                "project_folder, permission_scope, interaction_mode "
                 "FROM sessions ORDER BY updated_at DESC, id DESC"
             ).fetchall()
         else:
             rows = self._db.execute(
-                "SELECT id, title, created_at, updated_at, project_name "
+                "SELECT id, title, created_at, updated_at, project_name, "
+                "project_folder, permission_scope, interaction_mode "
                 "FROM sessions WHERE project_name = ? "
                 "ORDER BY updated_at DESC, id DESC",
                 (str(project_name or ""),),
             ).fetchall()
-        return [
-            ChatSession(
-                id=row["id"],
-                title=row["title"],
-                created_at=float(row["created_at"]),
-                updated_at=float(row["updated_at"]),
-                project_name=row["project_name"],
-            )
-            for row in rows
-        ]
+        return [_session_from_row(row) for row in rows]
 
     def session(self, session_id):
         row = self._db.execute(
-            "SELECT id, title, created_at, updated_at, project_name "
+            "SELECT id, title, created_at, updated_at, project_name, "
+            "project_folder, permission_scope, interaction_mode "
             "FROM sessions WHERE id = ?",
             (str(session_id or ""),),
         ).fetchone()
         if row is None:
             return None
-        return ChatSession(
-            id=row["id"],
-            title=row["title"],
-            created_at=float(row["created_at"]),
-            updated_at=float(row["updated_at"]),
-            project_name=row["project_name"],
-        )
+        return _session_from_row(row)
+
+    def update_session_settings(
+            self, session_id, *, project_name=_UNSET,
+            project_folder=_UNSET,
+            permission_scope=_UNSET, interaction_mode=_UNSET):
+        current = self.session(session_id)
+        if current is None:
+            return None
+        next_project = current.project_name
+        if project_name is not _UNSET:
+            next_project = self.ensure_project(project_name)
+        next_folder = current.project_folder
+        if project_folder is not _UNSET:
+            next_folder = _normalize_project_folder(project_folder)
+        next_scope = current.permission_scope
+        if permission_scope is not _UNSET:
+            next_scope = normalize_permission_scope(permission_scope)
+        next_mode = current.interaction_mode
+        if interaction_mode is not _UNSET:
+            next_mode = normalize_interaction_mode(interaction_mode)
+        now = time.time()
+        with self._db:
+            self._db.execute(
+                "UPDATE sessions SET project_name = ?, project_folder = ?, "
+                "permission_scope = ?, interaction_mode = ?, updated_at = ? "
+                "WHERE id = ?",
+                (
+                    next_project, next_folder, next_scope, next_mode, now,
+                    current.id,
+                ),
+            )
+            if next_project:
+                self._db.execute(
+                    "UPDATE projects SET updated_at = ? WHERE name = ?",
+                    (now, next_project),
+                )
+        return self.session(current.id)
 
     def assign_unassigned_project(self, project_name):
         project_name = str(project_name or "")
@@ -423,6 +728,48 @@ class AIChatStore:
             ))
         return messages
 
+    def message(self, message_id):
+        """按 ID 读取消息，供独立的完成复核使用。"""
+
+        try:
+            normalized_id = int(message_id)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        row = self._db.execute(
+            """
+            SELECT id, session_id, role, content, request_content,
+                   attachments, created_at
+            FROM messages
+            WHERE id = ?
+            """,
+            (normalized_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        request_content = None
+        if row["request_content"]:
+            try:
+                request_content = json.loads(row["request_content"])
+            except (TypeError, ValueError):
+                request_content = None
+        attachments = []
+        if row["attachments"]:
+            try:
+                decoded = json.loads(row["attachments"])
+                if isinstance(decoded, list):
+                    attachments = decoded
+            except (TypeError, ValueError):
+                attachments = []
+        return ChatMessage(
+            id=int(row["id"]),
+            session_id=row["session_id"],
+            role=row["role"],
+            content=row["content"],
+            created_at=float(row["created_at"]),
+            request_content=request_content,
+            attachments=attachments,
+        )
+
     def set_message_request_content(self, message_id, request_content):
         """在后台读取完成后补写用户消息的模型请求内容。"""
         request_json = (
@@ -434,6 +781,527 @@ class AIChatStore:
                 (request_json, int(message_id)),
             )
         return cursor.rowcount > 0
+
+    def create_agent_run(
+            self, session_id, user_message_id=None, checkpoint=None):
+        now = time.time()
+        run_id = uuid.uuid4().hex
+        with self._db:
+            self._db.execute(
+                """
+                INSERT INTO agent_runs(
+                    id, session_id, user_message_id, status,
+                    created_at, updated_at, checkpoint)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    str(session_id or ""),
+                    int(user_message_id)
+                    if user_message_id is not None else None,
+                    AgentRunStatus.RUNNING.value,
+                    now,
+                    now,
+                    self._json_dump(checkpoint),
+                ),
+            )
+        return AgentRunRecord(
+            id=run_id,
+            session_id=str(session_id or ""),
+            user_message_id=(
+                int(user_message_id)
+                if user_message_id is not None else None),
+            status=AgentRunStatus.RUNNING.value,
+            created_at=now,
+            updated_at=now,
+            checkpoint=checkpoint,
+            plan=None,
+            verification=None,
+        )
+
+    def agent_run(self, run_id):
+        row = self._db.execute(
+            "SELECT * FROM agent_runs WHERE id = ?",
+            (str(run_id or ""),),
+        ).fetchone()
+        return self._agent_run_from_row(row) if row is not None else None
+
+    def agent_runs(self, session_id, limit=50):
+        limit = max(1, min(1000, int(limit)))
+        rows = self._db.execute(
+            """
+            SELECT * FROM agent_runs
+            WHERE session_id = ?
+            ORDER BY updated_at DESC, created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (str(session_id or ""), limit),
+        ).fetchall()
+        return [self._agent_run_from_row(row) for row in rows]
+
+    def latest_resumable_agent_run(self, session_id):
+        row = self._db.execute(
+            """
+            SELECT * FROM agent_runs
+            WHERE session_id = ? AND status IN (?, ?)
+              AND checkpoint IS NOT NULL
+            ORDER BY updated_at DESC, created_at DESC, id DESC
+            LIMIT 1
+            """,
+            (
+                str(session_id or ""),
+                AgentRunStatus.PAUSED.value,
+                AgentRunStatus.INTERRUPTED.value,
+            ),
+        ).fetchone()
+        return self._agent_run_from_row(row) if row is not None else None
+
+    def update_agent_run_status(
+            self, run_id, status, error="", checkpoint=_UNSET):
+        status = self._status_value(status)
+        now = time.time()
+        finished_at = (
+            now if status in {
+                AgentRunStatus.COMPLETED.value,
+                AgentRunStatus.FAILED.value,
+                AgentRunStatus.CANCELLED.value,
+            } else None
+        )
+        fields = [
+            "status = ?", "updated_at = ?", "finished_at = ?",
+            "error = ?",
+        ]
+        values = [status, now, finished_at, str(error or "")]
+        if checkpoint is not _UNSET:
+            fields.append("checkpoint = ?")
+            values.append(self._json_dump(checkpoint))
+        elif status in {
+                AgentRunStatus.COMPLETED.value,
+                AgentRunStatus.FAILED.value,
+                AgentRunStatus.CANCELLED.value}:
+            fields.append("checkpoint = NULL")
+        values.append(str(run_id or ""))
+        with self._db:
+            cursor = self._db.execute(
+                "UPDATE agent_runs SET {} WHERE id = ?".format(
+                    ", ".join(fields)),
+                values,
+            )
+        return cursor.rowcount > 0
+
+    def set_agent_run_checkpoint(self, run_id, checkpoint):
+        with self._db:
+            cursor = self._db.execute(
+                """
+                UPDATE agent_runs
+                SET checkpoint = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    self._json_dump(checkpoint),
+                    time.time(),
+                    str(run_id or ""),
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def set_agent_run_plan(self, run_id, plan):
+        with self._db:
+            cursor = self._db.execute(
+                """
+                UPDATE agent_runs
+                SET plan = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    self._json_dump(plan_to_dict(plan)),
+                    time.time(),
+                    str(run_id or ""),
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def set_agent_run_verification(self, run_id, verification):
+        with self._db:
+            cursor = self._db.execute(
+                """
+                UPDATE agent_runs
+                SET verification = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    self._json_dump(
+                        verification_to_dict(verification)),
+                    time.time(),
+                    str(run_id or ""),
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def start_agent_step(
+            self, run_id, call_id, name, arguments,
+            status=AgentStepStatus.RUNNING.value):
+        now = time.time()
+        step_id = uuid.uuid4().hex
+        status = self._status_value(status)
+        with self._db:
+            self._db.execute(
+                """
+                INSERT INTO agent_steps(
+                    id, run_id, call_id, name, arguments, status,
+                    created_at, updated_at, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    step_id,
+                    str(run_id or ""),
+                    str(call_id or ""),
+                    str(name or ""),
+                    self._json_dump(dict(arguments or {})),
+                    status,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            self._db.execute(
+                "UPDATE agent_runs SET updated_at = ? WHERE id = ?",
+                (now, str(run_id or "")),
+            )
+        return AgentStepRecord(
+            id=step_id,
+            run_id=str(run_id or ""),
+            call_id=str(call_id or ""),
+            name=str(name or ""),
+            arguments=dict(arguments or {}),
+            status=status,
+            created_at=now,
+            updated_at=now,
+            started_at=now,
+        )
+
+    def finish_agent_step(
+            self, step_id, status, message="", observation=None):
+        now = time.time()
+        status = self._status_value(status)
+        with self._db:
+            row = self._db.execute(
+                "SELECT run_id FROM agent_steps WHERE id = ?",
+                (str(step_id or ""),),
+            ).fetchone()
+            cursor = self._db.execute(
+                """
+                UPDATE agent_steps
+                SET status = ?, message = ?, observation = ?,
+                    updated_at = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    str(message or ""),
+                    self._json_dump(observation),
+                    now,
+                    now,
+                    str(step_id or ""),
+                ),
+            )
+            if row is not None:
+                self._db.execute(
+                    "UPDATE agent_runs SET updated_at = ? WHERE id = ?",
+                    (now, row["run_id"]),
+                )
+        return cursor.rowcount > 0
+
+    def agent_steps(self, run_id):
+        rows = self._db.execute(
+            """
+            SELECT * FROM agent_steps
+            WHERE run_id = ?
+            ORDER BY created_at ASC, id ASC
+            """,
+            (str(run_id or ""),),
+        ).fetchall()
+        return [self._agent_step_from_row(row) for row in rows]
+
+    def record_agent_approval(
+            self, run_id, step_id, title, status, details=None):
+        now = time.time()
+        approval_id = uuid.uuid4().hex
+        status = self._status_value(status)
+        with self._db:
+            self._db.execute(
+                """
+                INSERT INTO agent_approvals(
+                    id, run_id, step_id, title, status,
+                    created_at, decided_at, details)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    approval_id,
+                    str(run_id or ""),
+                    str(step_id) if step_id else None,
+                    str(title or ""),
+                    status,
+                    now,
+                    (
+                        now
+                        if status != AgentApprovalStatus.PENDING.value
+                        else None
+                    ),
+                    self._json_dump(details),
+                ),
+            )
+            self._db.execute(
+                "UPDATE agent_runs SET updated_at = ? WHERE id = ?",
+                (now, str(run_id or "")),
+            )
+        return AgentApprovalRecord(
+            id=approval_id,
+            run_id=str(run_id or ""),
+            step_id=str(step_id) if step_id else None,
+            title=str(title or ""),
+            status=status,
+            created_at=now,
+            decided_at=(
+                now
+                if status != AgentApprovalStatus.PENDING.value
+                else None
+            ),
+            details=details,
+        )
+
+    def agent_approvals(self, run_id):
+        rows = self._db.execute(
+            """
+            SELECT * FROM agent_approvals
+            WHERE run_id = ?
+            ORDER BY created_at ASC, id ASC
+            """,
+            (str(run_id or ""),),
+        ).fetchall()
+        return [
+            AgentApprovalRecord(
+                id=row["id"],
+                run_id=row["run_id"],
+                step_id=row["step_id"],
+                title=row["title"],
+                status=row["status"],
+                created_at=float(row["created_at"]),
+                decided_at=(
+                    float(row["decided_at"])
+                    if row["decided_at"] is not None else None
+                ),
+                details=self._json_load(row["details"], None),
+            )
+            for row in rows
+        ]
+
+    def record_agent_artifact(
+            self, run_id, step_id, kind, name, path,
+            mime="", size=0, metadata=None):
+        now = time.time()
+        artifact_id = uuid.uuid4().hex
+        size = max(0, int(size or 0))
+        with self._db:
+            self._db.execute(
+                """
+                INSERT INTO agent_artifacts(
+                    id, run_id, step_id, kind, name, path,
+                    mime, size, created_at, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    artifact_id,
+                    str(run_id or ""),
+                    str(step_id) if step_id else None,
+                    str(kind or ""),
+                    str(name or ""),
+                    str(path or ""),
+                    str(mime or ""),
+                    size,
+                    now,
+                    self._json_dump(metadata),
+                ),
+            )
+            self._db.execute(
+                "UPDATE agent_runs SET updated_at = ? WHERE id = ?",
+                (now, str(run_id or "")),
+            )
+        return AgentArtifactRecord(
+            id=artifact_id,
+            run_id=str(run_id or ""),
+            step_id=str(step_id) if step_id else None,
+            kind=str(kind or ""),
+            name=str(name or ""),
+            path=str(path or ""),
+            mime=str(mime or ""),
+            size=size,
+            created_at=now,
+            metadata=metadata,
+        )
+
+    def agent_artifacts(self, run_id):
+        rows = self._db.execute(
+            """
+            SELECT * FROM agent_artifacts
+            WHERE run_id = ?
+            ORDER BY created_at ASC, id ASC
+            """,
+            (str(run_id or ""),),
+        ).fetchall()
+        return [
+            AgentArtifactRecord(
+                id=row["id"],
+                run_id=row["run_id"],
+                step_id=row["step_id"],
+                kind=row["kind"],
+                name=row["name"],
+                path=row["path"],
+                mime=row["mime"],
+                size=int(row["size"]),
+                created_at=float(row["created_at"]),
+                metadata=self._json_load(row["metadata"], None),
+            )
+            for row in rows
+        ]
+
+    def add_agent_event(
+            self, run_id, kind, message="", payload=None, step_id=None):
+        now = time.time()
+        with self._db:
+            cursor = self._db.execute(
+                """
+                INSERT INTO agent_events(
+                    run_id, step_id, kind, message, created_at, payload)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(run_id or ""),
+                    str(step_id) if step_id else None,
+                    str(kind or ""),
+                    str(message or ""),
+                    now,
+                    self._json_dump(payload),
+                ),
+            )
+            self._db.execute(
+                "UPDATE agent_runs SET updated_at = ? WHERE id = ?",
+                (now, str(run_id or "")),
+            )
+        return AgentEventRecord(
+            id=int(cursor.lastrowid),
+            run_id=str(run_id or ""),
+            step_id=str(step_id) if step_id else None,
+            kind=str(kind or ""),
+            message=str(message or ""),
+            created_at=now,
+            payload=payload,
+        )
+
+    def agent_events(self, run_id, limit=500):
+        limit = max(1, min(5000, int(limit)))
+        rows = self._db.execute(
+            """
+            SELECT * FROM (
+                SELECT * FROM agent_events
+                WHERE run_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+            )
+            ORDER BY created_at ASC, id ASC
+            """,
+            (str(run_id or ""), limit),
+        ).fetchall()
+        return [
+            AgentEventRecord(
+                id=row["id"],
+                run_id=row["run_id"],
+                step_id=row["step_id"],
+                kind=row["kind"],
+                message=row["message"],
+                created_at=float(row["created_at"]),
+                payload=self._json_load(row["payload"], None),
+            )
+            for row in rows
+        ]
+
+    def interrupt_running_agent_runs(self):
+        now = time.time()
+        with self._db:
+            active_steps = self._db.execute(
+                """
+                SELECT steps.id, steps.run_id
+                FROM agent_steps AS steps
+                JOIN agent_runs AS runs ON runs.id = steps.run_id
+                WHERE runs.status = ?
+                  AND steps.status IN (?, ?)
+                """,
+                (
+                    AgentRunStatus.RUNNING.value,
+                    AgentStepStatus.RUNNING.value,
+                    AgentStepStatus.WAITING_APPROVAL.value,
+                ),
+            ).fetchall()
+            if active_steps:
+                interrupted_message = (
+                    "上次工具执行未正常结束，恢复时不会自动重放。")
+                observation = self._json_dump({"interrupted": True})
+                self._db.executemany(
+                    """
+                    UPDATE agent_steps
+                    SET status = ?, message = ?, observation = ?,
+                        updated_at = ?, finished_at = ?
+                    WHERE id = ?
+                    """,
+                    [
+                        (
+                            AgentStepStatus.INTERRUPTED.value,
+                            interrupted_message,
+                            observation,
+                            now,
+                            now,
+                            row["id"],
+                        )
+                        for row in active_steps
+                    ],
+                )
+                self._db.executemany(
+                    """
+                    INSERT INTO agent_events(
+                        run_id, step_id, kind, message,
+                        created_at, payload)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            row["run_id"],
+                            row["id"],
+                            "step_interrupted",
+                            interrupted_message,
+                            now,
+                            observation,
+                        )
+                        for row in active_steps
+                    ],
+                )
+            cursor = self._db.execute(
+                """
+                UPDATE agent_runs
+                SET status = ?, updated_at = ?, finished_at = NULL,
+                    error = CASE
+                        WHEN error = '' THEN ?
+                        ELSE error
+                    END
+                WHERE status = ?
+                """,
+                (
+                    AgentRunStatus.INTERRUPTED.value,
+                    now,
+                    "上次运行未正常结束，可在检查点恢复。",
+                    AgentRunStatus.RUNNING.value,
+                ),
+            )
+        return cursor.rowcount
 
     def clear(self):
         with self._db:

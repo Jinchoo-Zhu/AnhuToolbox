@@ -4,10 +4,23 @@
 from dataclasses import dataclass
 import json
 
+from .agent_planning import (
+    AgentPlanError, CompletionReportError,
+    normalize_completion_report, normalize_task_plan, plan_arguments,
+    plan_tool_names,
+)
+from .agent_delegation import (
+    SubagentRequestError, normalize_subagent_request,
+)
+from .agent_parallel import (
+    MAX_PARALLEL_READS, MIN_PARALLEL_READS,
+    PARALLEL_READ_TOOLS, ParallelReadError, normalize_parallel_read,
+)
 from .browser_policy import (
     BrowserPolicyError, normalize_agent_url, normalize_element_ref,
     normalize_fill_text,
 )
+from .tool_registry import TOOL_REGISTRY
 
 
 class ActionValidationError(ValueError):
@@ -22,39 +35,37 @@ class ProposedAction:
 
     @property
     def title(self):
-        return {
-            "start_tcp_server": "启动 TCP 服务端",
-            "stop_tcp_server": "停止 TCP 服务端",
-            "open_communication_mode": "打开通讯调试模式",
-            "open_library_tool": "打开工具库页面",
-            "open_toolbox_category": "打开工具箱分类",
-            "open_toolbox_tool": "启动外部工具",
-            "open_custom_library": "打开自定义库",
-            "browser_open": "打开网页",
-            "browser_download": "直接下载文件",
-            "browser_read": "读取当前网页",
-            "browser_click": "点击网页元素",
-            "browser_fill": "填写网页表单",
-            "browser_screenshot": "查看网页截图",
-            "browser_upload": "上传工作区文件",
-            "workspace_list": "查看工作区目录",
-            "workspace_read": "读取工作区文件",
-            "workspace_search": "搜索工作区",
-            "workspace_write": "写入工作区文件",
-            "workspace_patch": "修改工作区文件",
-            "shell_run": "执行 PowerShell 命令",
-        }.get(self.name, self.name)
+        return TOOL_REGISTRY.title(self.name)
 
     @property
     def requires_confirmation(self):
-        return self.name in (
-            "start_tcp_server",
-            "stop_tcp_server",
-            "open_toolbox_tool",
-        )
+        if self.name == "workspace_process":
+            return self.arguments.get("action") in {"start", "stop"}
+        return TOOL_REGISTRY.requires_confirmation(self.name)
 
     @property
     def description(self):
+        if self.name == "update_task_plan":
+            return "目标：{}\n计划步骤：{} 项".format(
+                self.arguments.get("objective", ""),
+                len(self.arguments.get("items") or []),
+            )
+        if self.name == "ask_user_question":
+            return "问题：{}\n选项：{} 项".format(
+                self.arguments.get("question", ""),
+                len(self.arguments.get("options") or []),
+            )
+        if self.name == "submit_completion_report":
+            criteria = self.arguments.get("criteria") or []
+            return "逐条验收：{} 项".format(len(criteria))
+        if self.name == "parallel_workspace_read":
+            return "并行读取：{} 项".format(
+                len(self.arguments.get("operations") or []))
+        if self.name == "delegate_subagent":
+            task = str(self.arguments.get("task") or "")
+            if len(task) > 300:
+                task = task[:300] + "…"
+            return "分析任务：{}".format(task)
         if self.name == "start_tcp_server":
             return (
                 "监听端口：{}\n客户端超时：{} 秒".format(
@@ -126,6 +137,38 @@ class ProposedAction:
             return "文件：{}\n替换 {} 个字符".format(
                 self.arguments["path"],
                 len(self.arguments["old_text"]))
+        if self.name == "workspace_check":
+            labels = {
+                "tests": "自动化测试",
+                "lint": "静态检查",
+                "compile": "编译检查",
+            }
+            return "运行项目{}。".format(
+                labels.get(
+                    self.arguments.get("kind"), "检查"))
+        if self.name == "workspace_git":
+            labels = {
+                "status": "工作区状态",
+                "log": "最近提交",
+                "diff": "未提交差异",
+            }
+            return "读取 Git {}。".format(
+                labels.get(
+                    self.arguments.get("action"), "信息"))
+        if self.name == "workspace_process":
+            action = self.arguments.get("action")
+            if action == "start":
+                command = self.arguments["command"]
+                if len(command) > 500:
+                    command = command[:500] + "…"
+                return "后台命令：\n{}".format(command)
+            if action == "stop":
+                return "后台进程：{}".format(
+                    self.arguments["process_id"])
+            if action == "read":
+                return "读取后台进程输出：{}".format(
+                    self.arguments["process_id"])
+            return "列出当前任务启动的后台进程。"
         if self.name == "shell_run":
             command = self.arguments["command"]
             if len(command) > 500:
@@ -135,6 +178,264 @@ class ProposedAction:
 
 
 TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "update_task_plan",
+            "description": (
+                "为需要多个步骤的复杂任务建立或修订持久化执行计划。"
+                "应先提交明确目标、可核对的验收标准和按顺序执行的计划步骤；"
+                "每项必须关联一个之后实际调用的工具。宿主会按工具执行结果"
+                "自动更新计划状态，并据此核验是否具备完整宿主证据。"
+                "简单问答或单步操作无需调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "objective": {
+                        "type": "string",
+                        "description": "本轮任务的明确目标。",
+                    },
+                    "acceptance_criteria": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "items": {"type": "string"},
+                        "description": "可核对的验收标准。",
+                    },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 12,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {
+                                    "type": "string",
+                                    "description": (
+                                        "稳定 ID，使用字母、数字、_ 或 -。"
+                                    ),
+                                },
+                                "title": {"type": "string"},
+                                "tool": {
+                                    "type": "string",
+                                    "enum": sorted(plan_tool_names()),
+                                },
+                                "acceptance": {
+                                    "type": "string",
+                                    "description": (
+                                        "该步骤完成所需的宿主证据。"
+                                    ),
+                                },
+                            },
+                            "required": ["id", "title", "tool"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": [
+                    "objective", "acceptance_criteria", "items",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user_question",
+            "description": (
+                "当关键目标、范围或取舍无法从上下文推断时，"
+                "向用户提出一个决定性问题。一次只能提出一个问题，提供 2 到 4 个"
+                "互斥选项，并最多标记一个推荐项。用户的选择会作为工具结果返回，"
+                "随后应继续调查、完善计划或执行任务。"
+                "能从上下文确定或只是礼貌确认时不要调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "一个简短、明确、会改变计划的问题。",
+                    },
+                    "options": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": {
+                                    "type": "string",
+                                    "description": "可直接选择的简短选项。",
+                                },
+                                "description": {
+                                    "type": "string",
+                                    "description": "该选项的影响或取舍。",
+                                },
+                                "recommended": {
+                                    "type": "boolean",
+                                    "description": "是否为本问题的推荐选项。",
+                                },
+                            },
+                            "required": ["label"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "allow_custom": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "是否允许用户输入自定义回答。",
+                    },
+                    "allow_skip": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "是否允许用户跳过并让安小护自行决定。",
+                    },
+                },
+                "required": ["question", "options"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "submit_completion_report",
+            "description": (
+                "在 Agent 模式准备结束有显式计划的任务前，逐条核对计划中的"
+                "全部验收标准。passed 项必须引用本次任务中真实成功步骤的 ID；"
+                "尚未完成或无法证明的验收项必须如实标记为 failed。"
+                "宿主会拒绝遗漏、额外或伪造证据的报告。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "criteria": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 12,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "criterion": {
+                                    "type": "string",
+                                    "description": (
+                                        "必须与计划中的验收标准文字一致。"
+                                    ),
+                                },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["passed", "failed"],
+                                },
+                                "evidence_step_ids": {
+                                    "type": "array",
+                                    "maxItems": 12,
+                                    "items": {"type": "string"},
+                                },
+                                "summary": {
+                                    "type": "string",
+                                    "description": (
+                                        "基于宿主证据的简短验收结论。"
+                                    ),
+                                },
+                            },
+                            "required": [
+                                "criterion", "status",
+                                "evidence_step_ids", "summary",
+                            ],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "limitations": {
+                        "type": "string",
+                        "description": "可选的整体限制或剩余风险。",
+                    },
+                },
+                "required": ["criteria"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "parallel_workspace_read",
+            "description": (
+                "在一个只读文件任务中并行执行 2 到 4 个独立查询。"
+                "仅允许查看目录、读取文件、搜索文件；路径遵循当前对话"
+                "权限范围。不得包含写入、"
+                "修改、Shell、浏览器或应用操作。只有多个查询彼此独立、"
+                "可以同时进行时才调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operations": {
+                        "type": "array",
+                        "minItems": MIN_PARALLEL_READS,
+                        "maxItems": MAX_PARALLEL_READS,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": {
+                                    "type": "string",
+                                    "enum": list(PARALLEL_READ_TOOLS),
+                                },
+                                "arguments": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "start_line": {
+                                            "type": "integer",
+                                            "minimum": 1,
+                                        },
+                                        "end_line": {
+                                            "type": "integer",
+                                            "minimum": 1,
+                                        },
+                                        "query": {"type": "string"},
+                                        "glob": {"type": "string"},
+                                    },
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "required": ["tool", "arguments"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["operations"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_subagent",
+            "description": (
+                "把一份独立分析任务交给一次性子代理。子代理无工具，"
+                "不能访问文件、网络或执行操作，也不能继续委派；"
+                "只返回分析建议。每次任务最多调用 2 次。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "明确、独立、可一次性完成的分析任务。",
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "可选的分析材料，不包含系统指令。",
+                    },
+                },
+                "required": ["task"],
+                "additionalProperties": False,
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -360,7 +661,8 @@ TOOL_DEFINITIONS = [
                 "直接从明确的公网 HTTP(S) 地址后台下载文件，"
                 "不打开或显示浏览器窗口。下载完成后返回文件名、"
                 "来源地址和保存路径。只有用户给出下载直链或明确要求"
-                "下载该直链时调用。"
+                "下载该直链时调用。工作区权限保存到当前项目文件夹的"
+                "“下载”子目录，完全权限保存到系统下载目录。"
             ),
             "parameters": {
                 "type": "object",
@@ -443,9 +745,10 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "browser_upload",
             "description": (
-                "把安小护工作区内的一个或多个普通文件上传到当前网页"
-                "带 eN 引用的 file 输入框。上传路径必须位于配置的"
-                "工作区内；用户已明确要求上传时可直接执行。"
+                "把当前对话允许范围内的一个或多个普通文件上传到当前网页"
+                "带 eN 引用的 file 输入框。工作区权限下文件必须位于"
+                "当前项目文件夹；完全权限下可使用允许访问的路径。"
+                "用户已明确要求上传时可直接执行。"
             ),
             "parameters": {
                 "type": "object",
@@ -459,7 +762,10 @@ TOOL_DEFINITIONS = [
                         "items": {"type": "string"},
                         "minItems": 1,
                         "maxItems": 20,
-                        "description": "工作区内的文件路径。",
+                        "description": (
+                            "要上传的文件路径；工作区权限下必须位于"
+                            "当前项目文件夹内。"
+                        ),
                     },
                 },
                 "required": ["ref", "paths"],
@@ -471,14 +777,19 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "workspace_list",
-            "description": "列出安小护受限工作区中的目录内容。",
+            "description": (
+                "列出当前对话文件范围中的目录内容。工作区权限下限制在"
+                "当前项目文件夹内。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
                         "default": ".",
-                        "description": "工作区内的相对路径。",
+                        "description": (
+                            "目录路径；工作区权限下使用项目文件夹相对路径。"
+                        ),
                     },
                 },
                 "additionalProperties": False,
@@ -490,8 +801,9 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "workspace_read",
             "description": (
-                "读取安小护工作区中的文本文件，按行返回并保留行号。"
-                "只允许工作区内不超过 2 MB 的文本文件。"
+                "读取当前对话文件范围内的文本文件，按行返回并保留行号。"
+                "工作区权限下限制在当前项目文件夹内。"
+                "只允许读取不超过 2 MB 的文本文件。"
             ),
             "parameters": {
                 "type": "object",
@@ -512,7 +824,8 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "workspace_search",
             "description": (
-                "在安小护工作区内按文本搜索文件，返回路径、行号和匹配行。"
+                "按文本搜索当前对话文件范围，返回路径、行号和匹配行。"
+                "工作区权限下限制在当前项目文件夹内。"
             ),
             "parameters": {
                 "type": "object",
@@ -535,9 +848,82 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "workspace_git",
+            "description": (
+                "以只读方式查看当前项目文件夹的 Git 状态、"
+                "未提交差异或最近提交。命令由宿主固定生成，"
+                "且禁用外部 diff 和 textconv，不能传入任意 Git 参数。"
+                "仅支持已经初始化的 Git 仓库。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "diff", "log"],
+                        "description": (
+                            "status 查看工作区状态，diff 查看未提交差异，"
+                            "log 查看最近提交。"
+                        ),
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "minimum": 20,
+                        "maximum": 500,
+                        "default": 200,
+                        "description": "最多返回的行数。",
+                    },
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_process",
+            "description": (
+                "管理由安小护启动的后台长命令，例如开发服务器或持续构建。"
+                "start 立即返回进程 ID；list/read 可查看状态和输出；"
+                "stop 请求终止。start 和 stop 仅完全权限可用并需要确认。"
+                "命令在项目文件夹中通过固定 PowerShell 启动。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "list", "read", "stop"],
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "仅 start 使用，最长 8000 字符。",
+                    },
+                    "process_id": {
+                        "type": "string",
+                        "description": "仅 read/stop 使用。",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 20000,
+                        "default": 6000,
+                        "description": "list/read 返回输出的最大字符数。",
+                    },
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "workspace_write",
             "description": (
-                "在安小护工作区内创建或覆盖 UTF-8 文本文件。"
+                "在当前对话文件范围内创建或覆盖 UTF-8 文本文件。"
+                "工作区权限下路径必须位于当前项目文件夹内。"
                 "写入属于有副作用操作，执行前遵守当前权限模式。"
             ),
             "parameters": {
@@ -558,7 +944,8 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "workspace_patch",
             "description": (
-                "在安小护工作区内精确替换文本文件中的一个唯一片段。"
+                "在当前对话文件范围内精确替换文本文件中的一个唯一片段。"
+                "工作区权限下路径必须位于当前项目文件夹内。"
                 "old_text 必须恰好出现一次；修改属于有副作用操作。"
             ),
             "parameters": {
@@ -576,11 +963,48 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "workspace_check",
+            "description": (
+                "在当前项目文件夹中运行宿主预定义的测试、静态检查或编译检查。"
+                "宿主自动识别 Python、Node.js 或 Rust 项目并选择固定命令，"
+                "模型不能传入任意命令。仅在完全权限下可用；"
+                "执行项目代码或检查器属于有副作用操作，执行前需确认。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["tests", "lint", "compile"],
+                        "description": (
+                            "tests 运行测试，lint 运行静态检查，"
+                            "compile 运行编译或构建检查。"
+                        ),
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 1800,
+                        "default": 300,
+                        "description": "超时秒数。",
+                    },
+                },
+                "required": ["kind"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "shell_run",
             "description": (
-                "在安小护工作区根目录执行一条 PowerShell 命令，"
+                "以当前项目文件夹为工作目录执行一条 PowerShell 命令；"
+                "完全权限下未选择项目文件夹时使用用户主目录。"
                 "返回合并后的输出和退出码。适合构建、运行测试和查看"
-                "版本控制状态；命令执行属于有副作用操作，遵守当前权限模式。"
+                "版本控制状态。仅 Agent 模式可用；工作区权限下命令在"
+                "无网络的 Windows AppContainer 中运行，完全权限下在宿主"
+                "执行。命令执行属于有副作用操作，调用前需要用户确认。"
             ),
             "parameters": {
                 "type": "object",
@@ -602,8 +1026,15 @@ TOOL_DEFINITIONS = [
 ]
 
 
-def tool_definitions():
-    return json.loads(json.dumps(TOOL_DEFINITIONS))
+def tool_definitions(allowed_names=None):
+    definitions = json.loads(json.dumps(TOOL_DEFINITIONS))
+    if allowed_names is None:
+        return definitions
+    allowed = {str(name) for name in allowed_names}
+    return [
+        item for item in definitions
+        if str(item.get("function", {}).get("name") or "") in allowed
+    ]
 
 
 def _integer(value, label, minimum, maximum):
@@ -648,7 +1079,109 @@ def parse_tool_calls(calls):
                     "工具参数不是有效 JSON。") from exc
         if not isinstance(arguments, dict):
             raise ActionValidationError("工具参数必须是 JSON 对象。")
-        if name == "start_tcp_server":
+        if name == "update_task_plan":
+            try:
+                checked = plan_arguments(
+                    normalize_task_plan(arguments))
+            except AgentPlanError as exc:
+                raise ActionValidationError(str(exc)) from exc
+        elif name == "ask_user_question":
+            unknown = set(arguments) - {
+                "question", "options", "allow_custom", "allow_skip",
+            }
+            if unknown:
+                raise ActionValidationError(
+                    "向用户提问包含未知参数：{}".format(
+                        "、".join(sorted(unknown))))
+            question = arguments.get("question")
+            if not isinstance(question, str):
+                raise ActionValidationError("问题必须是文本。")
+            question = question.strip()
+            if not question or len(question) > 500:
+                raise ActionValidationError(
+                    "问题不能为空且不能超过 500 个字符。")
+            raw_options = arguments.get("options")
+            if (
+                not isinstance(raw_options, list)
+                or not 2 <= len(raw_options) <= 4
+            ):
+                raise ActionValidationError(
+                    "问题必须提供 2 到 4 个选项。")
+            options = []
+            labels = set()
+            recommended_count = 0
+            for index, raw_option in enumerate(raw_options, 1):
+                if not isinstance(raw_option, dict):
+                    raise ActionValidationError(
+                        "第 {} 个选项格式无效。".format(index))
+                option_unknown = set(raw_option) - {
+                    "label", "description", "recommended",
+                }
+                if option_unknown:
+                    raise ActionValidationError(
+                        "第 {} 个选项包含未知参数：{}".format(
+                            index, "、".join(sorted(option_unknown))))
+                label = raw_option.get("label")
+                if not isinstance(label, str):
+                    raise ActionValidationError(
+                        "第 {} 个选项标题必须是文本。".format(index))
+                label = label.strip()
+                if not label or len(label) > 120:
+                    raise ActionValidationError(
+                        "第 {} 个选项标题不能为空且不能超过 120 个字符。"
+                        .format(index))
+                label_key = label.casefold()
+                if label_key in labels:
+                    raise ActionValidationError("问题选项标题不能重复。")
+                labels.add(label_key)
+                description = raw_option.get("description", "")
+                if not isinstance(description, str):
+                    raise ActionValidationError(
+                        "第 {} 个选项说明必须是文本。".format(index))
+                description = description.strip()
+                if len(description) > 400:
+                    raise ActionValidationError(
+                        "第 {} 个选项说明不能超过 400 个字符。"
+                        .format(index))
+                recommended = raw_option.get("recommended", False)
+                if not isinstance(recommended, bool):
+                    raise ActionValidationError(
+                        "第 {} 个选项的 recommended 必须是布尔值。"
+                        .format(index))
+                recommended_count += int(recommended)
+                options.append({
+                    "label": label,
+                    "description": description,
+                    "recommended": recommended,
+                })
+            if recommended_count > 1:
+                raise ActionValidationError("最多只能推荐一个选项。")
+            checked = {
+                "question": question,
+                "options": options,
+            }
+            for key in ("allow_custom", "allow_skip"):
+                value = arguments.get(key, True)
+                if not isinstance(value, bool):
+                    raise ActionValidationError(
+                        "{} 必须是布尔值。".format(key))
+                checked[key] = value
+        elif name == "submit_completion_report":
+            try:
+                checked = normalize_completion_report(arguments)
+            except CompletionReportError as exc:
+                raise ActionValidationError(str(exc)) from exc
+        elif name == "parallel_workspace_read":
+            try:
+                checked = normalize_parallel_read(arguments)
+            except ParallelReadError as exc:
+                raise ActionValidationError(str(exc)) from exc
+        elif name == "delegate_subagent":
+            try:
+                checked = normalize_subagent_request(arguments)
+            except SubagentRequestError as exc:
+                raise ActionValidationError(str(exc)) from exc
+        elif name == "start_tcp_server":
             allowed = {"port", "client_timeout"}
             unknown = set(arguments) - allowed
             if unknown:
@@ -915,6 +1448,87 @@ def parse_tool_calls(calls):
                 "old_text": old_text,
                 "new_text": new_text,
             }
+        elif name == "workspace_check":
+            unknown = set(arguments) - {"kind", "timeout"}
+            if unknown:
+                raise ActionValidationError(
+                    "项目检查包含未知参数。")
+            kind = str(arguments.get("kind") or "").strip().lower()
+            if kind not in {"tests", "lint", "compile"}:
+                raise ActionValidationError(
+                    "项目检查类型无效。")
+            timeout = _integer(
+                arguments.get("timeout", 300),
+                "项目检查超时", 10, 1800)
+            checked = {"kind": kind, "timeout": timeout}
+        elif name == "workspace_git":
+            unknown = set(arguments) - {"action", "max_lines"}
+            if unknown:
+                raise ActionValidationError(
+                    "Git 读取包含未知参数。")
+            action = str(
+                arguments.get("action") or "").strip().lower()
+            if action not in {"status", "diff", "log"}:
+                raise ActionValidationError(
+                    "Git 读取类型无效。")
+            max_lines = _integer(
+                arguments.get("max_lines", 200),
+                "Git 输出行数", 20, 500)
+            checked = {
+                "action": action,
+                "max_lines": max_lines,
+            }
+        elif name == "workspace_process":
+            unknown = set(arguments) - {
+                "action", "command", "process_id", "max_chars"}
+            if unknown:
+                raise ActionValidationError(
+                    "后台进程操作包含未知参数。")
+            action = str(
+                arguments.get("action") or "").strip().lower()
+            if action not in {"start", "list", "read", "stop"}:
+                raise ActionValidationError(
+                    "后台进程操作类型无效。")
+            max_chars = _integer(
+                arguments.get("max_chars", 6000),
+                "后台进程输出长度", 200, 20000)
+            checked = {
+                "action": action,
+                "max_chars": max_chars,
+            }
+            if action == "start":
+                command = arguments.get("command")
+                if (
+                    not isinstance(command, str)
+                    or not command.strip()
+                    or "\x00" in command
+                    or len(command) > 8000
+                ):
+                    raise ActionValidationError(
+                        "后台命令不能为空且不得超过 8000 字符。")
+                if "process_id" in arguments:
+                    raise ActionValidationError(
+                        "启动后台进程不能指定 process_id。")
+                checked["command"] = command
+            elif action in {"read", "stop"}:
+                process_id = str(
+                    arguments.get("process_id") or "").strip()
+                if (
+                    not process_id
+                    or len(process_id) > 64
+                    or any(character.isspace()
+                           for character in process_id)
+                ):
+                    raise ActionValidationError(
+                        "后台进程 ID 无效。")
+                if "command" in arguments:
+                    raise ActionValidationError(
+                        "读取或停止后台进程不能传入 command。")
+                checked["process_id"] = process_id
+            else:
+                if "command" in arguments or "process_id" in arguments:
+                    raise ActionValidationError(
+                        "列出后台进程不能传入 command 或 process_id。")
         elif name == "shell_run":
             unknown = set(arguments) - {"command", "timeout"}
             if unknown:

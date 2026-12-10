@@ -25,6 +25,20 @@ def random_item():
     return random.choice(DROP_LIBRARY)
 
 
+def collection_pickup_message(name, emoji, item_count, total_count):
+    """生成捡到物品时的提示，累计件数按整个收藏册计算。"""
+    total_count = max(0, int(total_count or 0))
+    item_count = max(0, int(item_count or 0))
+    if total_count:
+        if item_count > 1:
+            detail = f"收藏册共 {total_count} 件，同种第 {item_count} 件~"
+        else:
+            detail = f"收藏册共 {total_count} 件，新增 1 种~"
+    else:
+        detail = "先替你收好啦~"
+    return f"捡到 {emoji} {name}！{detail}"
+
+
 class DroppedItem(QWidget):
     """掉落在地的小东西：点击后触发 picked 信号，由小狗叼回去。"""
 

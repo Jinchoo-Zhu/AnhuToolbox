@@ -15,6 +15,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt
 
 from anhutoolbox.main_window import MainWindow
+from anhutoolbox.stream_views import StreamModeWorkspace
 
 
 APP = QApplication.instance() or QApplication([])
@@ -49,6 +50,27 @@ class StreamWindowTests(unittest.TestCase):
         window.close()
         window.deleteLater()
         APP.processEvents()
+
+    def test_receive_and_send_hex_controls_share_left_alignment(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = StreamModeWorkspace("test", temp, "test")
+            try:
+                workspace.resize(1000, 700)
+                workspace.show()
+                APP.processEvents()
+                page = workspace.active_page
+                receive_x = page.log_panel.chk_hex.mapTo(
+                    workspace, page.log_panel.chk_hex.rect().topLeft()
+                ).x()
+                send_x = page.send_bar.chk_hex.mapTo(
+                    workspace, page.send_bar.chk_hex.rect().topLeft()
+                ).x()
+                self.assertEqual(receive_x, send_x)
+            finally:
+                workspace.cleanup()
+                workspace.close()
+                workspace.deleteLater()
+                APP.processEvents()
 
     def test_dual_and_quad_layouts_keep_independent_page_state(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -36,6 +36,7 @@ from . import settings as cfg
 from . import toolbox
 from .custom_library import CustomLibraryPage
 from .anxiaohu.page import AIChatPage
+from .anxiaohu.tool_registry import TOOL_REGISTRY, ToolExecutor
 from .projects import ProjectManager, DEFAULT_PROJECT_NAME
 from .secrets_guard import contains_sensitive_values
 from .updates import (
@@ -1659,11 +1660,12 @@ class MainWindow(QMainWindow):
         arguments = (
             arguments if isinstance(arguments, dict) else {})
         self._pending_ai_action = None
-        if name in (
-            "browser_open", "browser_download", "browser_read",
-            "browser_click", "browser_fill", "browser_screenshot",
-            "browser_upload",
-        ):
+        spec = TOOL_REGISTRY.get(name)
+        if spec is None:
+            self._notify_ai_action(
+                False, "安小护没有执行该操作的权限。")
+            return
+        if spec.executor == ToolExecutor.BROWSER:
             try:
                 controller = self._ensure_ai_browser_controller()
                 controller.execute(name, arguments)
@@ -1671,10 +1673,7 @@ class MainWindow(QMainWindow):
                 self._notify_ai_action(
                     False, "无法启动安小护浏览器：{}".format(exc))
             return
-        if name in (
-            "workspace_list", "workspace_read", "workspace_search",
-            "workspace_write", "workspace_patch", "shell_run",
-        ):
+        if spec.executor == ToolExecutor.WORKSPACE:
             try:
                 controller = self._ensure_ai_agent_runtime()
                 controller.execute(name, arguments)
@@ -1682,234 +1681,235 @@ class MainWindow(QMainWindow):
                 self._notify_ai_action(
                     False, "无法启动工作区代理：{}".format(exc))
             return
-        if name == "start_tcp_server":
-            try:
-                port = int(arguments.get("port"))
-                timeout_s = int(arguments.get("client_timeout", 30))
-            except (TypeError, ValueError, OverflowError):
-                self._notify_ai_action(
-                    False, "TCP 服务端参数无效。")
-                return
-            if not 1 <= port <= 65535 or not 0 <= timeout_s <= 3600:
-                self._notify_ai_action(
-                    False, "TCP 服务端端口或超时参数超出范围。")
-                return
-            if self.sidebar.current_mode != "tcpserver":
-                self.sidebar._mode_group.button(
-                    COMM_MODE_INDEX["tcpserver"]).click()
-            workspace = self._stream_workspaces["tcpserver"]
-            index = workspace.active_index
-            worker = self._stream_worker_for("tcpserver", index)
-            if worker.isRunning():
-                self._notify_ai_action(
-                    False,
-                    "TCP 服务端窗口{}已经在运行，请先停止。".format(
-                        index + 1),
-                )
-                return
-            self.sidebar.sp_server_port.setValue(port)
-            self.sidebar.sp_client_timeout.setValue(timeout_s)
-            self._pending_ai_action = {
-                "name": name,
-                "index": index,
-                "port": port,
-            }
-            try:
-                self._connect_tcp_server()
-            except Exception as exc:
-                self._pending_ai_action = None
-                self._notify_ai_action(
-                    False, "启动 TCP 服务端失败：{}".format(exc))
-            return
-        if name == "stop_tcp_server":
-            if self.sidebar.current_mode != "tcpserver":
-                self.sidebar._mode_group.button(
-                    COMM_MODE_INDEX["tcpserver"]).click()
-            workspace = self._stream_workspaces["tcpserver"]
-            index = workspace.active_index
-            worker = self._stream_worker_for("tcpserver", index)
-            if not worker.isRunning():
-                self._notify_ai_action(
-                    False, "当前 TCP 服务端没有运行。")
-                return
-            stopped = self._disconnect_stream_worker(
-                "tcpserver", index)
+        handler = getattr(self, spec.handler, None)
+        if not callable(handler):
             self._notify_ai_action(
-                stopped,
-                ("TCP 服务端窗口{}已停止。".format(index + 1)
-                 if stopped else
-                 "TCP 服务端窗口{}停止失败。".format(index + 1)),
+                False, "安小护工具处理器不可用。")
+            return
+        handler(arguments)
+
+    def _ai_start_tcp_server(self, arguments):
+        try:
+            port = int(arguments.get("port"))
+            timeout_s = int(arguments.get("client_timeout", 30))
+        except (TypeError, ValueError, OverflowError):
+            self._notify_ai_action(
+                False, "TCP 服务端参数无效。")
+            return
+        if not 1 <= port <= 65535 or not 0 <= timeout_s <= 3600:
+            self._notify_ai_action(
+                False, "TCP 服务端端口或超时参数超出范围。")
+            return
+        if self.sidebar.current_mode != "tcpserver":
+            self.sidebar._mode_group.button(
+                COMM_MODE_INDEX["tcpserver"]).click()
+        workspace = self._stream_workspaces["tcpserver"]
+        index = workspace.active_index
+        worker = self._stream_worker_for("tcpserver", index)
+        if worker.isRunning():
+            self._notify_ai_action(
+                False,
+                "TCP 服务端窗口{}已经在运行，请先停止。".format(
+                    index + 1),
             )
             return
-        if name == "open_communication_mode":
-            mode = str(arguments.get("mode") or "")
-            index = COMM_MODE_INDEX.get(mode)
-            if index is None:
-                self._notify_ai_action(False, "通讯模式无效。")
-                return
-            button = self.sidebar._mode_group.button(index)
-            if not button.isChecked():
-                button.click()
-            labels = {
-                "serial": "串口",
-                "tcpserver": "TCP 服务端",
-                "tcpclient": "TCP 客户端",
-                "mqtt": "MQTT",
-                "websocket": "WebSocket",
-                "http": "HTTP",
-            }
+        self.sidebar.sp_server_port.setValue(port)
+        self.sidebar.sp_client_timeout.setValue(timeout_s)
+        self._pending_ai_action = {
+            "name": "start_tcp_server",
+            "index": index,
+            "port": port,
+        }
+        try:
+            self._connect_tcp_server()
+        except Exception as exc:
+            self._pending_ai_action = None
             self._notify_ai_action(
-                True, "已准备{}页面，当前对话保持不变。".format(
-                    labels.get(mode, mode)))
+                False, "启动 TCP 服务端失败：{}".format(exc))
+
+    def _ai_stop_tcp_server(self, arguments):
+        if self.sidebar.current_mode != "tcpserver":
+            self.sidebar._mode_group.button(
+                COMM_MODE_INDEX["tcpserver"]).click()
+        workspace = self._stream_workspaces["tcpserver"]
+        index = workspace.active_index
+        worker = self._stream_worker_for("tcpserver", index)
+        if not worker.isRunning():
+            self._notify_ai_action(
+                False, "当前 TCP 服务端没有运行。")
             return
-        if name == "open_library_tool":
-            if not getattr(self, "_extra_tabs_built", False):
-                self._build_extra_tabs()
-            tool_key = str(arguments.get("tool") or "")
-            page = self._library_pages.get(tool_key)
-            if page is None:
-                self._notify_ai_action(False, "工具库页面不存在。")
-                return
-            button = self.sidebar._library_tool_buttons.get(tool_key)
-            if button is not None:
-                button.click()
+        stopped = self._disconnect_stream_worker(
+            "tcpserver", index)
+        self._notify_ai_action(
+            stopped,
+            ("TCP 服务端窗口{}已停止。".format(index + 1)
+             if stopped else
+             "TCP 服务端窗口{}停止失败。".format(index + 1)),
+        )
+
+    def _ai_open_communication_mode(self, arguments):
+        mode = str(arguments.get("mode") or "")
+        index = COMM_MODE_INDEX.get(mode)
+        if index is None:
+            self._notify_ai_action(False, "通讯模式无效。")
+            return
+        button = self.sidebar._mode_group.button(index)
+        if not button.isChecked():
+            button.click()
+        labels = {
+            "serial": "串口",
+            "tcpserver": "TCP 服务端",
+            "tcpclient": "TCP 客户端",
+            "mqtt": "MQTT",
+            "websocket": "WebSocket",
+            "http": "HTTP",
+        }
+        self._notify_ai_action(
+            True, "已准备{}页面，当前对话保持不变。".format(
+                labels.get(mode, mode)))
+
+    def _ai_open_library_tool(self, arguments):
+        if not getattr(self, "_extra_tabs_built", False):
+            self._build_extra_tabs()
+        tool_key = str(arguments.get("tool") or "")
+        page = self._library_pages.get(tool_key)
+        if page is None:
+            self._notify_ai_action(False, "工具库页面不存在。")
+            return
+        button = self.sidebar._library_tool_buttons.get(tool_key)
+        if button is not None:
+            button.click()
+        else:
+            self._library_stack.setCurrentWidget(page)
+        message = (
+            "已准备工具库页面：{}，当前对话保持不变。".format(
+                self.sidebar._library_labels.get(
+                    tool_key, tool_key)))
+        input_text = str(arguments.get("input") or "").strip()
+        if input_text:
+            filled = self._fill_library_tool_input(
+                tool_key,
+                input_text,
+                arguments.get("from_base"),
+            )
+            if filled:
+                message += "\n" + filled
             else:
-                self._library_stack.setCurrentWidget(page)
-            message = (
-                "已准备工具库页面：{}，当前对话保持不变。".format(
-                    self.sidebar._library_labels.get(
-                        tool_key, tool_key)))
-            input_text = str(arguments.get("input") or "").strip()
-            if input_text:
-                filled = self._fill_library_tool_input(
-                    tool_key,
-                    input_text,
-                    arguments.get("from_base"),
-                )
-                if filled:
-                    message += "\n" + filled
-                else:
-                    message += "\n该工具暂不支持自动填入。"
-            self._notify_ai_action(True, message)
-            return
-        if name == "open_toolbox_category":
-            if not getattr(self, "_extra_tabs_built", False):
-                self._build_extra_tabs()
-            category = str(arguments.get("category") or "").strip()
-            pages = self._toolbox_pages or {}
-            if category not in pages:
-                wanted = category.casefold()
-                candidates = [
-                    item for item in pages
-                    if wanted and (
-                        wanted in item.casefold()
-                        or item.casefold() in wanted)
-                ]
-                if len(candidates) == 1:
-                    category = candidates[0]
-                elif len(candidates) > 1:
-                    self._notify_ai_action(
-                        False,
-                        "匹配到多个工具箱分类：{}；"
-                        "请指定完整名称。".format(
-                            "、".join(candidates[:12])),
-                    )
-                    return
-            if (
-                self._toolbox_stack is None
-                or category not in pages
-            ):
-                available = "、".join(list(pages)[:12])
-                detail = (
-                    "；可用分类：{}".format(available)
-                    if available else ""
-                )
+                message += "\n该工具暂不支持自动填入。"
+        self._notify_ai_action(True, message)
+
+    def _ai_open_toolbox_category(self, arguments):
+        if not getattr(self, "_extra_tabs_built", False):
+            self._build_extra_tabs()
+        category = str(arguments.get("category") or "").strip()
+        pages = self._toolbox_pages or {}
+        if category not in pages:
+            wanted = category.casefold()
+            candidates = [
+                item for item in pages
+                if wanted and (
+                    wanted in item.casefold()
+                    or item.casefold() in wanted)
+            ]
+            if len(candidates) == 1:
+                category = candidates[0]
+            elif len(candidates) > 1:
                 self._notify_ai_action(
                     False,
-                    "工具箱分类不存在或未安装工具箱{}。".format(
-                        detail),
+                    "匹配到多个工具箱分类：{}；"
+                    "请指定完整名称。".format(
+                        "、".join(candidates[:12])),
                 )
                 return
-            button = self.sidebar._toolbox_buttons.get(category)
-            if button is not None:
-                button.click()
-            else:
-                self._toolbox_stack.setCurrentWidget(
-                    self._toolbox_pages[category])
-            self._notify_ai_action(
-                True, "已准备工具箱分类：{}，当前对话保持不变。".format(
-                    category))
-            return
-        if name == "open_toolbox_tool":
-            if not getattr(self, "_extra_tabs_built", False):
-                self._build_extra_tabs()
-            wanted = str(arguments.get("name") or "").strip().casefold()
-            tools = list(self._toolbox_tools or [])
-            match = next(
-                (
-                    item for item in tools
-                    if str(item.get("name") or "").casefold() == wanted
-                ),
-                None,
+        if self._toolbox_stack is None or category not in pages:
+            available = "、".join(list(pages)[:12])
+            detail = (
+                "；可用分类：{}".format(available)
+                if available else ""
             )
-            if match is None and wanted:
-                candidates = [
-                    item for item in tools
-                    if (
-                        wanted in str(item.get("name") or "").casefold()
-                        or str(item.get("name") or "").casefold()
-                        in wanted
-                    )
-                ]
-                if len(candidates) == 1:
-                    match = candidates[0]
-                elif len(candidates) > 1:
-                    names = "、".join(
-                        str(item.get("name") or "")
-                        for item in candidates[:12]
-                    )
-                    self._notify_ai_action(
-                        False,
-                        "匹配到多个外部工具：{}；"
-                        "请指定完整名称。".format(names),
-                    )
-                    return
-            if match is None:
+            self._notify_ai_action(
+                False,
+                "工具箱分类不存在或未安装工具箱{}。".format(
+                    detail),
+            )
+            return
+        button = self.sidebar._toolbox_buttons.get(category)
+        if button is not None:
+            button.click()
+        else:
+            self._toolbox_stack.setCurrentWidget(
+                self._toolbox_pages[category])
+        self._notify_ai_action(
+            True, "已准备工具箱分类：{}，当前对话保持不变。".format(
+                category))
+
+    def _ai_open_toolbox_tool(self, arguments):
+        if not getattr(self, "_extra_tabs_built", False):
+            self._build_extra_tabs()
+        wanted = str(arguments.get("name") or "").strip().casefold()
+        tools = list(self._toolbox_tools or [])
+        match = next(
+            (
+                item for item in tools
+                if str(item.get("name") or "").casefold() == wanted
+            ),
+            None,
+        )
+        if match is None and wanted:
+            candidates = [
+                item for item in tools
+                if (
+                    wanted in str(item.get("name") or "").casefold()
+                    or str(item.get("name") or "").casefold()
+                    in wanted
+                )
+            ]
+            if len(candidates) == 1:
+                match = candidates[0]
+            elif len(candidates) > 1:
                 names = "、".join(
                     str(item.get("name") or "")
-                    for item in tools[:12]
-                    if str(item.get("name") or "").strip()
-                )
-                detail = (
-                    "可用工具：{}".format(names)
-                    if names else ""
+                    for item in candidates[:12]
                 )
                 self._notify_ai_action(
                     False,
-                    "工具箱清单中没有找到该外部工具。{}".format(
-                        detail),
+                    "匹配到多个外部工具：{}；"
+                    "请指定完整名称。".format(names),
                 )
                 return
-            path = toolbox.resolve_tool_path(
-                self._base_dir, str(match.get("path") or ""))
-            launched = bool(path and toolbox.launch_tool(path))
+        if match is None:
+            names = "、".join(
+                str(item.get("name") or "")
+                for item in tools[:12]
+                if str(item.get("name") or "").strip()
+            )
+            detail = (
+                "可用工具：{}".format(names)
+                if names else ""
+            )
             self._notify_ai_action(
-                launched,
-                ("已启动外部工具：{}".format(
-                    match.get("name") or path)
-                 if launched else
-                 "外部工具启动失败：{}".format(
-                     match.get("name") or "未知工具")),
+                False,
+                "工具箱清单中没有找到该外部工具。{}".format(
+                    detail),
             )
             return
-        if name == "open_custom_library":
-            if not getattr(self, "_extra_tabs_built", False):
-                self._build_extra_tabs()
-            self._notify_ai_action(
-                True, "自定义库已就绪，当前对话保持不变。")
-            return
+        path = toolbox.resolve_tool_path(
+            self._base_dir, str(match.get("path") or ""))
+        launched = bool(path and toolbox.launch_tool(path))
         self._notify_ai_action(
-            False, "安小护没有执行该操作的权限。")
+            launched,
+            ("已启动外部工具：{}".format(
+                match.get("name") or path)
+             if launched else
+             "外部工具启动失败：{}".format(
+                 match.get("name") or "未知工具")),
+        )
+
+    def _ai_open_custom_library(self, arguments):
+        if not getattr(self, "_extra_tabs_built", False):
+            self._build_extra_tabs()
+        self._notify_ai_action(
+            True, "自定义库已就绪，当前对话保持不变。")
 
     def _ensure_ai_browser_controller(self):
         if self._ai_browser_controller is not None:
@@ -1919,7 +1919,8 @@ class MainWindow(QMainWindow):
         controller = BrowserController(
             self,
             settings_provider=(
-                self._ai_chat.runtime_settings
+                (lambda: self._ai_chat.runtime_settings(
+                    self._ai_chat.active_host_action_session_id()))
                 if hasattr(self, "_ai_chat") else None
             ),
         )
@@ -1935,13 +1936,21 @@ class MainWindow(QMainWindow):
 
         controller = AgentWorkspaceController(
             settings_provider=(
-                self._ai_chat.runtime_settings
+                (lambda: self._ai_chat.runtime_settings(
+                    self._ai_chat.active_host_action_session_id()))
                 if hasattr(self, "_ai_chat") else None
             ),
             parent=self,
+            session_id_provider=(
+                (lambda: self._ai_chat.active_host_action_session_id())
+                if hasattr(self, "_ai_chat") else None
+            ),
         )
         controller.command_finished.connect(
             self._on_ai_agent_finished)
+        if hasattr(self, "_ai_chat"):
+            self._ai_chat.session_removed.connect(
+                controller.stop_session_processes)
         self._ai_agent_runtime = controller
         return controller
 

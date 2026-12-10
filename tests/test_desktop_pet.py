@@ -24,6 +24,7 @@ from anhutoolbox import version as toolbox_version
 from anhutoolbox.desktop_pet import config as pet_config
 from anhutoolbox.desktop_pet import assets as pet_assets
 from anhutoolbox.desktop_pet import diary as pet_diary
+from anhutoolbox.desktop_pet import drops as pet_drops
 from anhutoolbox.desktop_pet import pet as pet_runtime
 from anhutoolbox.desktop_pet.app import PetApp
 from anhutoolbox.desktop_pet.panels import SettingsDialog
@@ -94,6 +95,16 @@ class DesktopPetSettingsTests(unittest.TestCase):
 
 
 class DesktopPetDiaryTests(unittest.TestCase):
+    def test_collection_pickup_message_uses_total_count(self):
+        self.assertEqual(
+            pet_drops.collection_pickup_message("蜗牛", "🐌", 1, 5),
+            "捡到 🐌 蜗牛！收藏册共 5 件，新增 1 种~",
+        )
+        self.assertEqual(
+            pet_drops.collection_pickup_message("蜗牛", "🐌", 2, 6),
+            "捡到 🐌 蜗牛！收藏册共 6 件，同种第 2 件~",
+        )
+
     def test_diary_records_more_events_and_adds_emo_reflection(self):
         with tempfile.TemporaryDirectory() as temp:
             db = pet_diary.DiaryDB(str(Path(temp, "diary.db"))).initialize()
@@ -423,6 +434,10 @@ class EmbeddedPetRuntimeTests(unittest.TestCase):
                     self.assertIsNone(tray.contextMenu())
                     self.assertIsNotNone(pet.pet_menu)
                     self.assertIsNotNone(pet._hotkey_filter)
+                    menu_labels = [
+                        action.text() for action in pet.pet_menu.actions()
+                    ]
+                    self.assertIn("🐾 狗狗收藏册…", menu_labels)
                     two_screens = [
                         QRect(0, 0, 800, 600),
                         QRect(800, 0, 1024, 700),
@@ -555,15 +570,24 @@ class EmbeddedPetRuntimeTests(unittest.TestCase):
         PetApp._launch_plugin(app, "farm_game")
         app.plugins.launch.assert_called_once_with("farm_game")
 
-    def test_return_to_pet_closes_plugin_and_restores_visuals(self):
+    def test_collection_menu_opens_focused_collection_view(self):
+        app = mock.Mock(spec=PetApp)
+        app.cfg = {}
+        with mock.patch(
+                "anhutoolbox.desktop_pet.app.MilestoneDialog") as dialog_cls, \
+                mock.patch(
+                    "anhutoolbox.desktop_pet.app.QTimer.singleShot"):
+            PetApp.open_collection(app)
+        dialog_cls.assert_called_once_with(app.cfg, collection_view=True)
+        dialog_cls.return_value.exec.assert_called_once_with()
+
+    def test_return_to_pet_only_closes_plugin(self):
         app = mock.Mock(spec=PetApp)
         app.plugins = mock.Mock()
-        app._exit_game_visuals = mock.Mock()
         PetApp._on_plugin_exit(app, "farm_game")
         app.plugins.close_plugin.assert_called_once_with("farm_game")
-        app._exit_game_visuals.assert_called_once_with()
 
-    def test_farm_game_minimizes_and_returns_to_visible_pet(self):
+    def test_farm_game_never_changes_desktop_pet_visibility(self):
         with tempfile.TemporaryDirectory() as temp:
             pet_config.configure(data_dir=temp)
             tray = QSystemTrayIcon(QIcon(), None)
@@ -585,15 +609,57 @@ class EmbeddedPetRuntimeTests(unittest.TestCase):
                         button for button in view.findChildren(QPushButton)
                         if button.text() == "最小化"
                     )
-                    self.assertFalse(pet.pet.isVisible())
+                    self.assertTrue(pet.pet.isVisible())
                     minimize.click()
                     APP.processEvents()
+                    self.assertTrue(pet.pet.isVisible())
                     self.assertTrue(pet.plugins.is_active("farm_game"))
                     pet._launch_plugin("farm_game")
                     APP.processEvents()
                     self.assertFalse(view.isMinimized())
+                    self.assertTrue(pet.pet.isVisible())
                     view.ctx.request_exit()
                     APP.processEvents()
+                    self.assertFalse(pet.plugins.is_active("farm_game"))
+                    self.assertTrue(pet.pet.isVisible())
+                finally:
+                    pet.shutdown()
+                    APP.processEvents()
+            tray.deleteLater()
+            APP.processEvents()
+
+    def test_closing_plugin_window_with_x_keeps_pet_visible(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pet_config.configure(data_dir=temp)
+            tray = QSystemTrayIcon(QIcon(), None)
+            with mock.patch(
+                    "anhutoolbox.desktop_pet.app.QTimer.singleShot"), \
+                    mock.patch(
+                        "anhutoolbox.desktop_pet.app.winapi.register_hotkey",
+                        return_value=True), \
+                    mock.patch(
+                        "anhutoolbox.desktop_pet.app.winapi.unregister_hotkey"):
+                pet = PetApp(APP, host_tray=tray)
+                try:
+                    package = pet.plugins.bundled_package_path("farm_game")
+                    pet.plugins.install_from_path(package)
+                    pet._launch_plugin("farm_game")
+                    APP.processEvents()
+                    self.assertTrue(pet.pet.isVisible())
+
+                    view = pet.plugins._active["farm_game"][0]
+                    view.show()
+                    APP.processEvents()
+                    self.assertTrue(view.isVisible())
+                    self.assertTrue(pet.pet.isVisible())
+                    view.close()
+                    for _ in range(5):
+                        APP.processEvents()
+
+                    self.assertFalse(
+                        view.isVisible(),
+                        "插件窗口关闭后仍然是可见状态",
+                    )
                     self.assertFalse(pet.plugins.is_active("farm_game"))
                     self.assertTrue(pet.pet.isVisible())
                 finally:
