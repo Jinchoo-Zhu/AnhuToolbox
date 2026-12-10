@@ -892,6 +892,46 @@ class UpdateTests(unittest.TestCase):
                 "/MERGETASKS=installtoolbox",
                 run_installer.call_args.args[0],
             )
+            installer_args = run_installer.call_args.args[0]
+            self.assertIn(
+                "/FORCECLOSEAPPLICATIONS", installer_args)
+            self.assertIn(
+                "/LOGCLOSEAPPLICATIONS", installer_args)
+            self.assertTrue(any(
+                argument.startswith('/LOG="')
+                and argument.endswith('installer.log"')
+                for argument in installer_args
+            ))
+
+    def test_updater_returns_failure_when_installer_aborts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            installer = Path(temp) / "update.exe"
+            installer.write_bytes(b"installer")
+            app_path = str(Path(temp) / "Anhu百宝箱.exe")
+            log_path = str(Path(temp) / "updater.log")
+            argv = [
+                "AnhuUpdater.exe",
+                "--pid", "123",
+                "--installer", str(installer),
+                "--sha256", "a" * 64,
+                "--app", app_path,
+                "--log", log_path,
+            ]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                    updater, "wait_for_process", return_value=True), \
+                    mock.patch.object(
+                        updater, "sha256_file", return_value="a" * 64), \
+                    mock.patch.object(
+                        updater.logging, "basicConfig"), \
+                    mock.patch.object(
+                        updater.subprocess, "run") as run_installer, \
+                    mock.patch.object(
+                        updater, "start_application",
+                        return_value=True) as start_application:
+                run_installer.return_value.returncode = 5
+                self.assertEqual(updater.main(), 1)
+            start_application.assert_called_once_with(app_path)
+            self.assertTrue(installer.exists())
 
     def test_downloaded_toolbox_uses_installer_task(self):
         release = ReleaseInfo(
@@ -937,6 +977,7 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("name='AnhuUpdater'", updater_spec)
         self.assertIn("AnhuUpdater.exe", installer)
         self.assertIn("CloseApplications=yes", installer)
+        self.assertIn("comparetimestamp", installer)
         self.assertIn("AnhuToolbox_Setup_{#MyAppVersion}", installer)
 
     def test_skip_version_is_persisted(self):

@@ -82,12 +82,19 @@ def main():
         actual_hash = sha256_file(args.installer)
         if actual_hash != args.sha256.lower():
             raise RuntimeError("installer SHA-256 mismatch")
+        installer_log = os.path.join(
+            os.path.dirname(os.path.abspath(args.log)),
+            "installer.log",
+        )
         installer_args = [
             args.installer,
             "/VERYSILENT",
             "/SUPPRESSMSGBOXES",
             "/NORESTART",
             "/CLOSEAPPLICATIONS",
+            "/FORCECLOSEAPPLICATIONS",
+            "/LOGCLOSEAPPLICATIONS",
+            '/LOG="{}"'.format(installer_log),
         ]
         if args.merge_tasks:
             installer_args.append(
@@ -98,6 +105,11 @@ def main():
         )
         logging.info("installer exit code=%s", result.returncode)
         success = result.returncode in (0, 3010)
+        if not success:
+            logging.error(
+                "installer did not complete; see close-application log: %s",
+                installer_log,
+            )
     except Exception:
         logging.exception("update installation failed")
         success = False

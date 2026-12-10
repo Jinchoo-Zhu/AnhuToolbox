@@ -50,17 +50,17 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "installtoolbox"; Description: "安装安护工具箱"; GroupDescription: "可选组件"
 
 [Files]
-Source: "dist\Anhu百宝箱\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "dist\Anhu百宝箱\lib\*"; DestDir: "{app}\lib"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "dist\AnhuUpdater.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\Anhu百宝箱\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion comparetimestamp
+Source: "dist\Anhu百宝箱\lib\*"; DestDir: "{app}\lib"; Flags: ignoreversion comparetimestamp recursesubdirs createallsubdirs
+Source: "dist\AnhuUpdater.exe"; DestDir: "{app}"; Flags: ignoreversion comparetimestamp
 ; tools.json 是工具清单, 每次安装/升级都要用新版本覆盖,
 ; 否则升级时旧清单不更新, 新增的工具(如 Geek/TCPView)不会出现在工具箱里
-Source: "tools\tools.json"; DestDir: "{app}\tools"; Tasks: installtoolbox; Flags: ignoreversion
+Source: "tools\tools.json"; DestDir: "{app}\tools"; Tasks: installtoolbox; Flags: ignoreversion comparetimestamp
 ; 官方便携工具及资源在升级时同步更新，避免 tools.json 已指向新文件但磁盘上
 ; 仍是旧版本。用户自己维护的 tools.user.json 单独排除。
-Source: "tools\*"; DestDir: "{app}\tools"; Excludes: "tools.json,tools.user.json,toolbox.install-state"; Tasks: installtoolbox; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "mqtt\broker.zip"; DestDir: "{app}\lib\mqtt"; Flags: ignoreversion
-Source: "mqtt\broker\*"; DestDir: "{app}\lib\mqtt\broker"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: MqttBrokerSelected
+Source: "tools\*"; DestDir: "{app}\tools"; Excludes: "tools.json,tools.user.json,toolbox.install-state"; Tasks: installtoolbox; Flags: ignoreversion comparetimestamp recursesubdirs createallsubdirs
+Source: "mqtt\broker.zip"; DestDir: "{app}\lib\mqtt"; Flags: ignoreversion comparetimestamp
+Source: "mqtt\broker\*"; DestDir: "{app}\lib\mqtt\broker"; Flags: ignoreversion comparetimestamp recursesubdirs createallsubdirs; Check: MqttBrokerSelected
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
