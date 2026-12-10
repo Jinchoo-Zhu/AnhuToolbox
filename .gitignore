@@ -37,3 +37,6 @@ desktop.ini
 
 # 本地 Codex 仓库规则，不上传到 Git
 AGENTS.md
+
+# 本地 Moltbook Agent 凭据
+.moltbook/
