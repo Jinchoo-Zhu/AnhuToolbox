@@ -1323,7 +1323,7 @@ class AgentPageRunTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
-    def test_budget_limit_pauses_and_resume_extends_the_saved_budget(self):
+    def test_budget_limit_extends_automatically_without_user_action(self):
         with tempfile.TemporaryDirectory() as temp:
             page = self._make_page(temp)
             try:
@@ -1340,44 +1340,70 @@ class AgentPageRunTests(unittest.TestCase):
                 budget.action_usage = budget.action_limit
                 decision = page._agent.next_action()
 
-                page._dispatch_agent_decision(decision)
+                with mock.patch.object(
+                        page, "_schedule_agent_callback") as schedule:
+                    page._dispatch_agent_decision(decision)
 
                 stored = page._store.agent_run(run.id)
                 self.assertEqual(
-                    stored.status, AgentRunStatus.PAUSED.value)
+                    stored.status, AgentRunStatus.RUNNING.value)
                 self.assertEqual(
-                    stored.checkpoint["budget_pause_reason"],
-                    decision.notice,
+                    page._agent.budget.action_limit,
+                    original_limit * 2,
                 )
+                self.assertEqual(
+                    page._agent.budget.extension_count, 1)
+                self.assertEqual(
+                    page._active_agent_run_id, run.id)
+                schedule.assert_called_once()
                 self.assertIn(
+                    "budget_auto_extended",
+                    {
+                        event.kind
+                        for event in page._store.agent_events(run.id)
+                    },
+                )
+                self.assertNotIn(
                     "budget_paused",
                     {
                         event.kind
                         for event in page._store.agent_events(run.id)
                     },
                 )
-                self.assertIsNone(page._active_agent_run_id)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_consecutive_failure_budget_stops_without_retry_loop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = self._make_page(temp)
+            try:
+                session_id = page._current_session_id
+                run = page._store.create_agent_run(session_id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session_id
+                page._agent.start_model_turn(
+                    session_id,
+                    [{"role": "user", "content": "执行长任务"}],
+                )
+                budget = page._agent.budget
+                budget.consecutive_failure_limit = 1
+                budget.consecutive_failures = 1
+                decision = page._agent.evaluate_budget()
 
                 with mock.patch.object(
                         page, "_schedule_agent_callback") as schedule:
-                    self.assertTrue(page.resume_agent_run(run.id))
+                    page._dispatch_agent_decision(decision)
 
-                schedule.assert_called_once()
-                self.assertEqual(
-                    page._agent.budget.action_limit,
-                    original_limit * 2,
-                )
+                schedule.assert_not_called()
+                self.assertIsNone(page._active_agent_run_id)
                 self.assertEqual(
                     page._store.agent_run(run.id).status,
-                    AgentRunStatus.RUNNING.value,
+                    AgentRunStatus.FAILED.value,
                 )
-                self.assertIn(
-                    "budget_extended",
-                    {
-                        event.kind
-                        for event in page._store.agent_events(run.id)
-                    },
-                )
+                self.assertEqual(
+                    page._agent.budget.extension_count, 0)
             finally:
                 page.cleanup()
                 page.deleteLater()

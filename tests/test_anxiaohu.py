@@ -41,7 +41,9 @@ from anhutoolbox.anxiaohu.agent_policy import (
     AgentPolicyError, allowed_tool_names, ensure_tool_allowed,
     normalize_interaction_mode,
 )
-from anhutoolbox.anxiaohu.agent_models import AgentRunStatus
+from anhutoolbox.anxiaohu.agent_models import (
+    AgentApprovalStatus, AgentRunStatus,
+)
 from anhutoolbox.anxiaohu.agent_runtime import (
     AgentWorkspaceController, PERMISSION_ASK, PERMISSION_AUTO,
     PERMISSION_READ_ONLY, file_revision, needs_permission_confirmation,
@@ -63,7 +65,7 @@ from anhutoolbox.anxiaohu.client import (
     _open_stream_with_retry,
 )
 from anhutoolbox.anxiaohu.page import (
-    _MAX_AGENT_BROWSER_STEPS, AIChatPage, AIChatSettingsDialog,
+    AIChatPage, AIChatSettingsDialog,
     AgentChoiceComboBox, AttachmentCard, AttachmentLoadWorker,
     CollapsibleCodeBlock, DownloadResultCard, DshSlashPopup,
     EditSummaryCard, EditSummaryDialog, MessageBubble, ToggleSwitch,
@@ -3016,7 +3018,7 @@ class AIChatClientTests(unittest.TestCase):
         self.assertIn("当前对话权限范围：完全权限", agent_prompt)
         self.assertIn("文件路径可以超出当前项目文件夹", agent_prompt)
         self.assertIn(
-            "shell_run 默认以用户主目录为工作目录",
+            "命令仍从应用默认工作区启动",
             agent_prompt,
         )
         self.assertIn("仍须遵守本次会话模式和高风险确认", agent_prompt)
@@ -3340,6 +3342,14 @@ class _ToolCallHandler(BaseHTTPRequestHandler):
 
 
 class AIChatWorkerTests(unittest.TestCase):
+    def _wait_for_worker(self, worker, timeout_ms=15000):
+        finished = worker.wait(timeout_ms)
+        if not finished:
+            worker.cancel()
+            worker.wait(3000)
+        QTest.qWait(20)
+        return finished
+
     def test_streaming_worker_uses_general_context_budget(self):
         server = ThreadingHTTPServer(
             ("127.0.0.1", 0), _SSEHandler)
@@ -3363,9 +3373,7 @@ class AIChatWorkerTests(unittest.TestCase):
             failed = QSignalSpy(worker.failed)
             worker.start()
             try:
-                if completed.count() == 0:
-                    completed.wait(5000)
-                worker.wait(3000)
+                self.assertTrue(self._wait_for_worker(worker))
                 self.assertEqual(completed.count(), 1)
                 self.assertEqual(failed.count(), 0)
                 self.assertEqual(
@@ -3412,9 +3420,7 @@ class AIChatWorkerTests(unittest.TestCase):
             failed = QSignalSpy(worker.failed)
             worker.start()
             try:
-                if completed.count() == 0:
-                    completed.wait(5000)
-                worker.wait(3000)
+                self.assertTrue(self._wait_for_worker(worker))
                 self.assertEqual(failed.count(), 0)
                 self.assertEqual(completed.count(), 1)
                 self.assertEqual(completed.at(0)[0], "前半段后半段")
@@ -3462,9 +3468,7 @@ class AIChatWorkerTests(unittest.TestCase):
             failed = QSignalSpy(worker.failed)
             worker.start()
             try:
-                if completed.count() == 0:
-                    completed.wait(5000)
-                worker.wait(3000)
+                self.assertTrue(self._wait_for_worker(worker))
                 self.assertEqual(failed.count(), 0)
                 self.assertEqual(completed.count(), 1)
                 self.assertEqual(completed.at(0)[0], "重试成功")
@@ -3558,9 +3562,7 @@ class AIChatWorkerTests(unittest.TestCase):
             failed = QSignalSpy(worker.failed)
             worker.start()
             try:
-                if loaded.count() == 0:
-                    loaded.wait(5000)
-                worker.wait(3000)
+                self.assertTrue(self._wait_for_worker(worker))
                 self.assertEqual(loaded.count(), 1)
                 self.assertEqual(failed.count(), 0)
                 self.assertEqual(
@@ -3597,9 +3599,7 @@ class AIChatWorkerTests(unittest.TestCase):
             failed = QSignalSpy(worker.failed)
             worker.start()
             try:
-                if completed.count() == 0:
-                    completed.wait(5000)
-                worker.wait(3000)
+                self.assertTrue(self._wait_for_worker(worker))
                 self.assertEqual(completed.count(), 1)
                 self.assertEqual(failed.count(), 0)
                 self.assertEqual(completed.at(0)[0], "兼容成功")
@@ -3649,9 +3649,7 @@ class AIChatWorkerTests(unittest.TestCase):
             failed = QSignalSpy(worker.failed)
             worker.start()
             try:
-                if tool_calls.count() == 0:
-                    tool_calls.wait(5000)
-                worker.wait(3000)
+                self.assertTrue(self._wait_for_worker(worker))
                 self.assertEqual(tool_calls.count(), 1)
                 self.assertEqual(completed.count(), 1)
                 self.assertEqual(failed.count(), 0)
@@ -3961,6 +3959,73 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
+    def test_default_workspace_is_real_and_used_without_project_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                expected = os.path.normcase(os.path.abspath(
+                    os.path.join(temp, "workspace")))
+                self.assertEqual(
+                    os.path.normcase(page._default_workspace), expected)
+                self.assertTrue(Path(page._default_workspace).is_dir())
+                self.assertEqual(
+                    os.path.normcase(
+                        page.runtime_settings()["ai_agent_workspace"]),
+                    expected,
+                )
+                session = page._store.create_session(
+                    "默认工作区会话",
+                    project_name=page._project_name,
+                    project_folder="",
+                )
+                page.select_session(session.id)
+                self.assertEqual(page._session_folder.text(), "")
+                self.assertEqual(
+                    os.path.normcase(
+                        page.runtime_settings(session.id)[
+                            "ai_agent_workspace"]),
+                    expected,
+                )
+                self.assertEqual(
+                    os.path.normcase(page._session_folder.toolTip()),
+                    expected,
+                )
+                self.assertIn(
+                    "workspace", page._session_project.toolTip().lower())
+
+                settings = page.runtime_settings(session.id)
+                controller = AgentWorkspaceController(
+                    settings_provider=lambda: settings)
+                spy = QSignalSpy(controller.command_finished)
+                try:
+                    controller.execute("workspace_write", {
+                        "path": "default-workspace.txt",
+                        "content": "ready\n",
+                    })
+                    self.assertEqual(spy.count(), 1)
+                    self.assertTrue(spy.at(0)[1])
+                    self.assertTrue(
+                        Path(page._default_workspace, "default-workspace.txt")
+                        .is_file())
+                finally:
+                    controller.shutdown()
+                    controller.deleteLater()
+                    APP.processEvents()
+
+                page.new_session()
+                created = page._store.session(page._current_session_id)
+                self.assertEqual(created.project_folder, "")
+                self.assertEqual(
+                    os.path.normcase(
+                        page.runtime_settings(created.id)[
+                            "ai_agent_workspace"]),
+                    expected,
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
     def test_session_controls_update_current_conversation(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
@@ -4008,14 +4073,20 @@ class AIChatPageTests(unittest.TestCase):
             page = AIChatPage(temp)
             try:
                 project = page._project_name
+                folder = Path(temp, "explicit-folder")
+                folder.mkdir()
                 session = page._store.create_session(
-                    "待移动", project_name=project)
+                    "待移动",
+                    project_name=project,
+                    project_folder=str(folder),
+                )
                 page.select_session(session.id)
                 no_project_index = page._session_project.findData("")
                 self.assertGreaterEqual(no_project_index, 0)
                 page._session_project.setCurrentIndex(no_project_index)
                 updated = page._store.session(session.id)
                 self.assertEqual(updated.project_name, "")
+                self.assertEqual(updated.project_folder, "")
                 self.assertEqual(page._project_name, "")
             finally:
                 page.cleanup()
@@ -4036,6 +4107,11 @@ class AIChatPageTests(unittest.TestCase):
                 self.assertTrue(page._session_folder.isHidden())
                 self.assertTrue(
                     page._session_folder_button.isHidden())
+                self.assertFalse(hasattr(page, "_pause_button"))
+                self.assertEqual(
+                    page.findChildren(QPushButton, "aiPauseButton"),
+                    [],
+                )
                 self.assertIsNone(
                     page._composer_box.graphicsEffect())
                 page._session_permission.ensurePolished()
@@ -4294,6 +4370,125 @@ class AIChatPageTests(unittest.TestCase):
             card.deleteLater()
             APP.processEvents()
 
+    def test_plan_question_header_keeps_long_multiline_text_visible(self):
+        command = (
+            'Write-Output "PWD=$(Get-Location)"; '
+            "Get-ChildItem -Force | Select-Object -ExpandProperty Name; "
+            'Write-Output "---"; '
+            "& python -c \"import os; print(os.getcwd())\""
+        )
+        card = PlanQuestionCard(
+            "允许安小护执行“PowerShell”吗？\n\n"
+            "PowerShell：\n{}".format(command),
+            [
+                {
+                    "label": "允许执行",
+                    "description": "本次仅批准这一个工具动作。",
+                },
+                {
+                    "label": "拒绝",
+                    "description": "不执行该动作，并告知模型继续处理。",
+                },
+            ],
+            allow_custom=False,
+            allow_skip=False,
+        )
+        try:
+            card.setFixedWidth(760)
+            card.show()
+            APP.processEvents()
+            title = card.findChild(QLabel, "planQuestionTitle")
+            initial_title_height = title.height()
+            initial_card_height = card.height()
+            self.assertGreaterEqual(
+                title.height(),
+                title.heightForWidth(title.width()),
+            )
+            self.assertGreaterEqual(
+                title.height(),
+                title.sizeHint().height(),
+            )
+            layout = card.layout()
+            self.assertGreaterEqual(
+                card.height(),
+                max(
+                    layout.sizeHint().height(),
+                    layout.heightForWidth(card.width()),
+                ),
+            )
+            self.assertTrue(card.rect().contains(title.geometry()))
+            for option in card.findChildren(
+                    QPushButton, "planQuestionOption"):
+                self.assertTrue(card.rect().contains(option.geometry()))
+            card.setFixedWidth(520)
+            APP.processEvents()
+            self.assertGreaterEqual(
+                title.height(),
+                title.heightForWidth(title.width()),
+            )
+            card.setFixedWidth(760)
+            APP.processEvents()
+            self.assertEqual(title.height(), initial_title_height)
+            self.assertEqual(card.height(), initial_card_height)
+        finally:
+            card.deleteLater()
+            APP.processEvents()
+
+    def test_plan_question_uses_page_style_for_long_approval_text(self):
+        command = (
+            'Write-Output "PWD=$(Get-Location)"; '
+            "Get-ChildItem -Force | Select-Object -ExpandProperty Name; "
+            'Write-Output "---"; '
+            "& python -c \"import os; print(os.getcwd())\""
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            card = None
+            try:
+                page.resize(1180, 820)
+                page.show()
+                APP.processEvents()
+                card = PlanQuestionCard(
+                    "允许安小护执行“PowerShell”吗？\n\n"
+                    "PowerShell：\n{}".format(command),
+                    [
+                        {
+                            "label": "允许执行",
+                            "description": "本次仅批准这一个工具动作。",
+                        },
+                        {
+                            "label": "拒绝",
+                            "description": "不执行该动作，并告知模型继续处理。",
+                        },
+                    ],
+                    allow_custom=False,
+                    allow_skip=False,
+                    parent=page,
+                )
+                card.setFixedWidth(760)
+                card.show()
+                for _ in range(4):
+                    APP.processEvents()
+                title = card.findChild(QLabel, "planQuestionTitle")
+                self.assertGreaterEqual(
+                    title.height(),
+                    title.heightForWidth(title.width()),
+                )
+                self.assertGreaterEqual(
+                    card.height(),
+                    card.layout().heightForWidth(card.width()),
+                )
+                for option in card.findChildren(
+                        QPushButton, "planQuestionOption"):
+                    self.assertTrue(
+                        card.rect().contains(option.geometry()))
+            finally:
+                if card is not None:
+                    card.deleteLater()
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
     def test_plan_question_waits_restores_and_returns_answer_to_agent(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
@@ -4313,6 +4508,14 @@ class AIChatPageTests(unittest.TestCase):
                 run = page._store.create_agent_run(session.id)
                 page._active_agent_run_id = run.id
                 page._active_agent_run_session_id = session.id
+                page._store.add_message(
+                    session.id,
+                    "assistant",
+                    "我先查看当前的工作区结构，再和你确认一个关键设计点。",
+                )
+                page._load_current_session()
+                self.assertEqual(len(page._message_widgets), 1)
+                prior_bubble = page._message_widgets[0]
                 page._agent.start_model_turn(
                     session.id,
                     [{"role": "user", "content": "制定实施计划"}],
@@ -4345,7 +4548,8 @@ class AIChatPageTests(unittest.TestCase):
                     card_index - 1)
                 self.assertIsNotNone(before_card)
                 self.assertIsNotNone(before_card.spacerItem())
-                self.assertFalse(page._pause_button.isEnabled())
+                self.assertFalse(hasattr(page, "_pause_button"))
+                self.assertFalse(page._stop_button.isHidden())
                 self.assertIsNone(
                     page._pending_action_trace)
 
@@ -4356,6 +4560,7 @@ class AIChatPageTests(unittest.TestCase):
                 page._load_current_session()
                 restored = page._plan_question_card
                 self.assertIsInstance(restored, PlanQuestionCard)
+                prior_bubble = page._message_widgets[0]
                 options = restored.findChildren(
                     QPushButton, "planQuestionOption")
                 with mock.patch.object(
@@ -4379,13 +4584,16 @@ class AIChatPageTests(unittest.TestCase):
                     summary)
                 before_summary = page._message_layout.itemAt(
                     summary_index - 1)
-                self.assertIsNotNone(before_summary)
-                self.assertIsNotNone(
-                    before_summary.spacerItem())
                 self.assertEqual(
                     summary_index,
-                    page._message_layout.count() - 1,
+                    page._message_layout.indexOf(prior_bubble) + 1,
                 )
+                self.assertIsNotNone(before_summary)
+                self.assertIsNone(before_summary.spacerItem())
+                trailing = page._message_layout.itemAt(
+                    page._message_layout.count() - 1)
+                self.assertIsNotNone(trailing)
+                self.assertIsNotNone(trailing.spacerItem())
                 self.assertEqual(
                     summary._answer_label.text(),
                     "状态变更即通知（推荐）",
@@ -4402,22 +4610,22 @@ class AIChatPageTests(unittest.TestCase):
                 messages = page._store.messages(session.id)
                 self.assertEqual(
                     [item.role for item in messages],
-                    ["assistant", "user"],
+                    ["assistant", "assistant", "user"],
                 )
                 self.assertIn(
-                    "第一版最需要哪种通知？", messages[0].content)
+                    "第一版最需要哪种通知？", messages[1].content)
                 self.assertEqual(
-                    messages[1].content, "状态变更即通知")
+                    messages[2].content, "状态变更即通知")
                 self.assertEqual(
-                    messages[0].attachments[0]["kind"],
+                    messages[1].attachments[0]["kind"],
                     "agent_plan_question",
                 )
                 self.assertEqual(
-                    messages[0].attachments[0]["answer_text"],
+                    messages[1].attachments[0]["answer_text"],
                     "状态变更即通知（推荐）",
                 )
                 self.assertEqual(
-                    messages[1].attachments[0]["kind"],
+                    messages[2].attachments[0]["kind"],
                     "agent_plan_question_answer",
                 )
                 page._current_session_id = other.id
@@ -4809,7 +5017,13 @@ class AIChatPageTests(unittest.TestCase):
                         "name": "start_tcp_server",
                         "arguments": '{"port":8888}',
                     }])
-                ask.assert_called_once()
+                    ask.assert_not_called()
+                self.assertEqual(requested.count(), 0)
+                self.assertIsInstance(page._approval_card, PlanQuestionCard)
+                self.assertFalse(
+                    page._approval_card._option_buttons[0].isHidden())
+                page._approval_card._option_buttons[0].click()
+                APP.processEvents()
                 self.assertEqual(requested.count(), 1)
                 self.assertEqual(requested.at(0)[0], "start_tcp_server")
                 self.assertEqual(
@@ -4817,6 +5031,161 @@ class AIChatPageTests(unittest.TestCase):
                         "port": 8888,
                         "client_timeout": 30,
                     })
+                self.assertTrue(page.findChildren(PlanQuestionSummary))
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_denied_tool_call_uses_inline_approval_and_records_denial(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "内联审批",
+                    project_name=page._project_name,
+                    project_folder=temp,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_WORKSPACE,
+                )
+                page._current_session_id = session.id
+                page._load_current_session()
+                run = page._store.create_agent_run(session.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session.id
+                page._agent.start_model_turn(
+                    session.id,
+                    [{"role": "user", "content": "启动 TCP"}],
+                )
+                page._set_busy(True)
+                requested = QSignalSpy(page.action_requested)
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page.ask_yes_no") as modal, \
+                        mock.patch.object(
+                            page, "_dispatch_agent_decision") as dispatch:
+                    page._handle_tool_calls([{
+                        "id": "call-deny",
+                        "name": "start_tcp_server",
+                        "arguments": '{"port":8888}',
+                    }])
+                    modal.assert_not_called()
+                    self.assertIsInstance(
+                        page._approval_card, PlanQuestionCard)
+                    page._approval_card._option_buttons[1].click()
+                    APP.processEvents()
+                modal.assert_not_called()
+                self.assertEqual(requested.count(), 0)
+                dispatch.assert_called_once()
+                approvals = page._store.agent_approvals(run.id)
+                self.assertEqual(len(approvals), 1)
+                self.assertEqual(
+                    approvals[0].status,
+                    AgentApprovalStatus.DENIED.value,
+                )
+                summaries = page.findChildren(PlanQuestionSummary)
+                self.assertEqual(len(summaries), 1)
+                self.assertEqual(summaries[0]._answer_text, "拒绝执行")
+                self.assertIsNone(page._host_action_session_id)
+                page._load_current_session()
+                restored = page.findChildren(PlanQuestionSummary)
+                self.assertEqual(len(restored), 1)
+                self.assertEqual(restored[0]._answer_text, "拒绝执行")
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_stopping_inline_approval_cancels_without_dispatching_action(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "停止内联审批",
+                    project_name=page._project_name,
+                    project_folder=temp,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_WORKSPACE,
+                )
+                page._current_session_id = session.id
+                page._load_current_session()
+                run = page._store.create_agent_run(session.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session.id
+                page._agent.start_model_turn(
+                    session.id,
+                    [{"role": "user", "content": "启动 TCP"}],
+                )
+                page._set_busy(True)
+                requested = QSignalSpy(page.action_requested)
+                page._handle_tool_calls([{
+                    "id": "call-stop-approval",
+                    "name": "start_tcp_server",
+                    "arguments": '{"port":8888}',
+                }])
+                self.assertIsInstance(
+                    page._approval_card, PlanQuestionCard)
+
+                page.stop_generation()
+                APP.processEvents()
+
+                self.assertEqual(requested.count(), 0)
+                approvals = page._store.agent_approvals(run.id)
+                self.assertEqual(
+                    approvals[0].status,
+                    AgentApprovalStatus.CANCELLED.value,
+                )
+                stored_run = page._store.agent_run(run.id)
+                self.assertEqual(
+                    stored_run.status,
+                    AgentRunStatus.CANCELLED.value,
+                )
+                summaries = page.findChildren(PlanQuestionSummary)
+                self.assertEqual(len(summaries), 1)
+                self.assertEqual(summaries[0]._answer_text, "已取消")
+                self.assertIsNone(page._host_action_session_id)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_full_permission_skips_inline_tool_approval(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "完全权限直接执行",
+                    project_name=page._project_name,
+                    project_folder=temp,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                )
+                page._current_session_id = session.id
+                page._load_current_session()
+                run = page._store.create_agent_run(session.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session.id
+                page._agent.start_model_turn(
+                    session.id,
+                    [{"role": "user", "content": "启动 TCP"}],
+                )
+                page._set_busy(True)
+                requested = QSignalSpy(page.action_requested)
+
+                page._handle_tool_calls([{
+                    "id": "call-full-permission",
+                    "name": "start_tcp_server",
+                    "arguments": '{"port":8888}',
+                }])
+                APP.processEvents()
+
+                self.assertEqual(requested.count(), 1)
+                self.assertEqual(
+                    requested.at(0)[0], "start_tcp_server")
+                self.assertIsNone(page._approval_card)
+                self.assertFalse(
+                    page.findChildren(PlanQuestionCard))
+                self.assertEqual(
+                    page._store.agent_approvals(run.id), [])
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -4875,6 +5244,171 @@ class AIChatPageTests(unittest.TestCase):
                         AgentRunStatus.FAILED.value,
                     )
                     self.assertFalse(page._busy)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_repeated_empty_responses_disable_reasoning_but_keep_tools(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page._settings.update({
+                    "ai_provider": "custom",
+                    "ai_base": "https://example.com/v1",
+                    "ai_key": "secret",
+                    "ai_model": "demo",
+                    "ai_reasoning_enabled": True,
+                    "ai_reasoning_effort": "high",
+                })
+                session = page._store.create_session(
+                    "空响应回退", project_name=page._project_name)
+                page._current_session_id = session.id
+                run = page._store.create_agent_run(session.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session.id
+                page._agent.start_model_turn(
+                    session.id,
+                    [{"role": "user", "content": "给出最终方案"}],
+                )
+                page._set_busy(True)
+                with mock.patch.object(
+                        page, "_schedule_agent_callback") as scheduled, \
+                        mock.patch.object(
+                            page, "_start_chat_worker") as start:
+                    page._on_failed(
+                        "模型没有返回文本内容（流已结束）")
+                    self.assertTrue(
+                        page._final_answer_fallback_requested)
+                    self.assertEqual(
+                        [item.kind for item in page._store.agent_events(
+                            run.id) if item.kind.startswith("agent_")],
+                        ["agent_protocol_recovery"],
+                    )
+                    self.assertIn(
+                        "关闭扩展推理但保留全部工具",
+                        page._agent_history[-1]["content"],
+                    )
+                    self.assertEqual(scheduled.call_count, 1)
+
+                    page._continue_agent_browser()
+                    start.assert_called_once()
+                    config = start.call_args.args[0]
+                    materials = start.call_args.kwargs["materials"]
+                    self.assertFalse(config.reasoning_enabled)
+                    self.assertEqual(config.reasoning_effort, "")
+                    self.assertGreater(len(materials["tools"]), 0)
+                    self.assertIn(
+                        "【兼容恢复】",
+                        materials["system_prompt"],
+                    )
+                    self.assertIn(
+                        "工具调用仍可用",
+                        materials["system_prompt"],
+                    )
+                    self.assertTrue(
+                        page._final_answer_fallback_active)
+                    self.assertFalse(
+                        page._final_answer_fallback_requested)
+
+                    page._on_failed(
+                        "模型没有返回文本内容（流已结束）")
+                    self.assertTrue(
+                        page._final_answer_fallback_requested)
+                    self.assertIn(
+                        "最后的兼容重试",
+                        page._agent_history[-1]["content"],
+                    )
+                    self.assertEqual(scheduled.call_count, 2)
+
+                    page._continue_agent_browser()
+                    self.assertEqual(start.call_count, 2)
+                    config = start.call_args_list[-1].args[0]
+                    materials = start.call_args_list[-1].kwargs["materials"]
+                    self.assertFalse(config.reasoning_enabled)
+                    self.assertEqual(config.reasoning_effort, "")
+                    self.assertGreater(len(materials["tools"]), 0)
+                    self.assertIn(
+                        "【兼容恢复】",
+                        materials["system_prompt"],
+                    )
+                    self.assertTrue(
+                        page._final_answer_fallback_active)
+                    self.assertFalse(
+                        page._final_answer_fallback_requested)
+
+                    page._on_failed(
+                        "模型没有返回文本内容（流已结束）")
+                    stored_run = page._store.agent_run(run.id)
+                    self.assertEqual(
+                        stored_run.status,
+                        AgentRunStatus.PAUSED.value,
+                    )
+                    self.assertIsNotNone(stored_run.checkpoint)
+                    self.assertFalse(page._busy)
+                    self.assertFalse(
+                        page._final_answer_fallback_active)
+                    event_kinds = [
+                        item.kind
+                        for item in page._store.agent_events(run.id)
+                    ]
+                    self.assertIn(
+                        "agent_final_answer_fallback", event_kinds)
+                    self.assertIn(
+                        "agent_final_answer_failed", event_kinds)
+                    self.assertIn(
+                        "final_answer_empty_paused", event_kinds)
+                    self.assertFalse(any(
+                        "请求失败：模型没有返回文本内容"
+                        in item.content
+                        for item in page._store.messages(session.id)
+                    ))
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_compatibility_recovery_accepts_tool_calls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "兼容工具调用", project_name=page._project_name)
+                page._current_session_id = session.id
+                run = page._store.create_agent_run(session.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session.id
+                page._agent.start_model_turn(
+                    session.id,
+                    [{"role": "user", "content": "继续使用工具"}],
+                )
+                page._final_answer_fallback_active = True
+                calls = [{
+                    "id": "call-tools",
+                    "name": "workspace_list",
+                    "arguments": '{"path":"."}',
+                }]
+                page._pending_tool_calls = calls
+                with mock.patch.object(
+                        page,
+                        "_schedule_agent_callback",
+                        side_effect=lambda callback, *args: callback(),
+                ), mock.patch.object(
+                        page, "_handle_tool_calls") as handled:
+                    page._on_completed("")
+
+                handled.assert_called_once_with(calls)
+                self.assertEqual(page._pending_tool_calls, [])
+                self.assertTrue(page._final_answer_fallback_active)
+                event_kinds = [
+                    event.kind
+                    for event in page._store.agent_events(run.id)
+                ]
+                self.assertIn("tool_calls_received", event_kinds)
+                self.assertNotIn(
+                    "final_answer_fallback_ignored_tools",
+                    event_kinds,
+                )
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -5237,19 +5771,32 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
-    def test_browser_action_is_blocked_after_agent_step_limit(self):
+    def test_browser_action_budget_extends_without_stopping_the_run(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
             try:
                 requested = QSignalSpy(page.action_requested)
-                page._agent_steps = _MAX_AGENT_BROWSER_STEPS
-                with mock.patch.object(page, "_set_busy") as busy:
+                page._agent.start_model_turn(
+                    page._current_session_id,
+                    [{"role": "user", "content": "打开网页"}],
+                )
+                original_limit = page._agent.budget.action_limit
+                page._agent.budget.action_usage = original_limit
+                with mock.patch.object(
+                        page, "_schedule_agent_callback") as schedule, \
+                        mock.patch.object(page, "_set_busy") as busy:
                     page._handle_tool_calls([{
                         "name": "browser_open",
                         "arguments": '{"url":"https://example.com/"}',
                     }])
                 self.assertEqual(requested.count(), 0)
-                busy.assert_called_with(False)
+                busy.assert_not_called()
+                schedule.assert_called_once()
+                self.assertEqual(
+                    page._agent.budget.action_limit,
+                    original_limit * 2,
+                )
+                self.assertEqual(len(page._agent.pending_actions), 1)
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -5354,14 +5901,93 @@ class AIChatPageTests(unittest.TestCase):
             self.assertIn("line-height:150%", html)
             self.assertIn("第一行<br", html)
             margins = bubble.layout().contentsMargins()
-            self.assertEqual(margins.top(), 6)
-            self.assertEqual(margins.bottom(), 6)
+            self.assertEqual(margins.top(), 10)
+            self.assertEqual(margins.bottom(), 2)
+            self.assertFalse(
+                bool(
+                    label.alignment()
+                    & Qt.AlignmentFlag.AlignHCenter
+                )
+            )
             label.copy_text()
             self.assertEqual(
                 QApplication.clipboard().text(), content)
         finally:
             bubble.deleteLater()
             APP.processEvents()
+
+    def test_user_message_text_is_left_aligned_and_vertically_centered(self):
+        short = MessageBubble("user", "我想做一个程序")
+        long = MessageBubble("user", "很长的用户消息" * 120)
+        try:
+            short.fit_width(600, 500)
+            long.fit_width(600, 500)
+            short_label = short.text_label
+            long_label = long.text_label
+            for label in (short_label, long_label):
+                self.assertTrue(
+                    bool(
+                        label.alignment()
+                        & Qt.AlignmentFlag.AlignLeft
+                    )
+                )
+                self.assertTrue(
+                    bool(
+                        label.alignment()
+                        & Qt.AlignmentFlag.AlignVCenter
+                    )
+                )
+                self.assertFalse(
+                    bool(
+                        label.alignment()
+                        & Qt.AlignmentFlag.AlignHCenter
+                    )
+                )
+            margins = short.layout().contentsMargins()
+            self.assertEqual(margins.top(), 10)
+            self.assertEqual(margins.bottom(), 2)
+        finally:
+            short.deleteLater()
+            long.deleteLater()
+            APP.processEvents()
+
+    def test_user_bubble_is_measured_with_page_font_before_wrapping(self):
+        content = "我想做一个程序，可以实现禅道和钉钉通知"
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(900, 620)
+                page.show()
+                APP.processEvents()
+                page._clear_messages()
+                bubble = page._append_bubble("user", content)
+                page._ensure_trailing_stretch()
+                page._message_layout.activate()
+                APP.processEvents()
+                label = bubble.text_label
+                margins = bubble.layout().contentsMargins()
+                natural_width = label.fontMetrics().horizontalAdvance(
+                    content)
+                self.assertGreaterEqual(
+                    bubble.minimumWidth(),
+                    natural_width
+                    + margins.left()
+                    + margins.right(),
+                )
+                self.assertTrue(
+                    bool(
+                        label.alignment()
+                        & Qt.AlignmentFlag.AlignLeft
+                    )
+                )
+                self.assertTrue(
+                    bool(
+                        label.alignment()
+                        & Qt.AlignmentFlag.AlignVCenter
+                    )
+                )
+            finally:
+                page.cleanup()
 
     def test_message_scroll_range_tracks_content_and_resets_when_empty(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -5778,6 +6404,79 @@ class AIChatPageTests(unittest.TestCase):
                     bubble.width(),
                     page._bubble_width_limit() - 2,
                 )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_wide_screen_multiparagraph_assistant_text_uses_full_width(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(1565, 746)
+                page.show()
+                APP.processEvents()
+                page._clear_messages()
+                bubble = page._append_bubble(
+                    "assistant",
+                    "先说明当前进度。\n\n"
+                    "这里是一段会在宽屏中换行的较长说明，用来确认正文不会"
+                    "被旧版约 760px 的固定列宽截住。\n\n"
+                    "1. 第一步需要读取项目目录。\n"
+                    "2. 第二步需要给出后续方案。",
+                )
+                page._ensure_trailing_stretch()
+                page._message_layout.activate()
+                APP.processEvents()
+                limit = page._bubble_width_limit()
+                self.assertGreaterEqual(bubble.width(), limit - 2)
+                self.assertGreater(
+                    limit,
+                    int(page._message_scroll.viewport().width() * 0.95),
+                )
+                for label in bubble.text_labels:
+                    self.assertGreaterEqual(
+                        label.width(), bubble.width() - 6)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_wide_screen_code_blocks_keep_a_readable_width(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(1565, 746)
+                page.show()
+                APP.processEvents()
+                page._clear_messages()
+                long_line = "value = " + "x" * 180
+                bubble = page._append_bubble(
+                    "assistant",
+                    "先看一个短示例。\n\n"
+                    "```python\nprint('ok')\n```\n\n"
+                    "长代码仍可横向滚动，但不会占满正文区域。\n\n"
+                    "```python\n{}\n```".format(long_line),
+                )
+                page._ensure_trailing_stretch()
+                page._message_layout.activate()
+                APP.processEvents()
+
+                self.assertEqual(len(bubble.code_blocks), 2)
+                short_block, long_block = bubble.code_blocks
+                self.assertGreater(bubble.width(), 1300)
+                self.assertLess(short_block.width(), bubble.width() * 0.5)
+                self.assertEqual(long_block.width(), 760)
+                for block in bubble.code_blocks:
+                    self.assertEqual(block.maximumWidth(), 760)
+                    self.assertLess(block.width(), bubble.width())
+                for label in bubble.text_labels:
+                    self.assertGreaterEqual(
+                        label.width(), bubble.width() - 6)
+                self.assertEqual(
+                    short_block.body.horizontalScrollBar().maximum(), 0)
+                self.assertGreater(
+                    long_block.body.horizontalScrollBar().maximum(), 0)
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -6642,6 +7341,65 @@ class AIChatPageTests(unittest.TestCase):
                 page.deleteLater()
                 APP.processEvents()
 
+    def test_switching_sessions_restores_flushed_stream_text(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            worker = mock.Mock()
+            try:
+                first = page._store.create_session(
+                    "流式会话",
+                    project_name=page._project_name,
+                    interaction_mode=INTERACTION_MODE_AGENT,
+                    permission_scope=PERMISSION_SCOPE_FULL,
+                )
+                second = page._store.create_session(
+                    "另一个会话",
+                    project_name=page._project_name,
+                )
+                page._current_session_id = first.id
+                page._load_current_session()
+                run = page._store.create_agent_run(first.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = first.id
+                page._agent.start_model_turn(
+                    first.id,
+                    [{"role": "user", "content": "继续当前任务"}],
+                )
+                page._worker = worker
+                page._set_busy(True)
+                page._assistant_bubble = page._append_bubble(
+                    "assistant", "")
+                page._assistant_bubble.set_streaming(True)
+
+                page._on_chunk("已经刷新到界面的第一段")
+                page._flush_stream_chunks()
+                self.assertEqual(
+                    page._assistant_bubble.content,
+                    "已经刷新到界面的第一段",
+                )
+                self.assertEqual(page._pending_chunks, "")
+
+                page.select_session(second.id)
+                page.select_session(first.id)
+
+                self.assertIsNotNone(page._assistant_bubble)
+                self.assertEqual(
+                    page._assistant_bubble.content,
+                    "已经刷新到界面的第一段",
+                )
+                self.assertEqual(page._pending_chunks, "")
+
+                page._on_chunk("，以及切回后的第二段")
+                page._flush_stream_chunks()
+                self.assertEqual(
+                    page._assistant_bubble.content,
+                    "已经刷新到界面的第一段，以及切回后的第二段",
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
     def test_two_sessions_can_generate_concurrently(self):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
@@ -6815,7 +7573,7 @@ class AIChatPageTests(unittest.TestCase):
                     "需要确认的会话",
                     project_name=page._project_name,
                     interaction_mode=INTERACTION_MODE_AGENT,
-                    permission_scope=PERMISSION_SCOPE_FULL,
+                    permission_scope=PERMISSION_SCOPE_WORKSPACE,
                 )
                 other = page._store.create_session(
                     "当前可见会话",
@@ -6834,35 +7592,33 @@ class AIChatPageTests(unittest.TestCase):
                 page.select_session(other.id)
                 requested = QSignalSpy(page.action_requested)
 
-                with mock.patch(
-                        "anhutoolbox.anxiaohu.page.ask_yes_no",
-                        return_value=True,
-                ) as ask:
-                    page._run_in_session_runtime(
-                        origin.id,
-                        page._handle_tool_calls,
-                        [{
-                            "id": "call-confirm",
-                            "name": "start_tcp_server",
-                            "arguments": '{"port":8888}',
-                        }],
-                    )
-                    ask.assert_not_called()
-                    self.assertEqual(requested.count(), 0)
-                    self.assertEqual(
-                        len(page._host_action_queue), 1)
-                    self.assertEqual(page.findChildren(ToolTrace), [])
-                    waiting = [
-                        event
-                        for event in page._store.agent_events(run.id)
-                        if event.kind
-                        == "host_action_waiting_approval"
-                    ]
-                    self.assertEqual(len(waiting), 1)
+                page._run_in_session_runtime(
+                    origin.id,
+                    page._handle_tool_calls,
+                    [{
+                        "id": "call-confirm",
+                        "name": "start_tcp_server",
+                        "arguments": '{"port":8888}',
+                    }],
+                )
+                self.assertEqual(requested.count(), 0)
+                self.assertEqual(
+                    len(page._host_action_queue), 1)
+                self.assertEqual(page.findChildren(ToolTrace), [])
+                waiting = [
+                    event
+                    for event in page._store.agent_events(run.id)
+                    if event.kind
+                    == "host_action_waiting_approval"
+                ]
+                self.assertEqual(len(waiting), 1)
 
-                    page.select_session(origin.id)
-
-                ask.assert_called_once()
+                page.select_session(origin.id)
+                self.assertIsInstance(
+                    page._approval_card, PlanQuestionCard)
+                self.assertEqual(requested.count(), 0)
+                page._approval_card._option_buttons[0].click()
+                APP.processEvents()
                 self.assertEqual(requested.count(), 1)
                 self.assertEqual(
                     requested.at(0)[0], "start_tcp_server")

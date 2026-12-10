@@ -26,7 +26,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from anhutoolbox.main_window import MainWindow, _profile_bool, _profile_int
-from anhutoolbox.app_paths import choose_data_root
+from anhutoolbox.app_paths import (
+    choose_data_root, ensure_default_agent_workspace,
+)
 from anhutoolbox import dialogs, toolbox
 from anhutoolbox.dialogs import AnhuInputDialog
 from anhutoolbox.live_file import LiveFileTool
@@ -1523,6 +1525,21 @@ raise SystemExit(0 if not icon.isNull() else 1)
                 root, "data", "settings.json").is_file())
             self.assertTrue(Path(
                 root, "data", "projects", "old.json").is_file())
+
+    def test_default_agent_workspace_is_created_under_data(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = ensure_default_agent_workspace(temp)
+            self.assertEqual(
+                os.path.normcase(workspace),
+                os.path.normcase(os.path.join(temp, "workspace")),
+            )
+            self.assertTrue(Path(workspace).is_dir())
+            Path(workspace, "probe.txt").write_text(
+                "writable", encoding="utf-8")
+            self.assertEqual(
+                Path(workspace, "probe.txt").read_text(encoding="utf-8"),
+                "writable",
+            )
 
     def test_malformed_global_settings_fall_back_to_defaults(self):
         with tempfile.TemporaryDirectory() as temp:

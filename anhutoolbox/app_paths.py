@@ -6,6 +6,7 @@ import shutil
 import tempfile
 
 APP_DATA_DIR = "AnhuToolbox"
+DEFAULT_AGENT_WORKSPACE_DIR = "workspace"
 
 
 def _is_writable_dir(path):
@@ -62,3 +63,24 @@ def choose_data_root(base_dir):
         except Exception as e:
             print("[AnhuToolbox] 迁移项目目录失败:", e)
     return fallback_root
+
+
+def ensure_default_agent_workspace(data_dir):
+    """创建并返回安小护默认工作区。
+
+    会话未显式选择项目文件夹时，文件、Shell、浏览器上传下载和后台进程
+    都应落到这个真实目录，而不是要求用户先创建项目。数据目录本身不可写
+    时回退到 ``%LOCALAPPDATA%\\AnhuToolbox\\workspace``。
+    """
+    preferred = os.path.join(
+        os.path.abspath(data_dir), DEFAULT_AGENT_WORKSPACE_DIR)
+    if _is_writable_dir(preferred):
+        return preferred
+
+    local_appdata = os.environ.get("LOCALAPPDATA") or os.path.join(
+        os.path.expanduser("~"), "AppData", "Local")
+    fallback = os.path.join(
+        local_appdata, APP_DATA_DIR, DEFAULT_AGENT_WORKSPACE_DIR)
+    if _is_writable_dir(fallback):
+        return fallback
+    raise RuntimeError("无法创建默认工作区：{}".format(fallback))

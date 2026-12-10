@@ -6,6 +6,10 @@ import unittest
 
 from anhutoolbox.anxiaohu.actions import ProposedAction, TOOL_DEFINITIONS
 from anhutoolbox.anxiaohu.agent_models import (
+    AGENT_BUDGET_HARD_ACTION_LIMIT,
+    AGENT_BUDGET_HARD_ACTIVE_SECONDS,
+    AGENT_BUDGET_HARD_TOKEN_LIMIT,
+    AGENT_BUDGET_MAX_EXTENSIONS,
     AgentActionResult, AgentDirective,
 )
 from anhutoolbox.anxiaohu.agent_orchestrator import AgentOrchestrator
@@ -255,6 +259,33 @@ class AgentOrchestratorTests(unittest.TestCase):
             decision.directive, AgentDirective.BUDGET_LIMIT)
         self.assertGreaterEqual(
             self.orchestrator.budget.token_usage, 12)
+
+    def test_automatic_extension_uses_hard_limits_after_soft_cap(self):
+        self.start()
+        self.orchestrator.budget.extension_count = (
+            AGENT_BUDGET_MAX_EXTENSIONS)
+        self.orchestrator.budget.token_limit = 1
+        self.orchestrator.budget.token_usage = 1
+
+        extended, error = self.orchestrator.extend_budget(
+            automatic=True)
+
+        self.assertTrue(extended)
+        self.assertEqual(error, "")
+        self.assertEqual(
+            self.orchestrator.budget.action_limit,
+            AGENT_BUDGET_HARD_ACTION_LIMIT,
+        )
+        self.assertEqual(
+            self.orchestrator.budget.active_seconds_limit,
+            AGENT_BUDGET_HARD_ACTIVE_SECONDS,
+        )
+        self.assertEqual(
+            self.orchestrator.budget.token_limit,
+            AGENT_BUDGET_HARD_TOKEN_LIMIT,
+        )
+        self.assertEqual(
+            self.orchestrator.budget_pause_reason, "")
 
     def test_hard_budget_prevents_further_extension(self):
         self.start()

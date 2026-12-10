@@ -999,8 +999,8 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "shell_run",
             "description": (
-                "以当前项目文件夹为工作目录执行一条 PowerShell 命令；"
-                "完全权限下未选择项目文件夹时使用用户主目录。"
+                "以当前工作区为工作目录执行一条 PowerShell 命令；"
+                "未单独选择项目文件夹时使用应用自动提供的默认工作区。"
                 "返回合并后的输出和退出码。适合构建、运行测试和查看"
                 "版本控制状态。仅 Agent 模式可用；工作区权限下命令在"
                 "无网络的 Windows AppContainer 中运行，完全权限下在宿主"

@@ -190,16 +190,17 @@ def mode_prompt(mode, scope):
             "如实标记 failed，不得用文字声明代替宿主证据。")
     if scope == PERMISSION_SCOPE_WORKSPACE:
         boundary = (
-            "当前是工作区权限：文件工具只能访问当前对话选择的项目文件夹及其中路径；"
+            "当前是工作区权限：文件工具只能访问当前对话项目文件夹及其中路径；"
+            "如果用户没有单独选择文件夹，宿主会自动使用并显示默认工作区；"
             "shell_run、workspace_check 和 workspace_process 会在"
-            "Windows AppContainer 低完整性进程中运行，只能读写项目文件夹，"
+            "Windows AppContainer 低完整性进程中运行，只能读写该工作区，"
             "临时文件使用隔离目录，且没有网络能力。依赖网络的项目检查会失败，"
             "不要把网络失败误判为代码错误。")
     elif mode == INTERACTION_MODE_AGENT:
         boundary = (
             "当前是完全权限：文件路径可以超出当前项目文件夹，"
             "PowerShell 也可以访问工作区外路径；"
-            "未选择项目文件夹时，shell_run 默认以用户主目录为工作目录；"
+            "未单独选择项目文件夹时，命令仍从应用默认工作区启动；"
             "仍须遵守本次会话模式和高风险确认。")
     else:
         boundary = (

@@ -259,8 +259,8 @@ class AgentOrchestrator(QObject):
             )
         return None
 
-    def extend_budget(self):
-        """用户明确继续时扩展一个软预算区间；硬上限不可突破。"""
+    def extend_budget(self, *, automatic=False):
+        """扩展一个软预算区间；自动模式不会被扩展次数挡住。"""
 
         self._account_active_time()
         budget = self._ensure_budget()
@@ -268,7 +268,10 @@ class AgentOrchestrator(QObject):
         if hard_reason:
             self._state.budget_pause_reason = hard_reason
             return False, hard_reason
-        if budget.extension_count >= AGENT_BUDGET_MAX_EXTENSIONS:
+        if (
+            not automatic
+            and budget.extension_count >= AGENT_BUDGET_MAX_EXTENSIONS
+        ):
             notice = (
                 "自动任务预算已达到最大扩展次数。请检查结果后发送"
                 "新的任务消息继续。"
@@ -276,6 +279,16 @@ class AgentOrchestrator(QObject):
             self._state.budget_pause_reason = notice
             return False, notice
         budget.extension_count += 1
+        if (
+            automatic
+            and budget.extension_count > AGENT_BUDGET_MAX_EXTENSIONS
+        ):
+            budget.action_limit = AGENT_BUDGET_HARD_ACTION_LIMIT
+            budget.active_seconds_limit = AGENT_BUDGET_HARD_ACTIVE_SECONDS
+            budget.token_limit = AGENT_BUDGET_HARD_TOKEN_LIMIT
+            budget.consecutive_failures = 0
+            self._state.budget_pause_reason = ""
+            return True, ""
         budget.action_limit = min(
             AGENT_BUDGET_HARD_ACTION_LIMIT,
             budget.action_limit + self._configured_action_limit,
@@ -354,26 +367,26 @@ class AgentOrchestrator(QObject):
     def _soft_budget_reason(budget):
         if budget.action_usage >= budget.action_limit:
             return (
-                "自动任务已执行 {} 次工具动作，达到当前可恢复预算。"
-                "结果已保存，点击继续可扩展预算并接着处理。"
+                "自动任务已执行 {} 次工具动作，达到可恢复预算；"
+                "宿主将自动扩展预算并继续处理。"
             ).format(budget.action_usage)
         if budget.active_seconds >= budget.active_seconds_limit:
             return (
-                "自动任务累计运行达到当前可恢复时间预算。"
-                "结果已保存，点击继续可扩展预算并接着处理。"
+                "自动任务累计运行达到可恢复时间预算；"
+                "宿主将自动扩展预算并继续处理。"
             )
         if budget.token_usage >= budget.token_limit:
             return (
-                "自动任务模型调用量达到当前可恢复预算。"
-                "结果已保存，点击继续可扩展预算并接着处理。"
+                "自动任务模型调用量达到可恢复预算；"
+                "宿主将自动扩展预算并继续处理。"
             )
         if (
             budget.consecutive_failures
             >= budget.consecutive_failure_limit
         ):
             return (
-                "自动任务连续失败 {} 次，已安全暂停。"
-                "请检查失败原因后点击继续。"
+                "自动任务连续失败 {} 次，已停止。"
+                "请检查失败原因后发送新的任务消息。"
             ).format(budget.consecutive_failures)
         return ""
 
@@ -655,8 +668,7 @@ class AgentOrchestrator(QObject):
 
     def step_limit_notice(self):
         return (
-            "自动任务达到当前工具预算 {} 次，已保存检查点。"
-            "点击继续可扩展预算。"
+            "自动任务达到当前工具预算 {} 次。"
         ).format(self.max_steps)
 
     def reset(self):

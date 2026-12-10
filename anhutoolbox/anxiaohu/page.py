@@ -9,6 +9,7 @@ import base64
 import html
 import json
 import re
+from dataclasses import replace
 from datetime import datetime
 
 from PySide6.QtCore import (
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from ..desktop_pet import config as pet_config
 from ..desktop_pet.ai import PROVIDERS
+from ..app_paths import ensure_default_agent_workspace
 from ..ai_profiles import (
     activate_profile, active_profile, new_profile, normalize_profiles,
     sync_active_profile_from_settings,
@@ -42,7 +44,7 @@ from ..path_actions import reveal_path
 from ..styles import prepare_menu
 from ..ui_tokens import (
     COLOR_BORDER, COLOR_PRIMARY,
-    COLOR_PRIMARY_BORDER, COLOR_PRIMARY_SOFT, COLOR_SURFACE,
+    COLOR_PRIMARY_SOFT, COLOR_SURFACE,
     COLOR_SURFACE_HOVER, COLOR_SURFACE_SUBTLE, COLOR_TEXT,
     COLOR_TEXT_MUTED, COLOR_TEXT_SECONDARY, CONTROL_HEIGHT,
 )
@@ -117,6 +119,10 @@ ASSISTANT_NAME = "安小护"
 _MAX_USER_MESSAGE_CHARS = 100_000
 _MAX_AGENT_BROWSER_STEPS = MAX_AGENT_STEPS
 _MAX_AGENT_PROTOCOL_RECOVERIES = 2
+_EMPTY_MODEL_EXHAUSTED_MESSAGE = (
+    "模型连续只返回空内容，未能给出最终答复；"
+    "任务已暂停，可恢复后重试或更换模型。"
+)
 _MAX_AGENT_COMPLETION_RETRIES = 2
 _MAX_SEMANTIC_REVIEW_RETRIES = 2
 _MAX_SEMANTIC_REVIEW_REPAIRS = 2
@@ -124,6 +130,10 @@ _WRITE_GUARD_KEY = "_anhu_expected_file_sha256"
 _USER_BUBBLE_COMFORTABLE_RATIO = 0.72
 _CHAT_BODY_PIXEL_SIZE = 14
 _USER_BUBBLE_LINE_HEIGHT_PERCENT = 150
+_USER_BUBBLE_TOP_PADDING = 10
+_USER_BUBBLE_BOTTOM_PADDING = 2
+_ASSISTANT_CODE_BLOCK_MIN_WIDTH = 320
+_ASSISTANT_CODE_BLOCK_MAX_WIDTH = 760
 _CHAT_HEADING_PIXEL_SIZES = {
     1: 21,
     2: 19,
@@ -195,6 +205,7 @@ class _SessionRuntime:
         self.agent = AgentOrchestrator(page)
         self.worker = None
         self.pending_chunks = ""
+        self.stream_text = ""
         self.pending_tool_calls = []
         self.assistant_bubble = None
         self.pending_action_trace = None
@@ -203,6 +214,8 @@ class _SessionRuntime:
         self.plan_question_card = None
         self.plan_question_action = None
         self.plan_question_session_id = ""
+        self.approval_card = None
+        self.approval_entry = None
         self.active_run_id = None
         self.active_run_session_id = None
         self.active_step_id = None
@@ -221,6 +234,8 @@ class _SessionRuntime:
         self.post_send_attachment_trace = None
         self.review_worker = None
         self.review_context = None
+        self.final_answer_fallback_requested = False
+        self.final_answer_fallback_active = False
         self.busy = False
         self.background_action = False
         self.callback_epoch = 0
@@ -1216,24 +1231,6 @@ QPushButton#aiStopButton {{
 QPushButton#aiStopButton:hover {{
     background: #FDF3F2;
 }}
-QPushButton#aiPauseButton {{
-    background: transparent;
-    color: {COLOR_TEXT_SECONDARY};
-    border: none;
-    border-radius: 14px;
-    min-height: 28px;
-    padding: 0 8px;
-    font-size: 12px;
-}}
-QPushButton#aiPauseButton:hover {{
-    color: {COLOR_PRIMARY};
-    border-color: {COLOR_PRIMARY_BORDER};
-    background: {COLOR_PRIMARY_SOFT};
-}}
-QPushButton#aiPauseButton:disabled {{
-    color: {COLOR_TEXT_MUTED};
-    background: {COLOR_SURFACE_SUBTLE};
-}}
 QLabel#aiComposerHint {{
     color: {COLOR_TEXT_MUTED};
     font-size: 11px;
@@ -1832,6 +1829,16 @@ class DshSlashPopup(QFrame):
         self.raise_()
 
 
+def _schedule_plan_card_height_sync(widget):
+    parent = widget.parentWidget()
+    while parent is not None:
+        sync_height = getattr(parent, "_sync_card_height", None)
+        if callable(sync_height):
+            QTimer.singleShot(0, sync_height)
+            return
+        parent = parent.parentWidget()
+
+
 class PlanOptionButton(QPushButton):
     """按实际文本排版高度撑开选项，避免富文本末行被裁切。"""
 
@@ -1871,27 +1878,23 @@ class PlanOptionButton(QPushButton):
                 - fixed_width
                 - layout.spacing() * 2,
             )
-            for label in self.findChildren(
+            text_labels = self.findChildren(
                     QLabel,
-                    options=Qt.FindChildOption.FindDirectChildrenOnly):
+                    options=Qt.FindChildOption.FindDirectChildrenOnly)
+            for label in text_labels:
                 if not label.wordWrap():
                     continue
                 document = QTextDocument()
-                document.setDocumentMargin(0)
+                document.setDocumentMargin(4)
                 document.setDefaultFont(label.font())
                 document.setPlainText(label.text())
                 document.setTextWidth(text_width)
                 metrics = label.fontMetrics()
                 required_text = max(
-                    label.heightForWidth(text_width),
                     int(document.size().height() + 0.999),
                     label.sizeHint().height(),
                     metrics.height(),
                 )
-                # Rich-text line metrics can omit the final descender and
-                # leading. Keep a small safety band so the last glyph line is
-                # never clipped on Windows DPI scaling.
-                required_text += max(4, metrics.leading() + 2)
                 if label.minimumHeight() != required_text:
                     label.setMinimumHeight(required_text)
                 if label.maximumHeight() != required_text:
@@ -1899,16 +1902,80 @@ class PlanOptionButton(QPushButton):
 
             layout.invalidate()
             layout.activate()
+            text_height = sum(
+                label.height()
+                for label in text_labels
+                if label.wordWrap()
+            )
+            wrapped_count = sum(
+                1 for label in text_labels if label.wordWrap())
+            if wrapped_count > 1:
+                text_column = getattr(self, "_text_layout", None)
+                if text_column is not None:
+                    text_height += (
+                        text_column.spacing()
+                        * (wrapped_count - 1)
+                    )
             required = max(
                 42,
-                layout.sizeHint().height(),
-                layout.heightForWidth(width),
+                margins.top() + margins.bottom() + max(
+                    text_height,
+                    number.sizeHint().height()
+                    if number is not None else 0,
+                    arrow.sizeHint().height()
+                    if arrow is not None else 0,
+                ),
             )
             if self.minimumHeight() == required and (
                     self.maximumHeight() == required):
                 return
             self.setFixedHeight(required)
             self.updateGeometry()
+            _schedule_plan_card_height_sync(self)
+        finally:
+            self._updating_height = False
+
+
+class PlanQuestionTitleLabel(QLabel):
+    """按实际换行高度撑开问题标题，避免长审批命令被裁切。"""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self._updating_height = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_text_height(self.width())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_text_height(event.size().width())
+
+    def _sync_text_height(self, width):
+        if self._updating_height or width <= 0:
+            return
+        self._updating_height = True
+        try:
+            document = QTextDocument()
+            # QLabel uses a four-pixel internal document margin. Creating the
+            # measuring document with the same margin keeps resize passes
+            # deterministic instead of feeding fixed heights back into sizeHint.
+            document.setDocumentMargin(4)
+            document.setDefaultFont(self.font())
+            document.setPlainText(self.text())
+            document.setTextWidth(width)
+            metrics = self.fontMetrics()
+            required = max(
+                int(document.size().height() + 0.999),
+                metrics.height(),
+            )
+            required += max(4, metrics.leading() + 2)
+            if self.minimumHeight() != required:
+                self.setMinimumHeight(required)
+            if self.maximumHeight() != required:
+                self.setMaximumHeight(required)
+            self.updateGeometry()
+            _schedule_plan_card_height_sync(self)
         finally:
             self._updating_height = False
 
@@ -1929,6 +1996,7 @@ class PlanQuestionCard(QFrame):
             QSizePolicy.Policy.Preferred,
         )
         self._answered = False
+        self._syncing_card_height = False
         self._option_buttons = []
         self._question = str(question or "").strip()
         self._options = [
@@ -1943,7 +2011,7 @@ class PlanQuestionCard(QFrame):
         header = QHBoxLayout()
         header.setContentsMargins(2, 0, 0, 2)
         header.setSpacing(8)
-        title = QLabel(self._question)
+        title = PlanQuestionTitleLabel(self._question)
         title.setObjectName("planQuestionTitle")
         title.setWordWrap(True)
         header.addWidget(title, 1)
@@ -1987,6 +2055,7 @@ class PlanQuestionCard(QFrame):
             text_col = QVBoxLayout()
             text_col.setContentsMargins(0, 0, 0, 0)
             text_col.setSpacing(2)
+            button._text_layout = text_col
             option_title = QLabel(str(option.get("label") or ""))
             option_title.setObjectName("planQuestionOptionTitle")
             option_title.setWordWrap(True)
@@ -2051,6 +2120,30 @@ class PlanQuestionCard(QFrame):
         footer.addWidget(self._skip_button)
         root.addLayout(footer)
         self._close_button.setVisible(bool(allow_skip))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_card_height(event.size().width())
+
+    def _sync_card_height(self, width=None):
+        if self._syncing_card_height:
+            return
+        available_width = int(width or self.width())
+        layout = self.layout()
+        if layout is None or available_width <= 0:
+            return
+        self._syncing_card_height = True
+        try:
+            layout.invalidate()
+            layout.activate()
+            required = max(
+                layout.sizeHint().height(),
+                layout.heightForWidth(available_width),
+            )
+            if required > 0 and self.height() != required:
+                self.setFixedHeight(required)
+        finally:
+            self._syncing_card_height = False
 
     def _choose_option(self, index):
         if self._answered or not 1 <= index <= len(self._options):
@@ -2174,7 +2267,8 @@ class PlanQuestionSummary(QFrame):
 
     def __init__(
             self, question, answer_text, *,
-            answer_kind="option", parent=None):
+            answer_kind="option", summary_title="已询问 1 个问题",
+            summary_icon="?", parent=None):
         super().__init__(parent)
         self.setObjectName("planQuestionSummary")
         self.setMaximumWidth(760)
@@ -2199,12 +2293,13 @@ class PlanQuestionSummary(QFrame):
         toggle_layout.setContentsMargins(0, 0, 0, 0)
         toggle_layout.setSpacing(6)
 
-        icon = QLabel("?")
+        icon = QLabel(str(summary_icon or "?"))
         icon.setObjectName("planQuestionSummaryIcon")
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         toggle_layout.addWidget(icon)
 
-        title = QLabel("已询问 1 个问题")
+        title = QLabel(str(
+            summary_title or "已询问 1 个问题"))
         title.setObjectName("planQuestionSummaryTitle")
         toggle_layout.addWidget(title)
 
@@ -2379,6 +2474,11 @@ class CollapsibleCodeBlock(QFrame):
     def __init__(self, code, language="", parent=None):
         super().__init__(parent)
         self.setObjectName("aiCodeBlock")
+        self.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Minimum,
+        )
+        self.setMaximumWidth(_ASSISTANT_CODE_BLOCK_MAX_WIDTH)
         self.code = str(code or "")
         language_text = str(language or "").strip()
         if language_text.lower() == "json":
@@ -2449,6 +2549,29 @@ class CollapsibleCodeBlock(QFrame):
         self.expanded = bool(initial_expanded)
         self.body.setVisible(self.expanded)
         self.toggle_button.setText("收起" if self.expanded else "展开")
+        self._preferred_code_width = self._measure_preferred_width()
+
+    def _measure_preferred_width(self):
+        """按最长代码行取自然宽度，避免短代码被父布局拉满。"""
+
+        metrics = self.body.fontMetrics()
+        longest_line = max(
+            (
+                metrics.horizontalAdvance(line.expandtabs(4))
+                for line in (self.code.splitlines() or [""])
+            ),
+            default=0,
+        )
+        content_width = longest_line + 38
+        return max(
+            _ASSISTANT_CODE_BLOCK_MIN_WIDTH,
+            min(_ASSISTANT_CODE_BLOCK_MAX_WIDTH, content_width),
+        )
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        hint.setWidth(self._preferred_code_width)
+        return hint
 
     def set_expanded(self, expanded):
         self.expanded = bool(expanded)
@@ -2749,7 +2872,15 @@ class MessageBubble(QFrame):
         if assistant:
             layout.setContentsMargins(2, 2, 2, 10)
         else:
-            layout.setContentsMargins(14, 6, 14, 6)
+            # Rich-text line boxes keep their trailing leading below the
+            # glyphs. Compensate outside the label so one-line and final-line
+            # text sit optically, not only geometrically, in the middle.
+            layout.setContentsMargins(
+                14,
+                _USER_BUBBLE_TOP_PADDING,
+                14,
+                _USER_BUBBLE_BOTTOM_PADDING,
+            )
         layout.setSpacing(0)
         self.role_label = QLabel(
             ASSISTANT_NAME if assistant else "你")
@@ -2792,6 +2923,9 @@ class MessageBubble(QFrame):
             | Qt.TextInteractionFlag.LinksAccessibleByMouse)
         label.setOpenExternalLinks(False)
         label.linkActivated.connect(self._open_link)
+        label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft
+            | Qt.AlignmentFlag.AlignVCenter)
         return label
 
     def _clear_rich_content(self):
@@ -2829,6 +2963,7 @@ class MessageBubble(QFrame):
             self.setMaximumWidth(self._width_limit)
             self.sync_height()
             return
+        self.text_label.ensurePolished()
         metrics = self.text_label.fontMetrics()
         natural_width = max(
             (metrics.horizontalAdvance(line)
@@ -2851,6 +2986,9 @@ class MessageBubble(QFrame):
             1, min(comfortable, target_width))
         self.setMaximumWidth(self._width_limit)
         self.setMinimumWidth(target_width)
+        self.text_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft
+            | Qt.AlignmentFlag.AlignVCenter)
         self.sync_height()
 
     def fit_width(self, limit, comfortable_width=0):
@@ -2906,7 +3044,8 @@ class MessageBubble(QFrame):
                 self._content_host,
             )
             code_block.height_changed.connect(self.sync_height)
-            self._content_layout.addWidget(code_block)
+            self._content_layout.addWidget(
+                code_block, 0, Qt.AlignmentFlag.AlignLeft)
             self._extra_content_widgets.append(code_block)
             self.code_blocks.append(code_block)
         if first_label is not None:
@@ -4184,6 +4323,7 @@ class AIChatPage(QWidget):
     )
     _worker = _session_runtime_property("worker")
     _pending_chunks = _session_runtime_property("pending_chunks")
+    _stream_text = _session_runtime_property("stream_text")
     _pending_tool_calls = _session_runtime_property(
         "pending_tool_calls")
     _assistant_bubble = _session_runtime_property(
@@ -4200,6 +4340,8 @@ class AIChatPage(QWidget):
         "plan_question_action")
     _plan_question_session_id = _session_runtime_property(
         "plan_question_session_id")
+    _approval_card = _session_runtime_property("approval_card")
+    _approval_entry = _session_runtime_property("approval_entry")
     _active_agent_run_id = _session_runtime_property(
         "active_run_id")
     _active_agent_run_session_id = _session_runtime_property(
@@ -4226,6 +4368,10 @@ class AIChatPage(QWidget):
         "post_send_attachment_trace")
     _review_worker = _session_runtime_property("review_worker")
     _review_context = _session_runtime_property("review_context")
+    _final_answer_fallback_requested = _session_runtime_property(
+        "final_answer_fallback_requested")
+    _final_answer_fallback_active = _session_runtime_property(
+        "final_answer_fallback_active")
     _busy = _session_runtime_property("busy")
     _background_action = _session_runtime_property(
         "background_action")
@@ -4302,6 +4448,8 @@ class AIChatPage(QWidget):
         self._host_action_call_id = ""
         self._host_action_queue = []
         self._data_dir = os.path.abspath(data_dir)
+        self._default_workspace = ensure_default_agent_workspace(
+            self._data_dir)
         pet_config.configure(
             data_dir=os.path.join(self._data_dir, "desktop_pet"))
         self._settings = pet_config.load_config()
@@ -4333,6 +4481,7 @@ class AIChatPage(QWidget):
             "interaction_mode": INTERACTION_MODE_AGENT,
         }
         self._pending_chunks = ""
+        self._stream_text = ""
         self._pending_tool_calls = []
         self._pending_action_trace = None
         self._pending_action_text = ""
@@ -4346,6 +4495,8 @@ class AIChatPage(QWidget):
         self._active_agent_plan_item_id = None
         self._pause_requested = False
         self._paused_agent_run_id = None
+        self._final_answer_fallback_requested = False
+        self._final_answer_fallback_active = False
         self._timeline_dialog = None
         self._parallel_worker = None
         self._parallel_action = None
@@ -4458,7 +4609,7 @@ class AIChatPage(QWidget):
         self._session_folder = QLineEdit(self)
         self._session_folder.setObjectName("aiSessionFolderPath")
         self._session_folder.setReadOnly(True)
-        self._session_folder.setPlaceholderText("默认工作区")
+        self._session_folder.setPlaceholderText(self._default_workspace)
         self._session_folder.hide()
         self._session_folder_button = QPushButton("选择", self)
         self._session_folder_button.setObjectName("aiSessionFolderButton")
@@ -4601,13 +4752,6 @@ class AIChatPage(QWidget):
         bottom.addWidget(self._effort_button)
         self._effort_popup = EffortPopup(self)
         self._effort_popup.effort_changed.connect(self._set_effort)
-        self._pause_button = QPushButton("暂停任务")
-        self._pause_button.setObjectName("aiPauseButton")
-        self._pause_button.setToolTip(
-            "当前工具完成后保存检查点，可稍后继续")
-        self._pause_button.hide()
-        self._pause_button.clicked.connect(self.toggle_agent_pause)
-        bottom.addWidget(self._pause_button)
         self._stop_button = QPushButton("停止生成")
         self._stop_button.setObjectName("aiStopButton")
         self._stop_button.hide()
@@ -5483,6 +5627,9 @@ class AIChatPage(QWidget):
             scope = self._draft_session_settings["permission_scope"]
             mode = self._draft_session_settings["interaction_mode"]
             folder = self._draft_session_settings["project_folder"]
+        effective_folder = str(folder or "").strip()
+        if not effective_folder:
+            effective_folder = self._default_workspace
         self._updating_session_controls = True
         try:
             folder_icon = QIcon(_dsh_icon_pixmap("folder", 14))
@@ -5498,7 +5645,7 @@ class AIChatPage(QWidget):
             self._session_project.setToolTip(
                 "{}\n项目文件夹：{}".format(
                     self._session_project.currentText(),
-                    folder or "未选择",
+                    effective_folder,
                 )
             )
             mode_index = self._session_mode.findData(mode)
@@ -5507,7 +5654,7 @@ class AIChatPage(QWidget):
             self._session_permission.setCurrentIndex(max(0, scope_index))
             self._session_folder.setText(folder)
             self._session_folder.setCursorPosition(0)
-            self._session_folder.setToolTip(folder or "未选择项目文件夹")
+            self._session_folder.setToolTip(effective_folder)
         finally:
             self._updating_session_controls = False
         self._refresh_permission_chip_text()
@@ -5551,11 +5698,16 @@ class AIChatPage(QWidget):
             self._session_project.currentData() or "").strip()
         session_id = self._current_session_id
         if session_id:
+            changes = {"project_name": project_name}
+            if not project_name:
+                changes["project_folder"] = ""
             self._store.update_session_settings(
-                session_id, project_name=project_name)
+                session_id, **changes)
             self._project_name = project_name
             self._reload_sessions(session_id)
         else:
+            if not project_name:
+                self._draft_session_settings["project_folder"] = ""
             self._project_name = project_name
             self._reload_sessions()
         self._refresh_current_session_activity()
@@ -5727,6 +5879,7 @@ class AIChatPage(QWidget):
         self._assistant_bubble = None
         self._pending_action_trace = None
         self._plan_question_card = None
+        self._approval_card = None
         self._edit_summary_cards = []
         self._plan_question_summary_cards = []
         while self._message_layout.count():
@@ -5782,11 +5935,22 @@ class AIChatPage(QWidget):
                     and item.get("kind") == "agent_plan_question"
                 )
             ]
+            approval_summaries = [
+                dict(item)
+                for item in list(message.attachments or [])
+                if (
+                    isinstance(item, dict)
+                    and item.get("kind") == "agent_approval_summary"
+                )
+            ]
             plan_question_answer = any(
                 (
                     isinstance(item, dict)
                     and item.get("kind")
-                    == "agent_plan_question_answer"
+                    in {
+                        "agent_plan_question_answer",
+                        "agent_approval_summary",
+                    }
                 )
                 for item in list(message.attachments or [])
             )
@@ -5799,6 +5963,7 @@ class AIChatPage(QWidget):
                         "agent_edit_summary",
                         "agent_plan_question",
                         "agent_plan_question_answer",
+                        "agent_approval_summary",
                     }
                 )
             ]
@@ -5819,9 +5984,14 @@ class AIChatPage(QWidget):
                 self._append_edit_summary_card(summary)
             for summary in plan_question_summaries:
                 self._append_plan_question_summary(summary)
+            for summary in approval_summaries:
+                self._append_plan_question_summary(summary)
             if plan_question_answer:
                 continue
-            if not edit_summaries and not plan_question_summaries:
+            if (
+                    not edit_summaries
+                    and not plan_question_summaries
+                    and not approval_summaries):
                 self._append_bubble(message.role, message.content)
         self._message_layout.addStretch(1)
         self._restore_pending_action_trace()
@@ -5830,10 +6000,6 @@ class AIChatPage(QWidget):
 
     def _append_bubble(self, role, content):
         bubble = MessageBubble(role, content)
-        bubble.fit_width(
-            self._bubble_width_limit(),
-            self._comfortable_bubble_width(role),
-        )
         alignment = (
             Qt.AlignmentFlag.AlignRight
             if role == "user"
@@ -5855,6 +6021,15 @@ class AIChatPage(QWidget):
         else:
             self._message_layout.addWidget(
                 bubble, 0, alignment)
+        # Rich-text width depends on the page stylesheet. Install the bubble
+        # before measuring its natural width so it does not get sized with the
+        # application's default font and wrap the final glyph.
+        bubble.ensurePolished()
+        bubble.text_label.ensurePolished()
+        bubble.fit_width(
+            self._bubble_width_limit(),
+            self._comfortable_bubble_width(role),
+        )
         self._message_widgets.append(bubble)
         return bubble
 
@@ -5871,15 +6046,21 @@ class AIChatPage(QWidget):
 
     def _append_plan_question_summary(
             self, summary, *, pin_to_bottom=False):
-        question = str((summary or {}).get("question") or "")
+        summary = summary or {}
+        question = str(summary.get("question") or "")
         answer_text = str(
-            (summary or {}).get("answer_text") or "")
+            summary.get("answer_text") or "")
         answer_kind = str(
-            (summary or {}).get("answer_kind") or "option")
+            summary.get("answer_kind") or "option")
         card = PlanQuestionSummary(
             question,
             answer_text,
             answer_kind=answer_kind,
+            summary_title=str(
+                summary.get("summary_title")
+                or "已询问 1 个问题"),
+            summary_icon=str(
+                summary.get("summary_icon") or "?"),
         )
         card.setFixedWidth(min(760, self._bubble_width_limit()))
         if pin_to_bottom:
@@ -5957,6 +6138,9 @@ class AIChatPage(QWidget):
         return trace
 
     def _restore_pending_action_trace(self):
+        approval_card = self._restore_host_action_approval()
+        if approval_card is not None:
+            return approval_card
         action = self._pending_action
         if (
             action is None
@@ -5975,6 +6159,275 @@ class AIChatPage(QWidget):
         self._pending_action_trace = self._append_tool_trace(
             text, status)
         return self._pending_action_trace
+
+    @staticmethod
+    def _host_action_approval_question(action, browser_context=""):
+        description = str(action.description or "").strip()
+        context = str(browser_context or "").strip()
+        if len(context) > 1200:
+            context = context[:1200].rstrip() + "…"
+        lines = [
+            "允许安小护执行“{}”吗？".format(action.title),
+        ]
+        if description:
+            lines.append(description)
+        if context:
+            lines.append("操作上下文：{}".format(context))
+        return "\n\n".join(lines)
+
+    @staticmethod
+    def _host_action_approval_options():
+        return [
+            {
+                "label": "允许执行",
+                "description": "本次仅批准这一个工具动作。",
+            },
+            {
+                "label": "拒绝",
+                "description": "不执行该动作，并告知模型继续处理。",
+            },
+        ]
+
+    @staticmethod
+    def _host_action_approval_message(action, answer_text):
+        return "权限确认：{}。用户选择：{}。".format(
+            action.title, answer_text)
+
+    def _remove_approval_card(self):
+        card = self._approval_card
+        if card is None:
+            return
+        try:
+            self._release_chat_widget_pin(card)
+            self._message_layout.removeWidget(card)
+            card.hide()
+            card.setParent(None)
+            card.deleteLater()
+        except RuntimeError:
+            pass
+        self._approval_card = None
+
+    def _restore_host_action_approval(self):
+        entry = self._approval_entry
+        if entry is None:
+            return None
+        session_id = str(
+            self._current_session_id or "")
+        action = entry.get("action")
+        if (
+            str(entry.get("session_id") or "") != session_id
+            or self._host_action_session_id != session_id
+            or action is None
+            or self._agent.current_action is not action
+        ):
+            return None
+        return self._present_host_action_approval(entry)
+
+    def _present_host_action_approval(self, entry):
+        session_id = str(
+            self._current_session_id or "")
+        action = entry.get("action") if entry else None
+        if (
+            action is None
+            or str(entry.get("session_id") or "") != session_id
+            or self._host_action_session_id != session_id
+            or self._agent.current_action is not action
+        ):
+            return None
+        browser_context = str(
+            entry.get("browser_context") or "")
+        question = self._host_action_approval_question(
+            action, browser_context)
+        self._remove_approval_card()
+        self._discard_host_action_trace(entry)
+        card = PlanQuestionCard(
+            question,
+            self._host_action_approval_options(),
+            allow_custom=False,
+            allow_skip=False,
+        )
+        card.setAccessibleName("确认安小护操作")
+        card.answer_submitted.connect(
+            lambda answer, current=entry:
+            self._on_host_action_approval_answered(
+                current, answer))
+        card.setFixedWidth(min(760, self._bubble_width_limit()))
+        self._pin_chat_widget_to_bottom(card)
+        self._approval_card = card
+        self._approval_entry = entry
+        self._save_agent_checkpoint()
+        if self._active_agent_run_id:
+            self._store.add_agent_event(
+                self._active_agent_run_id,
+                "host_action_approval_requested",
+                "工具需要当前会话确认。",
+                step_id=self._active_agent_step_id,
+                payload={
+                    "tool": action.name,
+                    "title": action.title,
+                },
+            )
+        self._set_busy(True)
+        self._scroll_to_bottom(force=True)
+        return card
+
+    def _discard_host_action_trace(self, entry):
+        trace = entry.get("trace") if entry else None
+        if entry is not None:
+            entry["trace"] = None
+        if trace is None:
+            return
+        try:
+            self._message_layout.removeWidget(trace)
+            trace.hide()
+            trace.setParent(None)
+            trace.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _finalize_host_action_approval_ui(
+            self, entry, action, answer_text):
+        question = self._host_action_approval_question(
+            action,
+            str(entry.get("browser_context") or "")
+            if entry else "",
+        )
+        payload = {
+            "kind": "agent_approval_summary",
+            "question": question,
+            "answer_text": answer_text,
+            "answer_kind": "approval",
+            "summary_title": "已确认 1 项权限",
+            "summary_icon": "!",
+        }
+        self._remove_approval_card()
+        self._discard_host_action_trace(entry)
+        self._append_plan_question_summary(payload)
+        self._approval_entry = None
+        if self._current_session_id:
+            self._store.add_message(
+                self._current_session_id,
+                "assistant",
+                self._host_action_approval_message(
+                    action, answer_text),
+                attachments=[payload],
+            )
+            self._reload_sessions(self._current_session_id)
+        self._scroll_to_bottom()
+
+    def _on_host_action_approval_answered(self, entry, answer):
+        action = entry.get("action") if entry else None
+        if (
+            self._closing
+            or entry is None
+            or action is None
+            or self._approval_entry is not entry
+            or self._agent.current_action is not action
+            or self._host_action_session_id
+            != str(self._current_session_id or "")
+        ):
+            return
+        if not isinstance(answer, dict) or answer.get("kind") != "option":
+            return
+        try:
+            option_index = int(answer.get("index"))
+        except (TypeError, ValueError):
+            return
+        if option_index not in {1, 2}:
+            return
+        approved = option_index == 1
+        answer_text = "允许执行" if approved else "拒绝执行"
+        browser_context = str(
+            entry.get("browser_context") or "")
+        self._record_agent_approval(
+            action.title,
+            (
+                AgentApprovalStatus.APPROVED
+                if approved else AgentApprovalStatus.DENIED
+            ),
+            details={
+                "description": action.description,
+                "browser_context": browser_context,
+            },
+        )
+        if self._active_agent_run_id:
+            self._store.add_agent_event(
+                self._active_agent_run_id,
+                "host_action_approval_answered",
+                (
+                    "用户允许执行工具。"
+                    if approved else "用户拒绝执行工具。"
+                ),
+                step_id=self._active_agent_step_id,
+                payload={
+                    "tool": action.name,
+                    "approved": approved,
+                },
+            )
+        self._finalize_host_action_approval_ui(
+            entry, action, answer_text)
+        if approved:
+            trace = self._append_tool_trace(
+                self._tool_running_text(action))
+            entry["trace"] = trace
+            self._execute_host_action(entry, trace)
+            return
+        self._host_action_session_id = None
+        self._host_action_call_id = ""
+        self._finish_tool_preflight_failure(
+            action,
+            "用户未授权执行该操作。",
+            step_status=AgentStepStatus.CANCELLED,
+        )
+        self._start_next_host_action()
+
+    def _cancel_waiting_host_action_approval(self, action):
+        entry = self._approval_entry
+        if (
+            entry is None
+            or action is None
+            or entry.get("action") is not action
+        ):
+            return False
+        message = "用户停止了等待确认的工具操作。"
+        self._record_agent_approval(
+            action.title,
+            AgentApprovalStatus.CANCELLED,
+            details={
+                "description": action.description,
+                "browser_context": str(
+                    entry.get("browser_context") or ""),
+            },
+        )
+        if self._active_agent_run_id:
+            self._store.add_agent_event(
+                self._active_agent_run_id,
+                "host_action_approval_cancelled",
+                message,
+                step_id=self._active_agent_step_id,
+                payload={"tool": action.name},
+            )
+        self._finalize_host_action_approval_ui(
+            entry, action, "已取消")
+        self._host_action_session_id = None
+        self._host_action_call_id = ""
+        self._finish_agent_step(
+            AgentStepStatus.CANCELLED,
+            message,
+            {"cancelled": True, "approval_waiting": True},
+        )
+        decision = self._agent.finish_action(
+            action,
+            AgentActionResult(
+                False,
+                message,
+                {"cancelled": True, "approval_waiting": True},
+                cancelled=True,
+            ),
+            record_result=False,
+        )
+        self._dispatch_agent_decision(decision)
+        return True
 
     def _present_plan_question(self, action):
         if (
@@ -6129,7 +6582,7 @@ class AIChatPage(QWidget):
             card.hide()
             card.deleteLater()
             self._append_plan_question_summary(
-                plan_question_payload, pin_to_bottom=True)
+                plan_question_payload)
         self._plan_question_action = None
         self._plan_question_session_id = ""
         self._plan_question_card = None
@@ -6188,6 +6641,12 @@ class AIChatPage(QWidget):
         if self._plan_question_card is not None:
             self._plan_question_card.setFixedWidth(
                 min(760, width))
+        if self._approval_card is not None:
+            try:
+                self._approval_card.setFixedWidth(
+                    min(760, width))
+            except RuntimeError:
+                pass
         for card in list(self._edit_summary_cards):
             try:
                 card.setFixedWidth(min(760, width))
@@ -6225,9 +6684,10 @@ class AIChatPage(QWidget):
     def new_session(self):
         self._save_composer_draft()
         selected = self._effective_session_settings()
+        selected_folder = self._selected_project_folder_setting()
         session = self._store.create_session(
             project_name=self._project_name,
-            project_folder=selected["ai_agent_workspace"],
+            project_folder=selected_folder,
             permission_scope=selected["ai_agent_permission_scope"],
             interaction_mode=selected["ai_agent_interaction_mode"],
         )
@@ -6367,6 +6827,9 @@ class AIChatPage(QWidget):
                     defaults["permission_scope"])
                 mode = normalize_interaction_mode(
                     defaults["interaction_mode"])
+        project_folder = str(project_folder or "").strip()
+        if not project_folder:
+            project_folder = self._default_workspace
         settings["ai_agent_project_name"] = project_name
         settings["ai_agent_workspace"] = project_folder
         settings["ai_agent_permission_scope"] = scope
@@ -6417,14 +6880,28 @@ class AIChatPage(QWidget):
             if session is not None:
                 return session
         selected = self._effective_session_settings()
+        selected_folder = self._selected_project_folder_setting()
         session = self._store.create_session(
             project_name=self._project_name,
-            project_folder=selected["ai_agent_workspace"],
+            project_folder=selected_folder,
             permission_scope=selected["ai_agent_permission_scope"],
             interaction_mode=selected["ai_agent_interaction_mode"],
         )
         self._current_session_id = session.id
         return session
+
+    def _selected_project_folder_setting(self):
+        """返回显式保存的项目文件夹，空值代表使用默认工作区。"""
+
+        session = (
+            self._store.session(self._current_session_id)
+            if self._current_session_id else None)
+        if session is not None:
+            return session.project_folder
+        if hasattr(self, "_session_folder"):
+            return self._session_folder.text().strip()
+        return str(
+            self._draft_session_settings.get("project_folder") or "").strip()
 
     def send_message(self):
         text = self._input.toPlainText().strip()
@@ -6821,6 +7298,7 @@ class AIChatPage(QWidget):
             self._run_in_session_runtime(
                 sid, self._on_worker_finished_for, item))
         self._pending_tool_calls = []
+        self._stream_text = ""
         worker.start()
 
     def _set_busy(self, busy, background_action=False):
@@ -6869,27 +7347,7 @@ class AIChatPage(QWidget):
         self._header_timeline.setEnabled(
             bool(self._current_session_id))
         run_id = self._active_agent_run_id
-        run_here = bool(
-            run_id
-            and self._active_agent_run_session_id
-            == self._current_session_id
-        )
         if run_id and self._busy:
-            visible = run_here
-            can_pause = (
-                visible
-                and not self._pause_requested
-                and not self._cancel_pending_action
-                and self._worker is None
-                and self._review_worker is None
-                and self._post_send_attachment_worker is None
-                and self._plan_question_action is None
-            )
-            self._pause_button.setText(
-                "正在暂停…"
-                if self._pause_requested else "暂停任务")
-            self._pause_button.setEnabled(can_pause)
-            self._pause_button.setVisible(visible)
             return
         paused = (
             self._store.latest_resumable_agent_run(
@@ -6897,14 +7355,6 @@ class AIChatPage(QWidget):
             if self._current_session_id else None
         )
         self._paused_agent_run_id = paused.id if paused else None
-        if paused is not None and not self._busy:
-            self._pause_button.setText("继续任务")
-            self._pause_button.setEnabled(True)
-            self._pause_button.setToolTip(
-                "恢复最近暂停或中断的安小护任务")
-            self._pause_button.show()
-            return
-        self._pause_button.hide()
 
     def _agent_task_is_suspended(self):
         return bool(
@@ -7371,6 +7821,20 @@ class AIChatPage(QWidget):
                 "done",
             )
             self._finish_active_agent_run(AgentRunStatus.COMPLETED)
+            return
+        if self._final_answer_fallback_active:
+            self._set_semantic_review_trace(
+                context,
+                "结果核验：{}".format(verification.summary),
+                "error",
+            )
+            self._pause_active_agent_run(
+                notice=(
+                    "最终答复已返回，但独立复核未通过；"
+                    "任务已暂停，可恢复后继续。"
+                ),
+                event_kind="final_answer_review_paused",
+            )
             return
         if self._request_semantic_review_repair(
                 run, review, verification, context):
@@ -8082,6 +8546,8 @@ class AIChatPage(QWidget):
             self._active_agent_run_session_id = None
             self._active_agent_step_id = None
             self._active_agent_plan_item_id = None
+            self._final_answer_fallback_requested = False
+            self._final_answer_fallback_active = False
 
     def _finish_active_agent_run(self, status, error=""):
         self._finish_agent_run(
@@ -8335,6 +8801,8 @@ class AIChatPage(QWidget):
         self._active_agent_step_id = None
         self._active_agent_plan_item_id = None
         self._pause_requested = False
+        self._final_answer_fallback_requested = False
+        self._final_answer_fallback_active = False
         run = self._store.agent_run(run_id)
         run_here = bool(
             run is not None
@@ -8427,11 +8895,44 @@ class AIChatPage(QWidget):
                 event_kind="budget_paused",
             )
         elif decision.directive == AgentDirective.BUDGET_LIMIT:
-            if not self._pause_active_agent_run(
-                notice=decision.notice,
-                event_kind="budget_paused",
+            budget = self._agent.budget
+            if (
+                budget.consecutive_failures
+                >= budget.consecutive_failure_limit
             ):
+                if self._active_run_is_visible():
+                    self._append_tool_trace(decision.notice, "error")
+                self._finish_active_agent_run(
+                    AgentRunStatus.FAILED,
+                    error=decision.notice,
+                )
                 self._set_busy(False)
+                return
+            extended, budget_error = self._agent.extend_budget(
+                automatic=True)
+            if not extended:
+                if self._active_run_is_visible():
+                    self._append_tool_trace(budget_error, "error")
+                self._finish_active_agent_run(
+                    AgentRunStatus.FAILED,
+                    error=budget_error,
+                )
+                self._set_busy(False)
+                return
+            if self._active_agent_run_id:
+                self._store.add_agent_event(
+                    self._active_agent_run_id,
+                    "budget_auto_extended",
+                    "{}。宿主已自动扩展预算，继续执行。".format(
+                        decision.notice.rstrip("。")),
+                    step_id=self._active_agent_step_id,
+                )
+            self._save_agent_checkpoint()
+            if self._active_run_is_visible():
+                self._update_model_status(
+                    "预算已自动扩展，继续处理")
+            self._schedule_agent_callback(
+                self._run_next_tool_action)
         elif decision.directive == AgentDirective.BUDGET_EXHAUSTED:
             if self._active_run_is_visible():
                 self._append_tool_trace(decision.notice, "error")
@@ -8773,8 +9274,9 @@ class AIChatPage(QWidget):
         bubble = self._append_bubble("assistant", "")
         self._assistant_bubble = bubble
         bubble.set_streaming(True)
-        if self._pending_chunks:
-            bubble.append_content(self._pending_chunks)
+        stream_text = self._stream_text or self._pending_chunks
+        if stream_text:
+            bubble.set_content(stream_text)
             # The pending suffix has now been rendered. Keeping it here
             # would append the same prefix again on the next stream flush.
             self._pending_chunks = ""
@@ -8784,7 +9286,11 @@ class AIChatPage(QWidget):
     def _on_chunk(self, text):
         if self._closing:
             return
-        self._pending_chunks += str(text or "")
+        chunk = str(text or "")
+        self._stream_text += chunk
+        self._pending_chunks += chunk
+        if not chunk:
+            return
         if (
             self._active_run_is_visible()
             and not self._stream_timer.isActive()
@@ -8833,6 +9339,16 @@ class AIChatPage(QWidget):
         self._stream_timer.stop()
         self._flush_stream_chunks()
         self._pending_chunks = ""
+        self._stream_text = ""
+        if (
+            self._final_answer_fallback_active
+            and not str(text or "").strip()
+            and not self._pending_tool_calls
+        ):
+            detail = "兼容恢复仍未返回文本内容或工具调用。"
+            self._pending_tool_calls = []
+            self._handle_empty_final_answer_failure(detail)
+            return
         if run_here and self._assistant_bubble is not None:
             self._assistant_bubble.set_content(text)
             self._assistant_bubble.set_streaming(False)
@@ -8862,51 +9378,51 @@ class AIChatPage(QWidget):
             self._invalidate_agent_callbacks()
             self._schedule_agent_callback(
                 lambda: self._handle_tool_calls(calls))
-        else:
-            if text and self._active_agent_run_id:
-                self._store.add_agent_event(
-                    self._active_agent_run_id,
-                    "model_completed",
-                    text[:2000],
-                )
-            if text:
-                self._agent.append_assistant_text(text)
-            verification = self._verify_active_agent_run(notify=False)
-            verification_status = (
-                getattr(verification.status, "value", verification.status)
-                if verification is not None else ""
+            return
+        if text and self._active_agent_run_id:
+            self._store.add_agent_event(
+                self._active_agent_run_id,
+                "model_completed",
+                text[:2000],
             )
-            if verification_status in {
-                AgentVerificationStatus.FAILED.value,
-                AgentVerificationStatus.INCOMPLETE.value,
-            }:
-                if self._request_completion_repair(verification):
-                    return
-                if verification is not None:
-                    run = self._store.agent_run(
-                        self._active_agent_run_id)
-                    if run is not None:
-                        self._notify_agent_verification(
-                            run, verification)
-                self._finish_active_agent_run(
-                    AgentRunStatus.FAILED,
-                    error=verification.summary,
-                )
-            else:
-                if (
-                    verification is not None
-                    and self._begin_semantic_review(
-                        verification, text)
-                ):
-                    return
-                if verification is not None:
-                    run = self._store.agent_run(
-                        self._active_agent_run_id)
-                    if run is not None:
-                        self._notify_agent_verification(
-                            run, verification)
-                self._finish_active_agent_run(
-                    AgentRunStatus.COMPLETED)
+        if text:
+            self._agent.append_assistant_text(text)
+        verification = self._verify_active_agent_run(notify=False)
+        verification_status = (
+            getattr(verification.status, "value", verification.status)
+            if verification is not None else ""
+        )
+        if verification_status in {
+            AgentVerificationStatus.FAILED.value,
+            AgentVerificationStatus.INCOMPLETE.value,
+        }:
+            if self._request_completion_repair(verification):
+                return
+            if verification is not None:
+                run = self._store.agent_run(
+                    self._active_agent_run_id)
+                if run is not None:
+                    self._notify_agent_verification(
+                        run, verification)
+            self._finish_active_agent_run(
+                AgentRunStatus.FAILED,
+                error=verification.summary,
+            )
+        else:
+            if (
+                verification is not None
+                and self._begin_semantic_review(
+                    verification, text)
+            ):
+                return
+            if verification is not None:
+                run = self._store.agent_run(
+                    self._active_agent_run_id)
+                if run is not None:
+                    self._notify_agent_verification(
+                        run, verification)
+            self._finish_active_agent_run(
+                AgentRunStatus.COMPLETED)
 
     def _on_cancelled(self, partial):
         if self._closing:
@@ -8923,6 +9439,7 @@ class AIChatPage(QWidget):
         self._stream_timer.stop()
         self._flush_stream_chunks()
         self._pending_chunks = ""
+        self._stream_text = ""
         partial = str(partial or "")
         if run_here and self._assistant_bubble is not None:
             self._assistant_bubble.set_content(
@@ -8957,24 +9474,27 @@ class AIChatPage(QWidget):
         self._stream_timer.stop()
         self._flush_stream_chunks()
         self._pending_chunks = ""
+        self._stream_text = ""
         message_text = str(message or "模型请求失败。")
-        if (
-            message_text.startswith("模型没有返回文本内容")
-            and self._recover_agent_protocol_failure(
-                "empty_model_response",
-                message_text,
-            )
-        ):
+        if message_text.startswith("模型没有返回文本内容"):
+            if self._recover_agent_protocol_failure(
+                    "empty_model_response", message_text):
+                if (
+                    self._active_run_is_visible()
+                    and
+                    self._assistant_bubble is not None
+                    and not self._assistant_bubble.content.strip()
+                ):
+                    self._assistant_bubble.hide()
+                if self._active_run_is_visible():
+                    self._scroll_to_bottom(force=True)
+                return
             if (
-                self._active_run_is_visible()
-                and
-                self._assistant_bubble is not None
-                and not self._assistant_bubble.content.strip()
+                self._final_answer_fallback_active
+                or self._final_answer_fallback_requested
             ):
-                self._assistant_bubble.hide()
-            if self._active_run_is_visible():
-                self._scroll_to_bottom(force=True)
-            return
+                self._handle_empty_final_answer_failure(message_text)
+                return
         error = "请求失败：{}".format(message_text)
         if run_here and self._assistant_bubble is not None:
             partial = self._assistant_bubble.content.strip()
@@ -8997,6 +9517,37 @@ class AIChatPage(QWidget):
             AgentRunStatus.FAILED,
             error=message_text,
         )
+
+    def _handle_empty_final_answer_failure(self, detail):
+        """把兼容恢复仍为空转为可恢复暂停，不展示原始流错误。"""
+
+        run_id = self._active_agent_run_id
+        if not run_id:
+            return False
+        if self._active_run_is_visible() and self._assistant_bubble is not None:
+            if not self._assistant_bubble.content.strip():
+                self._assistant_bubble.hide()
+            self._assistant_bubble = None
+        self._pending_tool_calls = []
+        self._stream_text = ""
+        self._store.add_agent_event(
+            run_id,
+            "agent_final_answer_failed",
+            _EMPTY_MODEL_EXHAUSTED_MESSAGE,
+            payload={"detail": str(detail or "")[:800]},
+        )
+        self._final_answer_fallback_requested = False
+        self._final_answer_fallback_active = False
+        if self._pause_active_agent_run(
+                notice=_EMPTY_MODEL_EXHAUSTED_MESSAGE,
+                event_kind="final_answer_empty_paused"):
+            return True
+        self._finish_active_agent_run(
+            AgentRunStatus.FAILED,
+            error=_EMPTY_MODEL_EXHAUSTED_MESSAGE,
+        )
+        self._set_busy(False)
+        return True
 
     @staticmethod
     def _protocol_tool_names(calls):
@@ -9033,18 +9584,61 @@ class AIChatPage(QWidget):
             1 for event in events
             if event.kind == "agent_protocol_recovery"
         )
-        if attempts >= _MAX_AGENT_PROTOCOL_RECOVERIES:
+        empty_attempts = sum(
+            1 for event in events
+            if (
+                event.kind == "agent_protocol_recovery"
+                and isinstance(event.payload, dict)
+                and event.payload.get("kind") == "empty_model_response"
+            )
+        )
+        final_empty_attempts = sum(
+            1 for event in events
+            if event.kind == "agent_final_answer_fallback"
+        )
+        if kind == "empty_model_response" and final_empty_attempts:
+            return False
+        if (
+            kind == "empty_model_response"
+            and self._final_answer_fallback_requested
+        ):
+            return False
+        is_final_fallback = bool(
+            kind == "empty_model_response"
+            and (
+                empty_attempts >= 1
+                or attempts >= _MAX_AGENT_PROTOCOL_RECOVERIES
+            )
+        )
+        if (
+            not is_final_fallback
+            and attempts >= _MAX_AGENT_PROTOCOL_RECOVERIES
+        ):
             return False
 
         detail = str(detail or "").strip()[:800]
         tool_names = self._protocol_tool_names(calls)
+        attempt = attempts + 1
         if kind == "empty_model_response":
-            instruction = (
-                "宿主检测到你上一轮没有返回任何文本或工具调用，"
-                "SSE 流已经结束。此前成功执行的工具结果均已保留。"
-                "请基于现有证据继续完成任务；信息足够时直接给出最终答复，"
-                "仍需操作时返回合法的工具调用。不要重复已经成功的操作。"
-            )
+            self._final_answer_fallback_requested = True
+            if is_final_fallback:
+                instruction = (
+                    "宿主再次检测到你没有返回任何文本或工具调用。"
+                    "本轮是最后的兼容重试：宿主将关闭扩展推理，"
+                    "但保留全部工具。请基于已有对话与工具证据继续任务；"
+                    "需要操作时正常返回工具调用，否则给出最终答复。"
+                    "不要输出空内容；"
+                    "如果证据不足，请明确说明缺少什么以及建议的下一步。"
+                )
+            else:
+                instruction = (
+                    "宿主检测到你上一轮没有返回任何文本或工具调用，"
+                    "SSE 流已经结束。此前成功执行的工具结果均已保留，"
+                    "本轮将关闭扩展推理但保留全部工具。"
+                    "请基于现有证据继续完成任务；需要操作时返回合法的"
+                    "工具调用，信息足够时直接给出最终答复。"
+                    "不要重复已经成功的操作，也不要输出空内容。"
+                )
         else:
             instruction = (
                 "宿主无法解析你上一轮请求的工具调用：{}。"
@@ -9064,12 +9658,21 @@ class AIChatPage(QWidget):
         history = list(self._agent_history)
         history.append({"role": "user", "content": instruction})
         self._agent_history = history
-        attempt = attempts + 1
+        event_kind = (
+            "agent_final_answer_fallback"
+            if is_final_fallback else "agent_protocol_recovery"
+        )
         self._store.add_agent_event(
             run_id,
-            "agent_protocol_recovery",
-            "模型协议输出异常，正在自动恢复（{}/{}）。".format(
-                attempt, _MAX_AGENT_PROTOCOL_RECOVERIES),
+            event_kind,
+            (
+                "模型连续返回空内容，正在关闭扩展推理并保留工具，"
+                "进行最后一次兼容重试。"
+                if is_final_fallback
+                else "模型返回空内容，正在关闭扩展推理并保留工具后"
+                "自动恢复（{}/{}）。".format(
+                    attempt, _MAX_AGENT_PROTOCOL_RECOVERIES)
+            ),
             payload={
                 "kind": str(kind or ""),
                 "detail": detail,
@@ -9079,9 +9682,13 @@ class AIChatPage(QWidget):
         )
         self._save_agent_checkpoint()
         if session_id == self._current_session_id:
-            self._update_model_status(
-                "正在自动修复模型输出 {}/{}".format(
-                    attempt, _MAX_AGENT_PROTOCOL_RECOVERIES))
+            if is_final_fallback:
+                self._update_model_status(
+                    "正在兼容重试（已关闭推理，工具可用）")
+            else:
+                self._update_model_status(
+                    "正在自动修复模型输出（已关闭推理）{}/{}".format(
+                        attempt, _MAX_AGENT_PROTOCOL_RECOVERIES))
         self._invalidate_agent_callbacks()
         self._schedule_agent_callback(
             self._continue_agent_browser, 0)
@@ -9346,9 +9953,13 @@ class AIChatPage(QWidget):
             action,
             trace,
             browser_context=browser_context,
+            permission_scope=session_settings[
+                "ai_agent_permission_scope"],
         )
 
-    def _queue_host_action(self, action, trace, *, browser_context=""):
+    def _queue_host_action(
+            self, action, trace, *, browser_context="",
+            permission_scope=PERMISSION_SCOPE_WORKSPACE):
         """把共享宿主工具排入单一执行通道，并保留会话归属。"""
 
         session_id = (
@@ -9362,6 +9973,12 @@ class AIChatPage(QWidget):
             "action": action,
             "trace": trace,
             "browser_context": str(browser_context or ""),
+            "permission_scope": str(
+                permission_scope or PERMISSION_SCOPE_WORKSPACE),
+            "approval_required": (
+                bool(action.requires_confirmation)
+                and permission_scope != PERMISSION_SCOPE_FULL
+            ),
             "approval_wait_recorded": False,
         })
         self._save_agent_checkpoint()
@@ -9387,7 +10004,8 @@ class AIChatPage(QWidget):
                 or runtime.agent.current_action is not action
             ):
                 continue
-            requires_confirmation = bool(action.requires_confirmation)
+            requires_confirmation = bool(
+                entry.get("approval_required"))
             if (
                 requires_confirmation
                 and session_id != visible_session_id
@@ -9417,80 +10035,51 @@ class AIChatPage(QWidget):
         trace = entry.get("trace")
         browser_context = str(entry.get("browser_context") or "")
         visible_session_id = str(self._current_session_id or "")
-        if (
-            trace is None
-            and session_id == visible_session_id
-        ):
-            trace = self._append_tool_trace(
-                "等待确认：{}".format(action.title)
-                if action.requires_confirmation else
-                self._tool_running_text(action)
-            )
-            entry["trace"] = trace
-
-        def activate():
-            confirmation_required = bool(action.requires_confirmation)
-            approved = True
-            if confirmation_required:
-                if trace is not None:
-                    trace.set_text(
-                        "等待确认：{}".format(action.title), "running")
-                approved = ask_yes_no(
-                    self,
-                    "确认安小护操作",
-                    "安小护准备执行：{}\n\n{}\n\n是否允许？".format(
-                        action.title, action.description),
-                    confirm_text="允许执行",
-                )
-            if not approved:
-                if confirmation_required:
-                    self._record_agent_approval(
-                        action.title,
-                        AgentApprovalStatus.DENIED,
-                        details={
-                            "description": action.description,
-                            "browser_context": browser_context,
-                        },
-                    )
-                if trace is not None:
-                    trace.set_text(
-                        "已取消操作：{}。".format(action.title), "error")
-                self._host_action_session_id = None
-                self._host_action_call_id = ""
-                self._finish_tool_preflight_failure(
-                    action,
-                    "用户未授权执行该操作。",
-                    step_status=AgentStepStatus.CANCELLED,
-                )
-                self._start_next_host_action()
-                return
-            if confirmation_required:
-                self._record_agent_approval(
-                    action.title,
-                    AgentApprovalStatus.APPROVED,
-                    details={
-                        "description": action.description,
-                        "browser_context": browser_context,
-                    },
-                )
-            self._pending_action_trace = trace
-            self._pending_action_session_id = session_id
-            self._pending_action_text = self._tool_running_text(action)
-            self._pending_action_status = "running"
-            if trace is not None:
-                trace.set_text(
-                    self._tool_running_text(action), "running")
-            self._cancel_pending_action = False
-            self._set_busy(
-                True,
-                background_action=action.name == "browser_download",
-            )
-            self.action_requested.emit(
-                action.name, dict(action.arguments))
-
         self._host_action_session_id = session_id
         self._host_action_call_id = str(action.call_id or "")
-        self._run_in_session_runtime(session_id, activate)
+        self._run_in_session_runtime(
+            session_id,
+            self._activate_host_action_in_runtime,
+            entry,
+            trace,
+            browser_context,
+            visible_session_id,
+        )
+
+    def _activate_host_action_in_runtime(
+            self, entry, trace, browser_context, visible_session_id):
+        session_id = str(entry["session_id"])
+        action = entry["action"]
+        if entry.get("approval_required"):
+            if (
+                session_id == visible_session_id
+                and str(self._current_session_id or "") == session_id
+            ):
+                self._present_host_action_approval(entry)
+            return
+        if trace is None and session_id == visible_session_id:
+            trace = self._append_tool_trace(
+                self._tool_running_text(action))
+            entry["trace"] = trace
+        self._execute_host_action(entry, trace)
+
+    def _execute_host_action(self, entry, trace=None):
+        session_id = str(entry["session_id"])
+        action = entry["action"]
+        self._pending_action_trace = trace
+        self._pending_action_session_id = session_id
+        self._pending_action_text = self._tool_running_text(action)
+        self._pending_action_status = "running"
+        if trace is not None:
+            trace.set_text(
+                self._tool_running_text(action), "running")
+        self._cancel_pending_action = False
+        self._set_busy(
+            True,
+            background_action=action.name == "browser_download",
+        )
+        self.action_requested.emit(
+            action.name, dict(action.arguments))
 
     def _cancel_queued_host_action(
             self, session_id, action):
@@ -9808,12 +10397,26 @@ class AIChatPage(QWidget):
             )
             self._set_busy(False)
             return
+        reasoning_fallback = bool(
+            self._final_answer_fallback_requested
+            or self._final_answer_fallback_active
+        )
+        if reasoning_fallback:
+            config = replace(
+                config,
+                reasoning_effort="",
+                reasoning_enabled=False,
+            )
         self._save_agent_checkpoint()
         if self._active_agent_run_id:
             self._store.add_agent_event(
                 self._active_agent_run_id,
                 "model_continued",
-                "工具结果已返回，继续请求模型。",
+                (
+                    "正以降级配置继续任务：扩展推理关闭，工具保持可用。"
+                    if reasoning_fallback
+                    else "工具结果已返回，继续请求模型。"
+                ),
             )
         if self._active_run_is_visible():
             self._assistant_bubble = self._append_bubble(
@@ -9821,10 +10424,21 @@ class AIChatPage(QWidget):
             self._assistant_bubble.set_streaming(True)
             self._ensure_trailing_stretch()
             self._scroll_to_bottom()
-            self._update_model_status("工具执行完成，继续处理")
+            self._update_model_status(
+                "正在兼容处理（已关闭推理，工具可用）"
+                if reasoning_fallback
+                else "工具执行完成，继续处理")
         self._set_busy(True)
         materials = self._prepare_chat_request_materials(
             config, self._agent.session_id)
+        if reasoning_fallback:
+            materials["system_prompt"] += (
+                "\n\n【兼容恢复】宿主已关闭扩展推理，但工具调用仍可用。"
+                "请基于已有对话和工具证据继续任务：需要操作时正常返回"
+                "工具调用，信息足够时给出最终答复。不要输出空内容。"
+            )
+            self._final_answer_fallback_requested = False
+            self._final_answer_fallback_active = True
         budget_decision = self._agent.record_model_request(
             self._agent_history,
             overhead_tokens=self._request_materials_tokens(materials),
@@ -9897,6 +10511,19 @@ class AIChatPage(QWidget):
             self._refresh_agent_controls()
             return
         pending_action = self._pending_action
+        if (
+            pending_action is not None
+            and self._approval_entry is not None
+            and self._approval_card is not None
+            and self._approval_entry.get("action")
+            is pending_action
+        ):
+            self._cancel_waiting_host_action_approval(
+                pending_action)
+            self._stop_button.setEnabled(False)
+            self._stop_button.setText("正在停止…")
+            self._refresh_agent_controls()
+            return
         if (
             pending_action is not None
             and pending_action.name == "ask_user_question"
@@ -10029,6 +10656,7 @@ class AIChatPage(QWidget):
             )
         runtime.stream_timer.stop()
         runtime.pending_chunks = ""
+        runtime.stream_text = ""
         runtime.pending_tool_calls = []
         runtime.pause_requested = False
         runtime.paused_run_id = None
@@ -10151,6 +10779,7 @@ class AIChatPage(QWidget):
             subagent_worker.deleteLater()
         self._stream_timer.stop()
         self._pending_chunks = ""
+        self._stream_text = ""
         self._pending_tool_calls = []
         self._pending_action_trace = None
         self._pending_action_text = ""
