@@ -119,6 +119,44 @@ class LiveFileToolTests(unittest.TestCase):
             tool.deleteLater()
             APP.processEvents()
 
+    def test_single_layout_does_not_show_window_selection_state(self):
+        tool = LiveFileTool()
+        try:
+            tool.resize(900, 600)
+            tool.show()
+            APP.processEvents()
+            self.assertFalse(tool.panes[0].property("active"))
+            self.assertTrue(tool.active_label.isHidden())
+
+            editor = tool.panes[0]._editor
+            QTest.mouseClick(
+                editor.viewport(),
+                Qt.MouseButton.LeftButton,
+                pos=editor.viewport().rect().center(),
+            )
+            APP.processEvents()
+            self.assertTrue(editor.hasFocus())
+            focus_border = editor.grab().toImage().pixelColor(
+                0, editor.height() // 2)
+            self.assertNotEqual(focus_border.name().upper(), "#0078D4")
+            self.assertFalse(tool.panes[0].property("active"))
+
+            tool.set_layout("dual")
+            tool.set_active(1)
+            self.assertFalse(tool.panes[0].property("active"))
+            self.assertTrue(tool.panes[1].property("active"))
+            self.assertFalse(tool.active_label.isHidden())
+
+            tool.set_layout("single")
+            self.assertEqual(tool._active_index, 0)
+            self.assertTrue(all(
+                not pane.property("active") for pane in tool.panes))
+            self.assertTrue(tool.active_label.isHidden())
+        finally:
+            tool.cleanup()
+            tool.deleteLater()
+            APP.processEvents()
+
     def test_all_layouts_use_compact_editor_and_follow_latest_line(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "dense.log"

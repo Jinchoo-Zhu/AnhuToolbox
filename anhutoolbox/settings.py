@@ -17,6 +17,9 @@ DEFAULTS = {
     "window": {
         "close_behavior": "tray",
     },
+    "remote": {
+        "terminal_background": "",
+    },
     "mode": "serial",
     "serial": {
         "port": "COM1", "baud": "115200", "data": "8",

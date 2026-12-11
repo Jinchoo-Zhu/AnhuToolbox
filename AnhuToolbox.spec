@@ -108,6 +108,8 @@ a = Analysis(
            ('anhutoolbox/assets/http_edit.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/http_close.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/folder.svg', 'anhutoolbox/assets'),
+           ('anhutoolbox/assets/remote_parent.svg', 'anhutoolbox/assets'),
+           ('anhutoolbox/assets/remote_transfer_history.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/password_show.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/password_hide.svg', 'anhutoolbox/assets'),
            # 统一弹窗的状态图标，源码和打包版本都使用同一套 PNG
@@ -132,6 +134,8 @@ a = Analysis(
         'PySide6.QtSvg',
         'PySide6.QtWebEngineCore',
         'PySide6.QtWebEngineWidgets',
+        'asyncssh',
+        'pyte',
         'h2', 'hpack', 'hyperframe',
         'barcode.codex', 'barcode.ean', 'barcode.upc', 'barcode.writer',
         'winrt.windows.foundation',

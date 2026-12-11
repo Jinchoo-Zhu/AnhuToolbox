@@ -632,7 +632,8 @@ class LiveFilePane(QFrame):
         self._editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self._editor.setStyleSheet(
             'QPlainTextEdit { font-family: "Consolas"; '
-            'font-size: 12px; padding: 0px; }')
+            'font-size: 12px; padding: 0px; } '
+            f'QPlainTextEdit:focus {{ border-color: {COLOR_DIVIDER}; }}')
         self._editor.setMinimumHeight(80)
         self._editor.document().setMaximumBlockCount(LIVE_FILE_MAX_BLOCKS)
         self._editor.prepare_bottom_view()
@@ -1075,12 +1076,17 @@ class LiveFileTool(QWidget):
         if index not in self.visible_indices():
             index = 0
         self._active_index = index
+        show_active_window = self._layout_mode != "single"
         for pane_index, pane in enumerate(self.panes):
-            pane.setProperty("active", pane_index == index)
+            pane.setProperty(
+                "active",
+                show_active_window and pane_index == index,
+            )
             pane.style().unpolish(pane)
             pane.style().polish(pane)
             pane.update()
         self.active_label.setText("当前：窗口 {}".format(index + 1))
+        self.active_label.setVisible(show_active_window)
         self._bind_active_header(index)
         self._sync_active_controls()
         if self.find_popup.isVisible():
@@ -1558,7 +1564,13 @@ QFrame#liveFilePane QPlainTextEdit {{
     border-color: {COLOR_DIVIDER};
     background-color: #FBFCFD;
 }}
+QFrame#liveFilePane QPlainTextEdit:focus {{
+    border-color: {COLOR_DIVIDER};
+}}
 QFrame#liveFilePane[active="true"] QPlainTextEdit {{
+    border-color: {COLOR_BORDER_STRONG};
+}}
+QFrame#liveFilePane[active="true"] QPlainTextEdit:focus {{
     border-color: {COLOR_BORDER_STRONG};
 }}
 """

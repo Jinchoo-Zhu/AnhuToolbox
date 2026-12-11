@@ -494,10 +494,15 @@ class MainWindow(QMainWindow):
             actions, Qt.Corner.TopRightCorner)
 
     def _build_extra_tabs(self):
-        """延迟创建工具库、可选工具箱和自定义库 (避免首屏被阻塞)"""
+        """延迟创建远程运维、工具库、可选工具箱和自定义库。"""
         if self._extra_tabs_built:
             return
         self._extra_tabs_built = True
+        # 远程运维固定在「通信调试」之后。
+        from .remote.page import RemoteOperationsPage
+        self._remote_page = RemoteOperationsPage(self._data_dir)
+        self._tab_widget.insertTab(1, self._remote_page, "远程运维")
+        self.sidebar.set_remote_nav(self._remote_page.host_panel)
         # --- 工具库 tab: 左侧分组列表在 sidebar, 右侧是工具页堆叠 ---
         self._library_pages = {
             "hardware": HardwareInfoPage(),
@@ -519,8 +524,8 @@ class MainWindow(QMainWindow):
         self._library_stack = QStackedWidget()
         for key in LIBRARY_ORDER:
             self._library_stack.addWidget(self._library_pages[key])
-        # tab 顺序: 通信调试 / 工具库 / 可选工具箱 / 自定义库 / 安小护
-        # 通信调试在 _build_ui 里已占据 0, 这里追加即得 1
+        # tab 顺序: 通信调试 / 远程运维 / 工具库 / 可选工具箱 / 自定义库 / 安小护
+        # 通信调试在 _build_ui 里已占据 0, 远程运维在 1, 这里追加即得 2
         self._tab_widget.addTab(self._library_stack, "工具库")
 
         # --- 可选工具箱: 只有安装器勾选且工具清单存在时才创建 ---
@@ -704,6 +709,8 @@ class MainWindow(QMainWindow):
             mode = "custom"
         elif page is getattr(self, "_ai_chat", None):
             mode = "ai"
+        elif page is getattr(self, "_remote_page", None):
+            mode = "remote"
         elif page is getattr(self, "_comm_stack", None):
             mode = "serial"
         else:
@@ -3796,6 +3803,36 @@ class MainWindow(QMainWindow):
         self._close_authorized = True
         self.close()
 
+    def _remote_shutdown_pending(self, event):
+        remote_page = getattr(self, "_remote_page", None)
+        if remote_page is None:
+            return False
+        if remote_page.cleanup():
+            timer = getattr(self, "_remote_close_retry_timer", None)
+            if timer is not None:
+                timer.stop()
+            return False
+        remote_page.setEnabled(False)
+        timer = getattr(self, "_remote_close_retry_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(100)
+            timer.timeout.connect(self._retry_remote_shutdown)
+            self._remote_close_retry_timer = timer
+        if not timer.isActive():
+            timer.start()
+        event.ignore()
+        return True
+
+    def _retry_remote_shutdown(self):
+        remote_page = getattr(self, "_remote_page", None)
+        if remote_page is not None and not remote_page.cleanup():
+            return
+        timer = getattr(self, "_remote_close_retry_timer", None)
+        if timer is not None:
+            timer.stop()
+        self.close()
+
     def closeEvent(self, event):
         if (
             not self._close_authorized
@@ -3837,6 +3874,8 @@ class MainWindow(QMainWindow):
         ):
             self._close_authorized = False
             event.ignore()
+            return
+        if self._remote_shutdown_pending(event):
             return
         # 桌宠包含大量顶层窗口和独立 QMovie 定时回调，必须最先停止。
         self._pet_controller.shutdown()

@@ -261,6 +261,7 @@ class Sidebar(QWidget):
         self.setFixedWidth(260)
 
         self._current_mode = "serial"
+        self._nav_mode = "serial"
         self._connected = False
         self._mqtt_server_mode = False
         self._mqtt_server_running = False
@@ -591,12 +592,29 @@ class Sidebar(QWidget):
 
         serial: 连接/参数面板; library: 工具库分组列表;
         toolbox: 工具箱分类列表; ai: 安小护会话列表;
+        remote: 远程主机列表;
         custom: 自定义库(无导航)。
         """
+        self._nav_mode = mode
         self._controls_widget.setVisible(mode == "serial")
         self._library_nav.setVisible(mode == "library")
         self._toolbox_nav.setVisible(mode == "toolbox")
         self._ai_nav.setVisible(mode == "ai")
+        remote_nav = getattr(self, "_remote_nav", None)
+        if remote_nav is not None:
+            remote_nav.setVisible(mode == "remote")
+
+    def set_remote_nav(self, panel):
+        """把远程运维主机面板嵌入左侧栏，保留其原页面信号绑定。"""
+        layout = self.layout()
+        if layout is None:
+            raise RuntimeError("侧边栏尚未初始化布局")
+        self._remote_nav = panel
+        panel.setParent(self)
+        panel.setMinimumWidth(0)
+        panel.setMaximumWidth(16777215)
+        layout.insertWidget(layout.count() - 1, panel, stretch=1)
+        panel.setVisible(self._nav_mode == "remote")
 
     # ------------------------------------------------------------------
     # 项目 (一个项目 = 一整套工作环境: 连接/参数/发送/显示/预设)

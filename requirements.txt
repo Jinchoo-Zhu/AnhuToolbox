@@ -8,6 +8,8 @@ httpx==0.28.1
 h2==4.3.0
 websocket-client==1.9.2
 msgpack==1.2.4
+asyncssh==2.24.2
+pyte==0.8.2
 winrt-runtime==4.2.1
 winrt-Windows.Globalization==4!10.0.28000.2957
 winrt-Windows.Graphics.Imaging==4!10.0.28000.2957

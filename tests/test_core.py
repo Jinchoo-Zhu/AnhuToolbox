@@ -19,7 +19,7 @@ import serial
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QGroupBox, QLabel, QWidget
+from PySide6.QtWidgets import QGroupBox, QLabel, QSplitter, QWidget
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -1073,7 +1073,7 @@ class OptionalToolboxTests(unittest.TestCase):
                 ]
                 self.assertEqual(
                     tab_texts,
-                    ["通信调试", "工具库", "自定义库", "安小护"])
+                    ["通信调试", "远程运维", "工具库", "自定义库", "安小护"])
                 self.assertIsNone(window._toolbox_stack)
                 self.assertEqual(window._toolbox_pages, {})
                 self.assertEqual(window._toolbox_categories, [])
@@ -1117,7 +1117,8 @@ class OptionalToolboxTests(unittest.TestCase):
                 ]
                 self.assertEqual(
                     tab_texts,
-                    ["通信调试", "工具库", "工具箱", "自定义库", "安小护"],
+                    ["通信调试", "远程运维", "工具库", "工具箱",
+                     "自定义库", "安小护"],
                 )
                 self.assertIsNotNone(window._toolbox_stack)
                 self.assertEqual(
@@ -1125,6 +1126,65 @@ class OptionalToolboxTests(unittest.TestCase):
                 self.assertIn(
                     "测试工具", window.sidebar._toolbox_buttons)
             finally:
+                close_window(window)
+
+    def test_remote_host_navigation_is_moved_into_the_sidebar(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self._prepare_tools(temp)
+            window = MainWindow(temp)
+            try:
+                window._extra_tabs_timer.stop()
+                window._build_extra_tabs()
+                remote_page = window._remote_page
+                splitter = remote_page.findChild(QSplitter, "remoteSplitter")
+
+                self.assertIsNotNone(splitter)
+                self.assertIs(remote_page.host_panel.parentWidget(), window.sidebar)
+                self.assertIs(window.sidebar._remote_nav, remote_page.host_panel)
+                self.assertEqual(splitter.count(), 1)
+                self.assertTrue(remote_page.host_panel.isHidden())
+
+                window._tab_widget.setCurrentWidget(remote_page)
+                APP.processEvents()
+
+                self.assertFalse(remote_page.host_panel.isHidden())
+                self.assertTrue(window.sidebar._controls_widget.isHidden())
+
+                window._tab_widget.setCurrentWidget(window._comm_stack)
+                APP.processEvents()
+
+                self.assertTrue(remote_page.host_panel.isHidden())
+                self.assertFalse(window.sidebar._controls_widget.isHidden())
+            finally:
+                close_window(window)
+
+    def test_main_window_defers_close_while_remote_workers_are_stopping(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self._prepare_tools(temp)
+            window = MainWindow(temp)
+
+            class _PendingRemotePage:
+                def __init__(self):
+                    self.enabled = True
+
+                def setEnabled(self, enabled):
+                    self.enabled = bool(enabled)
+
+                def cleanup(self):
+                    return False
+
+            pending_page = _PendingRemotePage()
+            window._remote_page = pending_page
+            event = mock.Mock()
+            try:
+                self.assertTrue(window._remote_shutdown_pending(event))
+                event.ignore.assert_called_once_with()
+                self.assertFalse(pending_page.enabled)
+                timer = window._remote_close_retry_timer
+                self.assertTrue(timer.isActive())
+                timer.stop()
+            finally:
+                del window._remote_page
                 close_window(window)
 
     def test_build_scripts_keep_toolbox_optional(self):
@@ -1149,6 +1209,15 @@ class OptionalToolboxTests(unittest.TestCase):
         self.assertIn("tools.user.json", installer)
         self.assertIn("_verify_external_tools()", spec)
         self.assertNotIn("(TOOLS_ROOT, 'tools')", spec)
+
+    def test_remote_runtime_dependencies_are_pinned_and_bundled(self):
+        requirements = (ROOT / "requirements.txt").read_text(
+            encoding="utf-8")
+        spec = (ROOT / "AnhuToolbox.spec").read_text(encoding="utf-8")
+        self.assertIn("asyncssh==2.24.2", requirements)
+        self.assertIn("pyte==0.8.2", requirements)
+        self.assertIn("'asyncssh'", spec)
+        self.assertIn("'pyte'", spec)
 
     def test_installer_keeps_npcap_optional(self):
         installer = (ROOT / "installer.iss").read_text(
