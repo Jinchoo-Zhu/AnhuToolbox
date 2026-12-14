@@ -640,6 +640,7 @@ class AgentRuntimeTests(unittest.TestCase):
                     ["cmd", "/d", "/c", "mklink", "/J", link, outside],
                     capture_output=True,
                     text=True,
+                    check=False,
                 )
                 if created.returncode != 0:
                     self.skipTest(

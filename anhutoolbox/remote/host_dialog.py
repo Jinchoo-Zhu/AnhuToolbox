@@ -88,10 +88,10 @@ class RemoteHostDialog(QDialog):
         self.group_combo = QComboBox()
         self.group_combo.setEditable(True)
         self.group_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        groups = sorted({
-            host.group_name for host in self._store.list_hosts()
-            if host.group_name
-        })
+        try:
+            groups = self._store.list_group_names()
+        except RemoteStoreError:
+            groups = []
         self.group_combo.addItems(groups or ["默认分组"])
 
         self.hostname_edit = QLineEdit()

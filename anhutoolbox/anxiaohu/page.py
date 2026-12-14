@@ -3972,11 +3972,11 @@ class AIChatSettingsDialog(QDialog):
             self.model.clear()
             models = profile.get("models")
             if isinstance(models, list):
-                for model in models:
-                    model = str(model or "").strip()
-                    if model:
+                for raw_model in models:
+                    model_name = str(raw_model or "").strip()
+                    if model_name:
                         self.model.addItem(
-                            model_display_name(model), model)
+                            model_display_name(model_name), model_name)
             current_model = str(profile.get("model") or "").strip()
             if current_model:
                 index = self.model.findData(current_model)
@@ -4858,18 +4858,18 @@ class AIChatPage(QWidget):
                         QColor(COLOR_TEXT_SECONDARY))
                     model_item.setBackground(
                         QColor("#F0F2F5"))
-                for model in models:
-                    model = str(model or "").strip()
-                    if not model:
+                for raw_model in models:
+                    model_name = str(raw_model or "").strip()
+                    if not model_name:
                         continue
                     index = self._model_selector.count()
                     self._model_selector.addItem(
-                        model_display_name(model),
-                        (str(profile.get("id") or ""), model),
+                        model_display_name(model_name),
+                        (str(profile.get("id") or ""), model_name),
                     )
                     if (
                         str(profile.get("id") or "") == active_id
-                        and model == current_model
+                        and model_name == current_model
                     ):
                         selected_index = index
                 if not models:
@@ -4969,7 +4969,6 @@ class AIChatPage(QWidget):
     def _on_startup_models_failed(self, _message):
         # 启动时静默失败，用户仍可在模型设置里手动重试。
         self._startup_model_profile_id = ""
-        return
 
     def _on_background_models_finished(self):
         worker = self._background_model_worker

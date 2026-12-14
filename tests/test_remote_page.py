@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QTabBar,
+    QTableWidgetSelectionRange,
     QToolButton,
 )
 
@@ -65,6 +66,7 @@ class _FakeProtector:
 
 class _FakeWorker(QObject):
     connected = Signal(object)
+    auth_banner_received = Signal(str)
     output_received = Signal(bytes)
     stderr_received = Signal(bytes)
     host_key_required = Signal(object)
@@ -112,6 +114,36 @@ class _FakeWorker(QObject):
 
     def wait(self, _timeout=None):
         return True
+
+
+class _HostKeyRetryWorker(_FakeWorker):
+    """A first connection that only succeeds after the key is pinned."""
+
+    def __init__(self, store, host_id, parent=None):
+        super().__init__(store, host_id, parent)
+        self.running = True
+
+    def start(self):
+        if len(type(self).instances) == 1:
+            return
+        self.running = False
+        host = self.store.get_host(self.host_id)
+        self.state_changed.emit("已连接")
+        self.connected.emit({
+            "host_id": host.id,
+            "hostname": host.hostname,
+            "port": host.port,
+            "username": host.username,
+            "server_version": "SSH-2.0-RetryTest",
+            "columns": 120,
+            "rows": 36,
+        })
+
+    def isRunning(self):
+        return self.running
+
+    def force_stop(self):
+        self.running = False
 
 
 class _FakeSFTPWorker(QObject):
@@ -327,6 +359,7 @@ class RemoteOperationsPageTests(unittest.TestCase):
                 page._idle_workspace,
             )
             idle_tabs = page._idle_workspace.content_tabs
+            self.assertTrue(idle_tabs.isHidden())
             self.assertEqual(idle_tabs.count(), 2)
             self.assertEqual(
                 [idle_tabs.tabText(index) for index in range(2)],
@@ -361,12 +394,28 @@ class RemoteOperationsPageTests(unittest.TestCase):
                 .horizontalAdvance(placeholder_text) + 48,
             )
             self.assertEqual(page._host_tree.topLevelItemCount(), 1)
-            self.assertEqual(page._host_tree.indentation(), 0)
-            self.assertFalse(page._host_tree.rootIsDecorated())
-            self.assertFalse(page._host_tree.itemsExpandable())
+            self.assertGreater(page._host_tree.indentation(), 0)
+            self.assertTrue(page._host_tree.rootIsDecorated())
+            self.assertTrue(page._host_tree.itemsExpandable())
+            branch_style = page._host_tree.styleSheet()
+            self.assertIn("show-decoration-selected: 0", branch_style)
+            self.assertIn("::branch:selected", branch_style)
+            self.assertIn("background: #FFFFFF", branch_style)
+            assets_dir = os.path.abspath(
+                os.path.join(
+                    os.path.dirname(__file__), "..", "anhutoolbox", "assets"))
+            for asset_name in (
+                    "remote_tree_branch_closed.svg",
+                    "remote_tree_branch_open.svg"):
+                self.assertIn(asset_name, branch_style)
+                self.assertTrue(
+                    os.path.isfile(os.path.join(assets_dir, asset_name)))
             group = page._host_tree.topLevelItem(0)
             self.assertEqual(group.text(0), "生产")
+            self.assertFalse(group.icon(0).isNull())
+            self.assertTrue(group.isExpanded())
             self.assertEqual(group.child(0).text(0), "★ 生产服务器")
+            self.assertFalse(group.child(0).icon(0).isNull())
             page._search.setText("root")
             self.assertFalse(group.child(0).isHidden())
             page._search.clear()
@@ -379,6 +428,14 @@ class RemoteOperationsPageTests(unittest.TestCase):
             )
             self.assertEqual(page._session_tabs.count(), 1)
             self.assertTrue(view.connected)
+            worker = page._workers[view.session_token]
+            worker.auth_banner_received.emit(
+                "Authorized users only.\nAll activities may be monitored.")
+            view.terminal.render_now()
+            terminal_text = view.terminal.toPlainText()
+            self.assertIn("Authorized users only.", terminal_text)
+            self.assertIn("All activities may be monitored.", terminal_text)
+            view.terminal.reset_terminal()
             tab_bar = page._session_tabs.tabBar()
             self.assertIsInstance(tab_bar, RemoteSessionTabBar)
             self.assertEqual(tab_bar.tab_name(0), "生产服务器")
@@ -555,11 +612,69 @@ class RemoteOperationsPageTests(unittest.TestCase):
             actions = menu.actions()
             self.assertEqual(
                 [action.text() for action in actions],
-                ["SSH 连接(Linux)", "远程桌面连接(Windows)"],
+                [
+                    "新建分组…",
+                    "",
+                    "SSH 连接(Linux)",
+                    "远程桌面连接(Windows)",
+                ],
             )
             self.assertEqual(
                 [str(action.data()) for action in actions],
-                ["ssh", "rdp"],
+                ["__new_group__", "None", "ssh", "rdp"],
+            )
+        finally:
+            page.cleanup()
+
+    def test_host_tree_groups_support_create_rename_and_confirmed_delete(
+            self):
+        page = RemoteOperationsPage(self.temp.name, store=self.store)
+        try:
+            with patch(
+                    "anhutoolbox.remote.page.get_text",
+                    return_value=("运维分组", True)):
+                page._create_group()
+            self.assertIn("运维分组", self.store.list_group_names())
+            current = page._host_tree.currentItem()
+            self.assertEqual(current.data(0, Qt.ItemDataRole.UserRole + 1),
+                             "group")
+            self.assertEqual(
+                current.data(0, Qt.ItemDataRole.UserRole + 3),
+                "运维分组",
+            )
+            self.assertFalse(current.icon(0).isNull())
+            self.assertFalse(current.isHidden())
+
+            host = self.store.create_host(RemoteHostInput(
+                name="ops-node",
+                hostname="ops.example.com",
+                username="root",
+                group_name="运维分组",
+                auth_type="agent",
+            ))
+            page._reload_hosts()
+            group_menu = page._build_group_menu("运维分组")
+            self.assertEqual(
+                [action.text() for action in group_menu.actions()],
+                ["修改分组…", "", "删除分组…"],
+            )
+            with patch(
+                    "anhutoolbox.remote.page.get_text",
+                    return_value=("生产运维", True)):
+                group_menu.actions()[0].trigger()
+            self.assertEqual(
+                self.store.get_host(host.id).group_name,
+                "生产运维",
+            )
+
+            with patch(
+                    "anhutoolbox.remote.page.ask_yes_no",
+                    return_value=True):
+                page._build_group_menu("生产运维").actions()[-1].trigger()
+            self.assertNotIn("生产运维", self.store.list_group_names())
+            self.assertNotIn(
+                "ops-node",
+                [item.name for item in self.store.list_hosts()],
             )
         finally:
             page.cleanup()
@@ -802,6 +917,18 @@ class RemoteOperationsPageTests(unittest.TestCase):
                 inspector.memory_value.heightForWidth(
                     inspector.memory_value.width()),
             )
+            inspector_bottom = inspector.mapTo(
+                page.host_panel,
+                QPoint(0, inspector.height()),
+            ).y()
+            self.assertLessEqual(
+                abs(inspector_bottom - (page.host_panel.height() - 10)),
+                2,
+            )
+            self.assertGreater(
+                page._host_tree.height(),
+                inspector.height(),
+            )
             visible_texts = {
                 button.text()
                 for button in page.host_panel.findChildren(QPushButton)
@@ -837,7 +964,9 @@ class RemoteOperationsPageTests(unittest.TestCase):
             confirm.assert_called_once()
             self.assertIn("删除", confirm.call_args.kwargs["confirm_text"])
             self.assertEqual(self.store.list_hosts(), [])
-            self.assertEqual(page._host_tree.topLevelItemCount(), 0)
+            self.assertEqual(page._host_tree.topLevelItemCount(), 1)
+            self.assertEqual(page._host_tree.topLevelItem(0).childCount(), 0)
+            self.assertIn("生产", self.store.list_group_names())
         finally:
             page.cleanup()
             page.deleteLater()
@@ -1019,6 +1148,133 @@ class RemoteOperationsPageTests(unittest.TestCase):
             page.deleteLater()
             APP.processEvents()
 
+    def test_file_table_supports_multi_select_f2_and_confirmed_delete(self):
+        page = RemoteOperationsPage(
+            self.temp.name,
+            store=self.store,
+            worker_factory=_FakeWorker,
+            sftp_worker_factory=_FakeSFTPWorker,
+            monitor_worker_factory=_FakeMonitorWorker,
+        )
+        try:
+            view = page.connect_host(self.host.id)
+            view.content_tabs.setCurrentWidget(view.file_browser)
+            browser = view.file_browser
+            worker = _FakeSFTPWorker.instances[0]
+            browser._loading_directory = False
+            browser._navigation_request_id = None
+            browser._populate([
+                RemoteFileEntry(
+                    name="alpha.txt",
+                    path="/alpha.txt",
+                    size=1,
+                    mode=0o100644,
+                    mtime=1,
+                    is_dir=False,
+                    is_symlink=False,
+                ),
+                RemoteFileEntry(
+                    name="beta.txt",
+                    path="/beta.txt",
+                    size=2,
+                    mode=0o100644,
+                    mtime=1,
+                    is_dir=False,
+                    is_symlink=False,
+                ),
+            ])
+            APP.processEvents()
+
+            self.assertEqual(
+                browser.table.selectionMode(),
+                QAbstractItemView.SelectionMode.ExtendedSelection,
+            )
+            browser.table.setRangeSelected(
+                QTableWidgetSelectionRange(0, 0, 1, 5), True)
+            APP.processEvents()
+            self.assertEqual(len(browser._selected_entries()), 2)
+
+            with patch(
+                "anhutoolbox.remote.sftp_panel.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ) as confirm:
+                QTest.keyClick(browser.table, Qt.Key.Key_Delete)
+                APP.processEvents()
+
+            self.assertIn("2", confirm.call_args[0][2])
+            remove_requests = [
+                request for request in worker.requests
+                if request[0] == "remove"
+            ]
+            self.assertEqual(len(remove_requests), 2)
+            self.assertEqual(
+                {request[1][0] for request in remove_requests},
+                {"/alpha.txt", "/beta.txt"},
+            )
+
+            browser.table.clearSelection()
+            browser.table.selectRow(0)
+            QTest.keyClick(browser.table, Qt.Key.Key_F2)
+            APP.processEvents()
+            editor = browser.table.viewport().findChild(QLineEdit)
+            self.assertIsNotNone(editor)
+            self.assertEqual(editor.objectName(), "remoteSftpNameEditor")
+            item_rect = browser.table.visualItemRect(
+                browser.table.item(0, 0))
+            self.assertEqual(
+                editor.geometry(), item_rect.adjusted(22, 1, -2, -1))
+            self.assertGreater(
+                editor.geometry().left(),
+                item_rect.left() + browser.table.iconSize().width(),
+            )
+            self.assertLessEqual(
+                abs(editor.geometry().center().y()
+                    - item_rect.center().y()),
+                1,
+            )
+            editor.setText("renamed.txt")
+            QTest.keyClick(editor, Qt.Key.Key_Return)
+            APP.processEvents()
+
+            rename_requests = [
+                request for request in worker.requests
+                if request[0] == "rename"
+            ]
+            self.assertEqual(len(rename_requests), 1)
+            self.assertEqual(
+                rename_requests[0][1],
+                ("/alpha.txt", "/renamed.txt"),
+            )
+
+            browser.table.setRangeSelected(
+                QTableWidgetSelectionRange(0, 0, 1, 5), True)
+            APP.processEvents()
+            class _NoopMenu:
+                def exec(self, *_args):
+                    return None
+
+            position = browser.table.visualItemRect(
+                browser.table.item(1, 0)).center()
+            with patch.object(
+                browser,
+                "_build_context_menu",
+                return_value=_NoopMenu(),
+            ):
+                browser._show_context_menu(position)
+            self.assertEqual(len(browser._selected_entries()), 2)
+            menu = browser._build_context_menu()
+            delete_labels = [
+                action.text()
+                for action in menu.actions()
+                if action.text().startswith("删除所选")
+            ]
+            self.assertEqual(delete_labels, ["删除所选 2 项…"])
+            menu.deleteLater()
+        finally:
+            page.cleanup()
+            page.deleteLater()
+            APP.processEvents()
+
     def test_selecting_a_key_file_clears_an_existing_inline_key(self):
         inline_key = asyncssh.generate_private_key("ssh-ed25519")
         host = self.store.create_host(RemoteHostInput(
@@ -1084,6 +1340,58 @@ class RemoteOperationsPageTests(unittest.TestCase):
             trusted = self.store.get_host_key(
                 "example.com", 2222, "ssh-ed25519")
             self.assertEqual(trusted.fingerprint, candidate.fingerprint)
+        finally:
+            page.cleanup()
+            page.deleteLater()
+            APP.processEvents()
+
+    def test_first_terminal_host_key_trust_reconnects_without_stalling(self):
+        page = RemoteOperationsPage(
+            self.temp.name,
+            store=self.store,
+            worker_factory=_HostKeyRetryWorker,
+            sftp_worker_factory=_FakeSFTPWorker,
+            monitor_worker_factory=_FakeMonitorWorker,
+        )
+        try:
+            view = page.connect_host(self.host.id)
+            self.assertTrue(view.content_tabs.isHidden())
+            first_worker = _HostKeyRetryWorker.instances[0]
+            candidate = HostKeyCandidate(
+                hostname=self.host.hostname,
+                port=self.host.port,
+                algorithm="ssh-ed25519",
+                public_key="ssh-ed25519 AAAATEST",
+                fingerprint="SHA256:testfingerprint",
+            )
+            with patch(
+                "anhutoolbox.remote.page.HostKeyTrustDialog"
+            ) as dialog_class:
+                dialog_class.return_value.exec.return_value = 1
+                first_worker.host_key_required.emit(candidate)
+            APP.processEvents()
+
+            self.assertEqual(view.status_label.text(), "正在建立 SSH 会话")
+            self.assertEqual(
+                page._host_inspector.status_label.text(),
+                "正在建立 SSH 会话",
+            )
+            self.assertEqual(len(_HostKeyRetryWorker.instances), 1)
+            self.assertTrue(first_worker.running)
+
+            first_worker.running = False
+            first_worker.finished.emit()
+            QTest.qWait(20)
+            APP.processEvents()
+
+            self.assertEqual(len(_HostKeyRetryWorker.instances), 2)
+            self.assertTrue(view.connected)
+            self.assertFalse(view.content_tabs.isHidden())
+            self.assertEqual(view.status_label.text(), "已连接")
+            self.assertEqual(page._host_inspector.status_label.text(), "已连接")
+
+            view.mark_disconnected({"summary": "测试断开"})
+            self.assertTrue(view.content_tabs.isHidden())
         finally:
             page.cleanup()
             page.deleteLater()
@@ -1924,6 +2232,44 @@ class RemoteOperationsPageTests(unittest.TestCase):
             APP.processEvents()
             self.assertFalse(dialog.isVisible())
             self.assertIn("已保存", dialog.status_label.text())
+        finally:
+            dialog._accepted_close = True
+            dialog.close()
+            dialog.deleteLater()
+            APP.processEvents()
+
+    def test_remote_file_editor_has_window_controls_and_header_toggle(self):
+        requests = _EditorRequests()
+        dialog = RemoteFileEditorDialog(
+            "/home/tester/app.conf",
+            "app.conf",
+            read_request=requests.read,
+            write_request=requests.write,
+        )
+        try:
+            flags = dialog.windowFlags()
+            self.assertTrue(
+                flags & Qt.WindowType.WindowMinimizeButtonHint)
+            self.assertTrue(
+                flags & Qt.WindowType.WindowMaximizeButtonHint)
+
+            dialog.show()
+            APP.processEvents()
+            self.assertFalse(dialog.isMaximized())
+            QTest.mouseDClick(
+                dialog,
+                Qt.MouseButton.LeftButton,
+                pos=QPoint(40, 20),
+            )
+            APP.processEvents()
+            self.assertTrue(dialog.isMaximized())
+            QTest.mouseDClick(
+                dialog,
+                Qt.MouseButton.LeftButton,
+                pos=QPoint(40, 20),
+            )
+            APP.processEvents()
+            self.assertFalse(dialog.isMaximized())
         finally:
             dialog._accepted_close = True
             dialog.close()

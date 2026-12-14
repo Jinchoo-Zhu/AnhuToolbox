@@ -79,7 +79,7 @@ def _compare_version(a, b):
     n = max(len(pa), len(pb))
     pa += [0] * (n - len(pa))
     pb += [0] * (n - len(pb))
-    for x, y in zip(pa, pb):
+    for x, y in zip(pa, pb, strict=True):
         if x != y:
             return x - y
     return 0

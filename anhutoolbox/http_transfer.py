@@ -541,7 +541,7 @@ def _parse_swagger(data):
                     "head", "options", "trace"):
                 continue
             if not isinstance(operation, dict):
-                operation = {}
+                continue
             request = _blank_request()
             request["method"] = method.upper()
             servers = operation.get("servers") or data.get("servers") or []

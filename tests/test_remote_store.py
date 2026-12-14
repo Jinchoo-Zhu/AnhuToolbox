@@ -262,6 +262,54 @@ class RemoteHostStoreTests(unittest.TestCase):
             ["dev"],
         )
 
+    def test_groups_can_be_created_renamed_and_deleted_with_hosts(self):
+        self.store.create_group("测试分组")
+        self.assertIn("测试分组", self.store.list_group_names())
+        host = self.store.create_host(RemoteHostInput(
+            name="grouped",
+            hostname="grouped.example.com",
+            username="root",
+            group_name="测试分组",
+            auth_type="agent",
+        ))
+        self.store.trust_host_key(
+            host.hostname,
+            host.port,
+            "ssh-ed25519",
+            "public-key",
+            "SHA256:grouped",
+        )
+
+        renamed = self.store.rename_group("测试分组", "生产分组")
+        self.assertEqual(renamed, "生产分组")
+        self.assertNotIn("测试分组", self.store.list_group_names())
+        self.assertEqual(
+            self.store.get_host(host.id).group_name,
+            "生产分组",
+        )
+        with self.assertRaisesRegex(RemoteStoreError, "已存在"):
+            self.store.create_group("生产分组")
+
+        self.assertEqual(self.store.delete_group("生产分组"), 1)
+        self.assertNotIn("生产分组", self.store.list_group_names())
+        with self.assertRaises(RemoteHostNotFound):
+            self.store.get_host(host.id)
+        self.assertIsNone(self.store.get_host_key(
+            host.hostname,
+            host.port,
+            "ssh-ed25519",
+        ))
+
+    def test_empty_groups_are_persisted_and_case_insensitive(self):
+        self.store.create_group("运维")
+        self.assertEqual(self.store.list_group_names(), ["运维"])
+        with self.assertRaisesRegex(RemoteStoreError, "已存在"):
+            self.store.create_group("运维")
+        with self.assertRaisesRegex(RemoteStoreError, "已存在"):
+            self.store.create_group("运 维".replace(" ", ""))
+        self.assertEqual(self.store.delete_group("运维"), 0)
+        self.assertEqual(self.store.list_group_names(), [])
+
     def test_host_key_is_pinned_and_changed_key_is_rejected(self):
         first = self.store.trust_host_key(
             "Example.COM", 22, "ssh-ed25519",
@@ -439,7 +487,11 @@ class RemoteHostStoreMigrationTests(unittest.TestCase):
                     version = db.execute(
                         "SELECT value FROM remote_meta "
                         "WHERE key='schema_version'").fetchone()[0]
-                self.assertEqual(version, "2")
+                self.assertEqual(version, "3")
+                self.assertEqual(
+                    store.list_group_names(),
+                    ["默认分组"],
+                )
             finally:
                 store.close()
 

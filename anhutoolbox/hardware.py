@@ -230,6 +230,7 @@ def _collect_wmi(timeout=40):
         capture_output=True,
         timeout=timeout,
         creationflags=creationflags,
+        check=False,
     )
 
     raw = proc.stdout

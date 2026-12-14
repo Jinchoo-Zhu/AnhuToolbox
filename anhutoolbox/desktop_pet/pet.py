@@ -1032,7 +1032,7 @@ class PetWidget(QWidget):
         if min(radii) < 6 or max(radii) > 150:
             return
         angle_sum = 0.0
-        for a, b in zip(pts, pts[1:]):
+        for a, b in zip(pts, pts[1:], strict=False):
             d = math.atan2(b[1] - cy, b[0] - cx) - math.atan2(a[1] - cy, a[0] - cx)
             while d > math.pi:
                 d -= 2 * math.pi

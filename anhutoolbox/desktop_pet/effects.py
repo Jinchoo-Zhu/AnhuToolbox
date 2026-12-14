@@ -368,7 +368,7 @@ class EffectEngine(QObject):
         now = time.time()
         cx, cy = self._burst_anchor()
         self._rings.append([cx, cy, now, 1.0, 110.0, "#8fb8ff"])
-        for i in range(14):
+        for _ in range(14):
             ang = random.uniform(0, 6.283)
             self._parts.append({
                 "kind": K_DOT,
@@ -406,7 +406,7 @@ class EffectEngine(QObject):
         theme = self.cfg.get("theme_color", "#ff96bb")
         colors = [theme, "#ffffff", "#ffd9e8"]
         n = random.randint(3, 5)
-        for i in range(n):
+        for _ in range(n):
             ang = angle + random.uniform(-1.2, 1.2)
             spd = random.uniform(18, 55)
             self._parts.append({
@@ -526,7 +526,7 @@ class EffectEngine(QObject):
             leaves.append(self._new_env("leaf", g, now, random_y=True))
         self._env = petals + leaves
         if self._on("fx_fireflies") and not self._flies:
-            for i in range(16):
+            for _ in range(16):
                 self._flies.append({
                     "x": random.uniform(g.left(), g.right()),
                     "y": random.uniform(g.top() + 40, g.bottom() - 60),
@@ -878,7 +878,7 @@ class EffectEngine(QObject):
 
         # 6) 萤火虫（呼吸闪烁）
         if self._flies:
-            for i, f in enumerate(self._flies):
+            for f in self._flies:
                 glow = 0.35 + 0.30 * math.sin(now * 3.0 + f["phase"])
                 p.save()
                 p.setOpacity(_clamp(glow, 0.08, 0.75))

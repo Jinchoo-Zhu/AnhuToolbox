@@ -17,7 +17,7 @@ from .secrets import (
 )
 
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _CONNECTION_TYPES = {"ssh", "rdp"}
 _AUTH_TYPES = {"password", "private_key", "agent"}
 _HOST_KEY_TRUST_STRICT = "strict"
@@ -127,11 +127,12 @@ def _normalize_hostname(value):
         raise RemoteStoreError("主机地址不能为空。")
     try:
         return str(ipaddress.ip_address(text))
-    except ValueError:
+    except ValueError as exc:
         if "://" in text or "/" in text:
-            raise RemoteStoreError("主机地址只填写域名或 IP，不要包含协议或路径。")
+            raise RemoteStoreError(
+                "主机地址只填写域名或 IP，不要包含协议或路径。") from exc
         if any(part == "" for part in text.split(".")):
-            raise RemoteStoreError("主机地址格式无效。")
+            raise RemoteStoreError("主机地址格式无效。") from exc
         return text.lower()
 
 
@@ -157,6 +158,10 @@ def _normalize_connection_type(value):
     if connection_type not in _CONNECTION_TYPES:
         raise RemoteStoreError("连接类型必须是 SSH 或 Windows 远程桌面。")
     return connection_type
+
+
+def _normalize_group_name(value):
+    return _text(value, "分组名称", max_length=80)
 
 
 def _protect_optional(protector, value):
@@ -289,6 +294,25 @@ class RemoteHostStore:
             )
         self._db.execute(
             """
+            CREATE TABLE IF NOT EXISTS remote_groups (
+                name TEXT PRIMARY KEY COLLATE NOCASE,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        seeded_at = time.time()
+        self._db.execute(
+            """
+            INSERT OR IGNORE INTO remote_groups(name, created_at, updated_at)
+            SELECT DISTINCT TRIM(group_name), ?, ?
+            FROM remote_hosts
+            WHERE TRIM(group_name) <> ''
+            """,
+            (seeded_at, seeded_at),
+        )
+        self._db.execute(
+            """
             INSERT INTO remote_meta(key, value)
             VALUES('schema_version', ?)
             ON CONFLICT(key) DO UPDATE SET value=excluded.value
@@ -358,6 +382,142 @@ class RemoteHostStore:
                 for row in self._db.execute(sql, params).fetchall()
             ]
 
+    def list_group_names(self):
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT name FROM remote_groups
+                ORDER BY
+                    CASE WHEN name='默认分组' THEN 0 ELSE 1 END,
+                    name COLLATE NOCASE
+                """
+            ).fetchall()
+        return [str(row["name"]) for row in rows]
+
+    def create_group(self, name):
+        normalized = _normalize_group_name(name)
+        now = time.time()
+        try:
+            with self._lock, self._db:
+                self._db.execute(
+                    """
+                    INSERT INTO remote_groups(name, created_at, updated_at)
+                    VALUES(?, ?, ?)
+                    """,
+                    (normalized, now, now),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise RemoteStoreError("分组名称已存在。") from exc
+        return normalized
+
+    def rename_group(self, old_name, new_name):
+        old_normalized = _normalize_group_name(old_name)
+        new_normalized = _normalize_group_name(new_name)
+        with self._lock, self._db:
+            existing = self._db.execute(
+                "SELECT name FROM remote_groups WHERE name=? COLLATE NOCASE",
+                (old_normalized,),
+            ).fetchone()
+            if existing is None:
+                raise RemoteStoreError("分组不存在。")
+            canonical_old = str(existing["name"])
+            collision = self._db.execute(
+                "SELECT name FROM remote_groups WHERE name=? COLLATE NOCASE",
+                (new_normalized,),
+            ).fetchone()
+            if collision is not None and str(collision["name"]) != canonical_old:
+                raise RemoteStoreError("分组名称已存在。")
+            now = time.time()
+            self._db.execute(
+                """
+                UPDATE remote_groups
+                SET name=?, updated_at=?
+                WHERE name=? COLLATE NOCASE
+                """,
+                (new_normalized, now, canonical_old),
+            )
+            self._db.execute(
+                """
+                UPDATE remote_hosts
+                SET group_name=?, updated_at=?
+                WHERE group_name=? COLLATE NOCASE
+                """,
+                (new_normalized, now, canonical_old),
+            )
+        return new_normalized
+
+    def delete_group(self, name):
+        normalized = _normalize_group_name(name)
+        with self._lock, self._db:
+            existing = self._db.execute(
+                "SELECT name FROM remote_groups WHERE name=? COLLATE NOCASE",
+                (normalized,),
+            ).fetchone()
+            if existing is None:
+                raise RemoteStoreError("分组不存在。")
+            canonical = str(existing["name"])
+            hosts = self._db.execute(
+                """
+                SELECT hostname, port, connection_type
+                FROM remote_hosts
+                WHERE group_name=? COLLATE NOCASE
+                """,
+                (canonical,),
+            ).fetchall()
+            self._db.execute(
+                "DELETE FROM remote_hosts WHERE group_name=? COLLATE NOCASE",
+                (canonical,),
+            )
+            self._db.execute(
+                "DELETE FROM remote_groups WHERE name=? COLLATE NOCASE",
+                (canonical,),
+            )
+            endpoints = {
+                (str(host["hostname"]), int(host["port"]))
+                for host in hosts
+                if host["connection_type"] == "ssh"
+            }
+            for hostname, port in endpoints:
+                self._delete_orphaned_host_keys(hostname, port)
+        return len(hosts)
+
+    def _ensure_group(self, name):
+        normalized = _normalize_group_name(name)
+        existing = self._db.execute(
+            "SELECT name FROM remote_groups WHERE name=? COLLATE NOCASE",
+            (normalized,),
+        ).fetchone()
+        if existing is not None:
+            return str(existing["name"])
+        now = time.time()
+        self._db.execute(
+            """
+            INSERT INTO remote_groups(name, created_at, updated_at)
+            VALUES(?, ?, ?)
+            """,
+            (normalized, now, now),
+        )
+        return normalized
+
+    def _delete_orphaned_host_keys(self, hostname, port):
+        other = self._db.execute(
+            """
+            SELECT 1 FROM remote_hosts
+            WHERE hostname=? COLLATE NOCASE AND port=?
+                AND connection_type='ssh'
+            LIMIT 1
+            """,
+            (hostname, port),
+        ).fetchone()
+        if other is None:
+            self._db.execute(
+                """
+                DELETE FROM remote_known_hosts
+                WHERE hostname=? COLLATE NOCASE AND port=?
+                """,
+                (hostname, port),
+            )
+
     def get_host(self, host_id):
         with self._lock:
             row = self._db.execute(
@@ -372,26 +532,28 @@ class RemoteHostStore:
         prepared = self._prepare_input(host_input, existing=None)
         host_id = uuid.uuid4().hex
         now = time.time()
-        values = (
-            host_id,
-            prepared["name"],
-            prepared["group_name"],
-            prepared["hostname"],
-            prepared["port"],
-            prepared["username"],
-            prepared["auth_type"],
-            prepared["password_secret"],
-            prepared["private_key_path"],
-            prepared["private_key_secret"],
-            prepared["passphrase_secret"],
-            1 if prepared["favorite"] else 0,
-            prepared["note"],
-            _HOST_KEY_TRUST_STRICT,
-            now,
-            now,
-        )
         try:
             with self._lock, self._db:
+                prepared["group_name"] = self._ensure_group(
+                    prepared["group_name"])
+                values = (
+                    host_id,
+                    prepared["name"],
+                    prepared["group_name"],
+                    prepared["hostname"],
+                    prepared["port"],
+                    prepared["username"],
+                    prepared["auth_type"],
+                    prepared["password_secret"],
+                    prepared["private_key_path"],
+                    prepared["private_key_secret"],
+                    prepared["passphrase_secret"],
+                    1 if prepared["favorite"] else 0,
+                    prepared["note"],
+                    _HOST_KEY_TRUST_STRICT,
+                    now,
+                    now,
+                )
                 self._db.execute(
                     """
                     INSERT INTO remote_hosts(
@@ -418,6 +580,8 @@ class RemoteHostStore:
         prepared = self._prepare_input(host_input, existing=existing)
         try:
             with self._lock, self._db:
+                prepared["group_name"] = self._ensure_group(
+                    prepared["group_name"])
                 cursor = self._db.execute(
                     """
                     UPDATE remote_hosts SET
@@ -454,7 +618,10 @@ class RemoteHostStore:
     def delete_host(self, host_id):
         with self._lock, self._db:
             existing = self._db.execute(
-                "SELECT hostname, port FROM remote_hosts WHERE id=?",
+                """
+                SELECT hostname, port, connection_type
+                FROM remote_hosts WHERE id=?
+                """,
                 (str(host_id or ""),),
             ).fetchone()
             if existing is None:
@@ -465,23 +632,9 @@ class RemoteHostStore:
             )
             if cursor.rowcount != 1:
                 raise RemoteHostNotFound("远程主机不存在。")
-            other = self._db.execute(
-                """
-                SELECT 1 FROM remote_hosts
-                WHERE hostname=? COLLATE NOCASE AND port=?
-                    AND connection_type='ssh'
-                LIMIT 1
-                """,
-                (existing["hostname"], existing["port"]),
-            ).fetchone()
-            if other is None:
-                self._db.execute(
-                    """
-                    DELETE FROM remote_known_hosts
-                    WHERE hostname=? COLLATE NOCASE AND port=?
-                    """,
-                    (existing["hostname"], existing["port"]),
-                )
+            if existing["connection_type"] == "ssh":
+                self._delete_orphaned_host_keys(
+                    existing["hostname"], existing["port"])
         return True
 
     def credentials(self, host_id):

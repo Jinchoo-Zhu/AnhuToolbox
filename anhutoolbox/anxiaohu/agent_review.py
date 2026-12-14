@@ -486,11 +486,11 @@ def _extract_json_object(text):
         raw = "\n".join(lines).strip()
     try:
         value = json.loads(raw)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
         start = raw.find("{")
         end = raw.rfind("}")
         if start < 0 or end <= start:
-            raise ValueError("复核器没有返回 JSON 对象。")
+            raise ValueError("复核器没有返回 JSON 对象。") from exc
         try:
             value = json.loads(raw[start:end + 1])
         except json.JSONDecodeError as exc:

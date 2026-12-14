@@ -1895,10 +1895,10 @@ class SettingsDialog(QDialog):
         if hasattr(self, "ai_persona_box") and getattr(self, "_active_persona_char", None):
             self._persona_edits[self._active_persona_char] = self.ai_persona_box.toPlainText()
         out = {}
-        for k, v in self._persona_edits.items():
-            v = (v or "").strip()
-            if v:
-                out[k] = v
+        for key, raw_text in self._persona_edits.items():
+            persona_text = (raw_text or "").strip()
+            if persona_text:
+                out[key] = persona_text
         return out
 
     def _add_character(self):

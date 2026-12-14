@@ -163,6 +163,10 @@ class ToolTests(unittest.TestCase):
             self.assertFalse(
                 dialog.windowFlags() & Qt.WindowType.FramelessWindowHint)
             self.assertGreaterEqual(dialog.minimumWidth(), 470)
+            self.assertIn("min-height:34px", dialog.styleSheet())
+            dialog.show()
+            APP.processEvents()
+            self.assertEqual(dialog.input.height(), 36)
         finally:
             dialog.close()
 
@@ -1499,6 +1503,7 @@ raise SystemExit(0 if not icon.isNull() else 1)
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 

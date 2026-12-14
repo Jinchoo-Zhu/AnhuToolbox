@@ -530,10 +530,10 @@ class MQTTBrokerRuntime(QObject):
             return
         text = bytes(process.readAllStandardOutput()).decode(
             "utf-8", errors="replace")
-        for line in text.splitlines():
-            line = line.strip()
-            if line:
-                self.log_message.emit(line)
+        for raw_line in text.splitlines():
+            stripped_line = raw_line.strip()
+            if stripped_line:
+                self.log_message.emit(stripped_line)
 
     def _read_log_file(self):
         path = self._log_path
@@ -546,10 +546,11 @@ class MQTTBrokerRuntime(QObject):
                 self._log_position = stream.tell()
         except OSError:
             return
-        for line in data.decode("utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if line:
-                self.log_message.emit(line)
+        for raw_line in data.decode(
+                "utf-8", errors="replace").splitlines():
+            stripped_line = raw_line.strip()
+            if stripped_line:
+                self.log_message.emit(stripped_line)
 
     def _on_finished(self, process, exit_code):
         if process is not self._process:

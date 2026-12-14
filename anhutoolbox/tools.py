@@ -2217,7 +2217,7 @@ class ChecksumTool(QWidget):
         data = self._get_bytes()
         if data is None:
             for le in self._cs_results.values():
-                le.setText("" if self._cs_input.toPlainText().strip() else "")
+                le.setText("")
             return
 
         self._cs_results["CRC16 (Modbus)"].setText(f"{self._crc16_modbus(data):04X}")
@@ -3556,7 +3556,7 @@ class NetworkTool(QWidget):
         metrics = self._capture_table.fontMetrics()
         digits = max(
             3,
-            max(len(str(int(packet["number"]))) for packet in packets),
+            *(len(str(int(packet["number"]))) for packet in packets),
         )
         required_width = (
             metrics.horizontalAdvance("9" * digits) + 24
@@ -4297,7 +4297,8 @@ class NetworkTool(QWidget):
                 cmd = ["ping", "-c", "1", "-W", "1", ip]
             r = subprocess.run(
                 cmd, capture_output=True, timeout=3,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                check=False)
             return r.returncode == 0
         except Exception:
             return False

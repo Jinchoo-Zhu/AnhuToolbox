@@ -113,6 +113,8 @@ class _RemoteCodeEditor(QPlainTextEdit):
 class RemoteFileEditorDialog(QDialog):
     """Edit one remote UTF-8 file and save changes after short idle periods."""
 
+    _HEADER_DOUBLE_CLICK_HEIGHT = 58
+
     def __init__(
         self,
         path,
@@ -140,6 +142,10 @@ class RemoteFileEditorDialog(QDialog):
         self._applying_text = False
 
         self.setWindowTitle("编辑远程文件 - {}".format(self._name))
+        self.setWindowFlag(
+            Qt.WindowType.WindowMinimizeButtonHint, True)
+        self.setWindowFlag(
+            Qt.WindowType.WindowMaximizeButtonHint, True)
         self.setMinimumSize(700, 460)
         self.resize(1020, 700)
         self.setStyleSheet("""
@@ -209,6 +215,23 @@ class RemoteFileEditorDialog(QDialog):
         self._save_timer.setInterval(max(150, int(autosave_delay_ms)))
         self._save_timer.timeout.connect(self._flush_save)
         QTimer.singleShot(0, self._load_file)
+
+    def _toggle_maximized(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def mouseDoubleClickEvent(self, event):
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and event.position().y()
+            <= self._HEADER_DOUBLE_CLICK_HEIGHT
+        ):
+            self._toggle_maximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def _set_status(self, text, state="normal"):
         self.status_label.setText(str(text))

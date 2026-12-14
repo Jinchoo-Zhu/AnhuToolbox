@@ -40,11 +40,18 @@ class _FakeProtector:
 
 
 class _TestSSHServer(asyncssh.SSHServer):
-    def __init__(self, *, password="secret", user_key=None):
+    def __init__(self, *, password="secret", user_key=None, banner=""):
         self.password = password
         self.user_key = user_key
+        self.banner = banner
+        self.connection = None
+
+    def connection_made(self, connection):
+        self.connection = connection
 
     def begin_auth(self, username):
+        if self.banner and self.connection is not None:
+            self.connection.send_auth_banner(self.banner)
         return True
 
     def password_auth_supported(self):
@@ -77,10 +84,13 @@ class _TestSSHServer(asyncssh.SSHServer):
 
 
 class _LocalSSHServer:
-    def __init__(self, *, host_key, password="secret", user_key=None):
+    def __init__(
+        self, *, host_key, password="secret", user_key=None, banner="",
+    ):
         self.host_key = host_key
         self.password = password
         self.user_key = user_key
+        self.banner = banner
         self.port = None
         self._ready = threading.Event()
         self._stop = threading.Event()
@@ -119,7 +129,10 @@ class _LocalSSHServer:
             0,
             server_host_keys=[self.host_key],
             server_factory=lambda: _TestSSHServer(
-                password=self.password, user_key=self.user_key),
+                password=self.password,
+                user_key=self.user_key,
+                banner=self.banner,
+            ),
             encoding=None,
         )
         self.port = listener.get_port()
@@ -235,6 +248,7 @@ class RemoteSSHRuntimeTests(unittest.TestCase):
         candidate = required.at(0)[0]
         self.assertEqual(candidate.hostname, "127.0.0.1")
         self.assertEqual(candidate.port, server.port)
+        self.assertEqual(candidate.algorithm, "ssh-ed25519")
         self.assertEqual(
             candidate.fingerprint,
             server.host_key.get_fingerprint("sha256"),
@@ -278,6 +292,27 @@ class RemoteSSHRuntimeTests(unittest.TestCase):
         self.assertEqual(metadata["columns"], 101)
         self.assertEqual(metadata["rows"], 31)
         self.assertEqual(metadata["hostname"], "127.0.0.1")
+        worker.request_disconnect()
+        self.assertTrue(worker.wait(5000))
+
+    def test_authentication_banner_is_forwarded_to_the_terminal(self):
+        server = self._server(
+            host_key=asyncssh.generate_private_key("ssh-ed25519"),
+            banner=(
+                "Authorized users only.\r\n"
+                "All activities may be monitored and reported."
+            ),
+        )
+        host = self._host(server.port)
+        self._trust_server_key(server)
+        worker = self._worker(host.id)
+        banners = QSignalSpy(worker.auth_banner_received)
+        connected = QSignalSpy(worker.connected)
+        worker.start()
+        self.assertTrue(self._wait_for_signal(banners))
+        self.assertTrue(self._wait_for_signal(connected))
+        self.assertIn("Authorized users only.", banners.at(0)[0])
+        self.assertIn("All activities may be monitored", banners.at(0)[0])
         worker.request_disconnect()
         self.assertTrue(worker.wait(5000))
 

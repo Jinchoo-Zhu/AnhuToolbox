@@ -110,6 +110,8 @@ a = Analysis(
            ('anhutoolbox/assets/http_edit.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/http_close.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/folder.svg', 'anhutoolbox/assets'),
+           ('anhutoolbox/assets/remote_tree_branch_closed.svg', 'anhutoolbox/assets'),
+           ('anhutoolbox/assets/remote_tree_branch_open.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/remote_parent.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/remote_transfer_history.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/password_show.svg', 'anhutoolbox/assets'),

@@ -2745,14 +2745,20 @@ class HTTPPage(QWidget):
         if resolver is not None:
             resolver.raise_if_invalid()
 
-        for name, value in configured_headers:
-            name = name.strip()
-            value = value.strip()
-            if not _HEADER_NAME.fullmatch(name):
-                raise ValueError("Header 名称不合法：{}".format(name))
-            if any(char in value for char in ("\r", "\n", "\x00")):
-                raise ValueError("Header 值不能包含换行或控制字符：{}".format(name))
-            headers[name] = value
+        for raw_name, raw_value in configured_headers:
+            header_name = raw_name.strip()
+            header_value = raw_value.strip()
+            if not _HEADER_NAME.fullmatch(header_name):
+                raise ValueError(
+                    "Header 名称不合法：{}".format(header_name))
+            if any(
+                char in header_value
+                for char in ("\r", "\n", "\x00")
+            ):
+                raise ValueError(
+                    "Header 值不能包含换行或控制字符：{}".format(
+                        header_name))
+            headers[header_name] = header_value
 
         if auth_type == "Bearer":
             if not auth_token:

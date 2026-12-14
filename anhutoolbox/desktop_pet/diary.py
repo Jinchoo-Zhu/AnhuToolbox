@@ -135,9 +135,9 @@ class DiaryDB:
                 self._con = sqlite3.connect(self.path)
                 self._con.execute("PRAGMA journal_mode=WAL")
                 self._init_tables()
-            except Exception as e:
+            except Exception:
                 traceback.print_exc()
-                raise e
+                raise
         return self._con
 
     def _init_tables(self):

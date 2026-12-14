@@ -364,24 +364,24 @@ async def _recognize_image(
 
 def _clean_ocr_text(text):
     lines = []
-    for line in str(text or "").replace("\r", "\n").split("\n"):
-        line = re.sub(r"[ \t]+", " ", line).strip()
-        line = re.sub(
+    for raw_line in str(text or "").replace("\r", "\n").split("\n"):
+        cleaned_line = re.sub(r"[ \t]+", " ", raw_line).strip()
+        cleaned_line = re.sub(
             r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])",
-            "", line,
+            "", cleaned_line,
         )
-        line = re.sub(
+        cleaned_line = re.sub(
             r"(?<=[\u3400-\u9fff]) +"
             r"(?=[，。；：、！？）》」』】])",
-            "", line,
+            "", cleaned_line,
         )
-        line = re.sub(
+        cleaned_line = re.sub(
             r"(?<=[（《「『【]) +(?=[\u3400-\u9fff])",
-            "", line,
+            "", cleaned_line,
         )
-        if not _pdf_meaningful_chars(line):
+        if not _pdf_meaningful_chars(cleaned_line):
             continue
-        lines.append(line)
+        lines.append(cleaned_line)
     return "\n".join(lines)
 
 

@@ -56,12 +56,17 @@ async def _await_or_stop(awaitable, stop_event):
 
 
 class _StrictHostKeyClient(asyncssh.SSHClient):
-    def __init__(self):
+    def __init__(self, auth_banner_callback=None):
         self.captured_key = None
+        self._auth_banner_callback = auth_banner_callback
 
     def validate_host_public_key(self, host, addr, port, key):
         self.captured_key = key
         return False
+
+    def auth_banner_received(self, msg, lang):
+        if self._auth_banner_callback is not None:
+            self._auth_banner_callback(str(msg), str(lang))
 
 
 def _candidate_from_key(hostname, port, key):
@@ -70,10 +75,15 @@ def _candidate_from_key(hostname, port, key):
         fingerprint = key.get_fingerprint("sha256")
     except Exception as exc:
         raise RemoteSSHError("无法读取服务器主机密钥。") from exc
+    algorithm = key.algorithm
+    if isinstance(algorithm, bytes):
+        algorithm = algorithm.decode("ascii", "replace")
+    else:
+        algorithm = str(algorithm)
     return HostKeyCandidate(
         hostname=str(hostname),
         port=int(port),
-        algorithm=str(key.algorithm),
+        algorithm=algorithm,
         public_key=public_key,
         fingerprint=str(fingerprint),
     )
@@ -103,11 +113,12 @@ async def open_strict_connection(
     *,
     connect_timeout=15.0,
     login_timeout=30.0,
+    on_auth_banner=None,
 ):
     """Open a connection using only pinned in-memory host keys."""
     credentials = store.credentials(host.id)
     trusted_keys = store.list_host_keys(host.hostname, host.port)
-    client = _StrictHostKeyClient()
+    client = _StrictHostKeyClient(on_auth_banner)
     known_hosts_data = "\n".join(known_host_lines(
         trusted_keys, host.hostname, host.port)).encode("utf-8")
     kwargs = {
@@ -218,6 +229,7 @@ class SSHSessionWorker(QThread):
     """Owns one SSH connection and exposes a thread-safe terminal API."""
 
     connected = Signal(object)
+    auth_banner_received = Signal(str)
     output_received = Signal(bytes)
     stderr_received = Signal(bytes)
     host_key_required = Signal(object)
@@ -429,6 +441,8 @@ class SSHSessionWorker(QThread):
             self._stop_event,
             connect_timeout=self._connect_timeout,
             login_timeout=self._login_timeout,
+            on_auth_banner=lambda message, _lang:
+            self.auth_banner_received.emit(message),
         )
 
     async def _pump_process(self, process):

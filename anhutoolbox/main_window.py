@@ -3414,9 +3414,12 @@ class MainWindow(QMainWindow):
 
     def _get_local_ip(self):
         try:
-            s = socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8",80)); ip = s.getsockname()[0]; s.close(); return ip
-        except: return "127.0.0.1"
+            with socket.socket(
+                    socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(("8.8.8.8", 80))
+                return sock.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
 
     def _disconnect_stream_worker(self, mode, index):
         worker = self._stream_worker_for(mode, index)

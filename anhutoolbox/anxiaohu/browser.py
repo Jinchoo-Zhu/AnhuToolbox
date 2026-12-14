@@ -365,9 +365,10 @@ class BrowserDownloadsDialog(QDialog):
                 "继续" if self._browser_window.download_is_paused(
                     info["download_id"]) else "暂停")
             pause_button.setObjectName("browserDownloadAction")
+            was_paused = pause_button.text() == "继续"
             pause_button.clicked.connect(
                 lambda _checked=False, did=info["download_id"],
-                paused=pause_button.text() == "继续":
+                paused=was_paused:
                 self._browser_window.set_download_paused(did, not paused))
             actions.addWidget(pause_button)
             cancel_button = QPushButton("取消")

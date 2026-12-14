@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import settings as app_settings
-from ..dialogs import ask_yes_no
+from ..dialogs import ask_yes_no, get_text
 from ..styles import _find_assets_dir
 from .command_panel import CommandLibraryPanel
 from .host_dialog import RemoteHostDialog
@@ -62,6 +62,7 @@ from .worker_utils import (
 _HOST_ID_ROLE = Qt.ItemDataRole.UserRole
 _ITEM_KIND_ROLE = Qt.ItemDataRole.UserRole + 1
 _HOST_SEARCH_ROLE = Qt.ItemDataRole.UserRole + 2
+_GROUP_NAME_ROLE = Qt.ItemDataRole.UserRole + 3
 
 
 def _live_qobject(value):
@@ -765,6 +766,7 @@ class RemoteSessionView(QWidget):
         self.connected = False
         self.terminal.set_connected(False)
         self.command_panel.set_connected(False)
+        self.content_tabs.hide()
         self.reconnect_button.hide()
         self._set_state("正在连接", "connecting")
 
@@ -789,6 +791,7 @@ class RemoteSessionView(QWidget):
         self.connected = True
         self.terminal.set_connected(True)
         self.command_panel.set_connected(True)
+        self.content_tabs.show()
         self.reconnect_button.hide()
         self._set_state("已连接", "ok")
         server = str(details.get("server_version") or "").strip()
@@ -802,6 +805,7 @@ class RemoteSessionView(QWidget):
         self.connected = False
         self.terminal.set_connected(False)
         self.command_panel.set_connected(False)
+        self.content_tabs.hide()
         summary = "已断开"
         if isinstance(details, dict) and details.get("summary"):
             summary = "已断开：{}".format(details["summary"])
@@ -814,6 +818,7 @@ class RemoteSessionView(QWidget):
         self.connected = False
         self.terminal.set_connected(False)
         self.command_panel.set_connected(False)
+        self.content_tabs.hide()
         self._set_state("连接失败", "error")
         self.reconnect_button.show()
         self._position_reconnect_overlay()
@@ -906,6 +911,7 @@ class RemoteIdleWorkspace(QWidget):
         self.command_panel.set_session_name("未连接")
         self.command_panel.set_connected(False)
         self.content_tabs.addTab(self.command_panel, "命令")
+        self.content_tabs.hide()
         splitter.addWidget(self.content_tabs)
         splitter.setStretchFactor(0, 7)
         splitter.setStretchFactor(1, 3)
@@ -1036,29 +1042,23 @@ class RemoteOperationsPage(QWidget):
         self._host_tree.setObjectName("remoteHostTree")
         self._host_tree.setHeaderHidden(True)
         self._host_tree.setColumnCount(1)
-        self._host_tree.setIndentation(0)
-        self._host_tree.setRootIsDecorated(False)
-        self._host_tree.setItemsExpandable(False)
+        self._host_tree.setIndentation(16)
+        self._host_tree.setRootIsDecorated(True)
+        self._host_tree.setItemsExpandable(True)
+        self._host_tree.setAnimated(True)
+        self._host_tree.setIconSize(QSize(16, 16))
         self._host_tree.setContextMenuPolicy(
             Qt.ContextMenuPolicy.CustomContextMenu)
         self._host_tree.customContextMenuRequested.connect(
             self._show_host_menu)
         self._host_tree.itemDoubleClicked.connect(
-            lambda item, _column: self._connect_selected())
+            self._on_host_item_double_clicked)
 
-        self._host_splitter = QSplitter(Qt.Orientation.Vertical)
-        self._host_splitter.setObjectName("remoteHostSidebarSplitter")
-        self._host_splitter.setChildrenCollapsible(False)
-        self._host_splitter.setHandleWidth(1)
-        self._host_splitter.addWidget(self._host_tree)
         self._host_inspector = RemoteHostInspector()
         self._host_inspector.monitor_requested.connect(
             self._show_active_monitor)
-        self._host_splitter.addWidget(self._host_inspector)
-        self._host_splitter.setStretchFactor(0, 4)
-        self._host_splitter.setStretchFactor(1, 6)
-        self._host_splitter.setSizes([300, 0])
-        host_layout.addWidget(self._host_splitter, 1)
+        host_layout.addWidget(self._host_tree, 1)
+        host_layout.addWidget(self._host_inspector, 0)
 
         splitter.addWidget(self.host_panel)
 
@@ -1273,6 +1273,27 @@ class RemoteOperationsPage(QWidget):
             }
         """)
         QTimer.singleShot(0, self._position_transfer_overlays)
+        branch_assets = _find_assets_dir().replace("\\", "/")
+        self._host_tree.setStyleSheet(
+            """
+            QTreeWidget#remoteHostTree { show-decoration-selected: 0; }
+            QTreeWidget#remoteHostTree::branch {
+                background: #FFFFFF;
+                border: 0;
+            }
+            QTreeWidget#remoteHostTree::branch:selected,
+            QTreeWidget#remoteHostTree::branch:focus {
+                background: #FFFFFF;
+                border: 0;
+            }
+            QTreeWidget#remoteHostTree::branch:has-children:closed {
+                image: url("__ASSETS__/remote_tree_branch_closed.svg");
+            }
+            QTreeWidget#remoteHostTree::branch:has-children:open {
+                image: url("__ASSETS__/remote_tree_branch_open.svg");
+            }
+            """.replace("__ASSETS__", branch_assets)
+        )
         # The main window moves this panel into the application sidebar. Keep
         # its own styles so controls look identical after leaving this page.
         self.host_panel.setStyleSheet(self.styleSheet())
@@ -1377,20 +1398,55 @@ class RemoteOperationsPage(QWidget):
 
     def _reload_hosts(self, selected_id=None):
         selected_id = selected_id or self._selected_host_id()
+        expanded_groups = {
+            str(group.data(0, _GROUP_NAME_ROLE) or "")
+            for group in (
+                self._host_tree.topLevelItem(index)
+                for index in range(self._host_tree.topLevelItemCount())
+            )
+            if group.isExpanded()
+        }
+        known_groups = {
+            str(group.data(0, _GROUP_NAME_ROLE) or "")
+            for group in (
+                self._host_tree.topLevelItem(index)
+                for index in range(self._host_tree.topLevelItemCount())
+            )
+        }
         self._host_tree.clear()
         self._host_items = {}
         try:
             hosts = self._store.list_hosts()
         except RemoteStoreError:
             hosts = []
-        groups = {}
+        try:
+            group_names = self._store.list_group_names()
+        except RemoteStoreError:
+            group_names = []
+        groups = {name: [] for name in group_names}
         for host in hosts:
             groups.setdefault(host.group_name or "默认分组", []).append(host)
-        for group_name in sorted(groups, key=str.casefold):
+        ordered_groups = sorted(
+            groups,
+            key=lambda name: (
+                name != "默认分组",
+                name.casefold(),
+            ),
+        )
+        folder_icon = QIcon(os.path.join(
+            _find_assets_dir(), "folder.svg"))
+        ssh_icon = QIcon(os.path.join(
+            _find_assets_dir(), "browser_globe.svg"))
+        rdp_icon = QIcon(os.path.join(
+            _find_assets_dir(), "http_environment.svg"))
+        for group_name in ordered_groups:
             group_item = QTreeWidgetItem([group_name])
             group_item.setData(0, _ITEM_KIND_ROLE, "group")
+            group_item.setData(0, _GROUP_NAME_ROLE, group_name)
             group_item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled)
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable)
+            group_item.setIcon(0, folder_icon)
             font = group_item.font(0)
             font.setBold(True)
             group_item.setFont(0, font)
@@ -1414,6 +1470,12 @@ class RemoteOperationsPage(QWidget):
                 item = QTreeWidgetItem([prefix + host.name])
                 item.setData(0, _ITEM_KIND_ROLE, "host")
                 item.setData(0, _HOST_ID_ROLE, host.id)
+                item.setIcon(
+                    0,
+                    rdp_icon
+                    if host.connection_type == "rdp"
+                    else ssh_icon,
+                )
                 item.setData(
                     0,
                     _HOST_SEARCH_ROLE,
@@ -1434,23 +1496,41 @@ class RemoteOperationsPage(QWidget):
                 self._host_items[host.id] = item
                 if host.id == selected_id:
                     self._host_tree.setCurrentItem(item)
-            group_item.setExpanded(True)
+            group_item.setExpanded(
+                group_name not in known_groups
+                or group_name in expanded_groups)
         self._filter_hosts(self._search.text())
 
     def _filter_hosts(self, text):
         needle = str(text or "").strip().casefold()
         for index in range(self._host_tree.topLevelItemCount()):
             group = self._host_tree.topLevelItem(index)
+            group_matches = bool(
+                needle and needle in group.text(0).casefold())
             visible_children = 0
             for child_index in range(group.childCount()):
                 child = group.child(child_index)
                 searchable = str(
                     child.data(0, _HOST_SEARCH_ROLE) or child.text(0)
                 ).casefold()
-                visible = not needle or needle in searchable
+                visible = (
+                    not needle
+                    or group_matches
+                    or needle in searchable)
                 child.setHidden(not visible)
                 visible_children += int(visible)
-            group.setHidden(visible_children == 0)
+            group.setHidden(
+                bool(needle)
+                and visible_children == 0
+                and not group_matches)
+            if needle and not group.isHidden():
+                group.setExpanded(True)
+
+    def _on_host_item_double_clicked(self, item, _column):
+        if item is None or item.data(0, _ITEM_KIND_ROLE) != "host":
+            return
+        self._host_tree.setCurrentItem(item)
+        self._connect_selected()
 
     def _selected_host_id(self):
         item = self._host_tree.currentItem()
@@ -1458,6 +1538,12 @@ class RemoteOperationsPage(QWidget):
             return None
         value = item.data(0, _HOST_ID_ROLE)
         return str(value) if value else None
+
+    def _selected_group_name(self):
+        item = self._host_tree.currentItem()
+        if item is None or item.data(0, _ITEM_KIND_ROLE) != "group":
+            return ""
+        return str(item.data(0, _GROUP_NAME_ROLE) or "")
 
     def _selected_host(self):
         host_id = self._selected_host_id()
@@ -1470,10 +1556,14 @@ class RemoteOperationsPage(QWidget):
 
     def _build_new_host_menu(self):
         menu = QMenu(self)
+        group_action = QAction("新建分组…", menu)
+        group_action.setData("__new_group__")
         ssh_action = QAction("SSH 连接(Linux)", menu)
         ssh_action.setData("ssh")
         rdp_action = QAction("远程桌面连接(Windows)", menu)
         rdp_action.setData("rdp")
+        menu.addAction(group_action)
+        menu.addSeparator()
         menu.addAction(ssh_action)
         menu.addAction(rdp_action)
         return menu
@@ -1488,7 +1578,91 @@ class RemoteOperationsPage(QWidget):
             menu.deleteLater()
         if chosen is None:
             return
-        self._open_new_host_dialog(str(chosen.data() or "ssh"))
+        choice = str(chosen.data() or "ssh")
+        if choice == "__new_group__":
+            self._create_group()
+            return
+        self._open_new_host_dialog(choice)
+
+    def _create_group(self):
+        name, accepted = get_text(
+            self, "新建分组", "分组名称：")
+        if not accepted:
+            return
+        try:
+            group_name = self._store.create_group(name)
+        except RemoteStoreError as exc:
+            QMessageBox.warning(self, "新建分组失败", str(exc))
+            return
+        self._reload_hosts()
+        self._select_group(group_name)
+
+    def _rename_group(self, group_name):
+        new_name, accepted = get_text(
+            self,
+            "修改分组",
+            "分组名称：",
+            str(group_name),
+        )
+        if not accepted:
+            return
+        try:
+            renamed = self._store.rename_group(group_name, new_name)
+        except RemoteStoreError as exc:
+            QMessageBox.warning(self, "修改分组失败", str(exc))
+            return
+        self._reload_hosts()
+        self._select_group(renamed)
+
+    def _delete_group(self, group_name):
+        try:
+            hosts = self._store.list_hosts(group_name=group_name)
+        except RemoteStoreError as exc:
+            QMessageBox.warning(self, "删除分组失败", str(exc))
+            return
+        active_hosts = [
+            host for host in hosts if self._host_has_session(host.id)]
+        if active_hosts:
+            QMessageBox.information(
+                self,
+                "无法删除分组",
+                "分组内仍有打开的终端：{}。\n"
+                "请先关闭这些终端标签页，再删除分组。".format(
+                    "、".join(host.name for host in active_hosts)),
+            )
+            return
+        if hosts:
+            target = (
+                "确定删除分组“{}”及其下 {} 台服务器"
+                "（包含保存的主机密钥）吗？此操作不可撤销。"
+            ).format(group_name, len(hosts))
+        else:
+            target = "确定删除空分组“{}”吗？".format(group_name)
+        if not ask_yes_no(
+                self,
+                "删除分组",
+                target,
+                confirm_text="删除",
+                danger=True):
+            return
+        try:
+            self._store.delete_group(group_name)
+        except RemoteStoreError as exc:
+            QMessageBox.warning(self, "删除分组失败", str(exc))
+            return
+        self._reload_hosts()
+
+    def _select_group(self, group_name):
+        for index in range(self._host_tree.topLevelItemCount()):
+            item = self._host_tree.topLevelItem(index)
+            if (
+                    item.data(0, _ITEM_KIND_ROLE) == "group"
+                    and str(item.data(0, _GROUP_NAME_ROLE) or "")
+                    == group_name):
+                self._host_tree.setCurrentItem(item)
+                item.setExpanded(True)
+                self._host_tree.scrollToItem(item)
+                return
 
     def _open_new_host_dialog(self, connection_type):
         dialog = RemoteHostDialog(
@@ -1566,9 +1740,15 @@ class RemoteOperationsPage(QWidget):
 
     def _show_host_menu(self, position):
         item = self._host_tree.itemAt(position)
-        if item is None or item.data(0, _ITEM_KIND_ROLE) != "host":
+        if item is None:
             return
+        item_kind = item.data(0, _ITEM_KIND_ROLE)
         self._host_tree.setCurrentItem(item)
+        if item_kind == "group":
+            self._show_group_menu(item, position)
+            return
+        if item_kind != "host":
+            return
         menu = QMenu(self)
         connect_action = QAction("连接", menu)
         connect_action.triggered.connect(self._connect_selected)
@@ -1587,6 +1767,28 @@ class RemoteOperationsPage(QWidget):
             menu.addSeparator()
             menu.addAction(forget_action)
         menu.addAction(delete_action)
+        menu.exec(self._host_tree.viewport().mapToGlobal(position))
+
+    def _build_group_menu(self, group_name):
+        menu = QMenu(self)
+        rename_action = QAction("修改分组…", menu)
+        rename_action.triggered.connect(
+            lambda _checked=False, name=group_name:
+            self._rename_group(name))
+        delete_action = QAction("删除分组…", menu)
+        delete_action.triggered.connect(
+            lambda _checked=False, name=group_name:
+            self._delete_group(name))
+        menu.addAction(rename_action)
+        menu.addSeparator()
+        menu.addAction(delete_action)
+        return menu
+
+    def _show_group_menu(self, item, position):
+        group_name = str(item.data(0, _GROUP_NAME_ROLE) or "")
+        if not group_name:
+            return
+        menu = self._build_group_menu(group_name)
         menu.exec(self._host_tree.viewport().mapToGlobal(position))
 
     def _host_has_session(self, host_id):
@@ -1668,10 +1870,11 @@ class RemoteOperationsPage(QWidget):
         if self._closing or view.session_token not in self._sessions:
             return
         previous = view.worker
-        if previous is not None and previous.isRunning():
+        if worker_is_running(previous):
             previous.force_stop()
             self._retain_closing_worker(previous)
         view.begin_connecting()
+        self._refresh_session_inspector()
         worker = self._worker_factory(self._store, view.host.id)
         worker.setParent(self)
         view.worker = worker
@@ -1683,6 +1886,12 @@ class RemoteOperationsPage(QWidget):
         worker.stderr_received.connect(
             lambda data, token=token, worker=worker:
             self._session_output(token, worker, data))
+        auth_banner_signal = getattr(
+            worker, "auth_banner_received", None)
+        if auth_banner_signal is not None:
+            auth_banner_signal.connect(
+                lambda message, token=token, worker=worker:
+                self._session_auth_banner(token, worker, message))
         worker.state_changed.connect(
             lambda text, token=token, worker=worker:
             self._session_state(token, worker, text))
@@ -1715,6 +1924,16 @@ class RemoteOperationsPage(QWidget):
         view = self._session_for_token(token)
         if view is not None:
             view.terminal.feed(bytes(data))
+
+    def _session_auth_banner(self, token, worker, message):
+        if not self._current_session_worker(token, worker):
+            return
+        view = self._session_for_token(token)
+        text = str(message or "").replace("\r\n", "\n")
+        text = text.replace("\r", "\n").rstrip("\n")
+        if view is not None and text:
+            view.terminal.feed(
+                (text.replace("\n", "\r\n") + "\r\n").encode("utf-8"))
 
     def _session_state(self, token, worker, text):
         if not self._current_session_worker(token, worker):
@@ -1826,7 +2045,30 @@ class RemoteOperationsPage(QWidget):
             view.mark_error(str(exc))
             return
         view.append_notice("主机密钥已固定，正在建立 SSH 会话。")
-        QTimer.singleShot(0, lambda: self._start_worker(view))
+        view.set_state("正在建立 SSH 会话")
+        self._refresh_session_inspector()
+        self._restart_worker_after_host_key_trust(view, worker)
+
+    def _restart_worker_after_host_key_trust(self, view, previous):
+        """Reconnect after trusting a key without racing the retired worker."""
+        token = view.session_token
+        if token not in self._sessions:
+            return
+        if getattr(view, "_host_key_restart_scheduled", False):
+            return
+        view._host_key_restart_scheduled = True
+
+        def launch_replacement():
+            view._host_key_restart_scheduled = False
+            if self._closing or token not in self._sessions:
+                return
+            self._start_worker(view)
+
+        if worker_is_running(previous):
+            previous.finished.connect(
+                lambda: QTimer.singleShot(0, launch_replacement))
+        else:
+            QTimer.singleShot(0, launch_replacement)
 
     def _auxiliary_host_key_required(self, view, candidate, service):
         if view.session_token not in self._sessions:
@@ -1890,7 +2132,6 @@ class RemoteOperationsPage(QWidget):
         view = self._session_tabs.currentWidget()
         if not isinstance(view, RemoteSessionView):
             self._host_inspector.hide()
-            self._host_splitter.setSizes([1, 0])
             return
         self._host_inspector.set_session(
             view.host, view.status_label.text(), view._state)
@@ -1899,7 +2140,6 @@ class RemoteOperationsPage(QWidget):
         else:
             self._host_inspector.clear_metrics()
         self._host_inspector.show()
-        self._host_splitter.setSizes([260, 360])
 
     def cleanup(self):
         if self._cleanup_complete:

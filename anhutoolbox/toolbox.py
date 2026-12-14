@@ -122,10 +122,10 @@ def load_categories(tools_dir):
         cats = data.get("categories") if isinstance(data, dict) else None
         if isinstance(cats, list):
             result = []
-            for c in cats:
-                c = str(c).strip()
-                if c and c not in result:
-                    result.append(c)
+            for raw_category in cats:
+                category = str(raw_category).strip()
+                if category and category not in result:
+                    result.append(category)
             return result
     except Exception:
         pass

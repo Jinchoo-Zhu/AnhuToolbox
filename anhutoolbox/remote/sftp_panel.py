@@ -6,7 +6,7 @@ import os
 import posixpath
 import re
 
-from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QSize, Qt, Signal
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStyle,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTreeWidget,
@@ -36,6 +37,28 @@ from ..styles import _find_assets_dir
 from .file_editor import RemoteFileEditorDialog
 from .sftp import SFTPWorker
 from .worker_utils import stop_worker
+
+
+class _RemoteNameItemDelegate(QStyledItemDelegate):
+    """Keep the inline rename editor inside the filename row."""
+
+    def createEditor(self, parent, option, index):
+        if index.column() != 0:
+            return super().createEditor(parent, option, index)
+        editor = QLineEdit(parent)
+        editor.setObjectName("remoteSftpNameEditor")
+        editor.setFrame(False)
+        editor.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        editor.setTextMargins(4, 0, 4, 0)
+        return editor
+
+    def updateEditorGeometry(self, editor, option, index):
+        if index.column() != 0:
+            super().updateEditorGeometry(editor, option, index)
+            return
+        # Leave the row icon visible and start the editor at the filename text.
+        editor.setGeometry(option.rect.adjusted(22, 1, -2, -1))
 
 
 class RemoteFileBrowser(QWidget):
@@ -77,6 +100,7 @@ class RemoteFileBrowser(QWidget):
         self._drop_upload_active = False
         self._drop_status_before = ""
         self._drop_preview_active = False
+        self._populating_table = False
         self._build_ui()
         self._configure_drop_targets()
         self._reset_directory_tree()
@@ -120,7 +144,7 @@ class RemoteFileBrowser(QWidget):
         self.rename_button.clicked.connect(self._rename)
         self.delete_button = QPushButton("删除")
         self.delete_button.setObjectName("remoteSftpDeleteButton")
-        self.delete_button.clicked.connect(self._delete)
+        self.delete_button.clicked.connect(self._delete_selected)
         toolbar.addWidget(self.back_button)
         toolbar.addWidget(self.path_edit, 1)
         toolbar.addWidget(self.refresh_button)
@@ -157,7 +181,7 @@ class RemoteFileBrowser(QWidget):
         self.table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection)
+            QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(False)
@@ -170,6 +194,8 @@ class RemoteFileBrowser(QWidget):
         self.table.horizontalHeader().setFont(
             QFont(FONT_UI, 9, QFont.Weight.DemiBold))
         self.table.setIconSize(QSize(16, 16))
+        self.table.setItemDelegateForColumn(
+            0, _RemoteNameItemDelegate(self.table))
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -202,10 +228,20 @@ class RemoteFileBrowser(QWidget):
                 padding: 4px 6px;
                 font-size: 12px;
             }
+            QLineEdit#remoteSftpNameEditor {
+                min-height: 0px;
+                padding: 0 4px;
+                border: 1px solid #4B82D0;
+                border-radius: 2px;
+                background: #FFFFFF;
+                color: #1A1A1A;
+                selection-background-color: #5B91E8;
+            }
             """
         )
         self.table.cellDoubleClicked.connect(self._open_row)
         self.table.itemSelectionChanged.connect(self._sync_actions)
+        self.table.itemChanged.connect(self._on_name_item_changed)
         self.table.setContextMenuPolicy(
             Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(
@@ -286,6 +322,22 @@ class RemoteFileBrowser(QWidget):
 
     def eventFilter(self, watched, event):
         event_type = event.type()
+        if watched is self.table and event_type == QEvent.Type.KeyPress:
+            entries = self._selected_entries()
+            can_browse = self._connected and not self._loading_directory
+            if event.key() == Qt.Key.Key_F2 and can_browse:
+                if len(entries) == 1:
+                    self._rename()
+                elif len(entries) > 1:
+                    self.status_label.setText("F2 一次只能重命名一个项目")
+                return True
+            if (
+                event.key() == Qt.Key.Key_Delete
+                and can_browse
+                and entries
+            ):
+                self._delete_selected()
+                return True
         if event_type == QEvent.Type.DragEnter:
             self.dragEnterEvent(event)
             return event.isAccepted()
@@ -760,45 +812,54 @@ class RemoteFileBrowser(QWidget):
         self.navigate(posixpath.dirname(self._current_path) or "/")
 
     def _populate(self, entries):
-        self.table.setRowCount(0)
-        folder_icon = self.style().standardIcon(
-            QStyle.StandardPixmap.SP_DirIcon)
-        file_icon = self.style().standardIcon(
-            QStyle.StandardPixmap.SP_FileIcon)
-        for entry in entries:
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            name = str(entry.name)
-            name_item = QTableWidgetItem(name)
-            name_item.setIcon(folder_icon if entry.is_dir else file_icon)
-            name_item.setData(Qt.ItemDataRole.UserRole, entry.path)
-            name_item.setData(Qt.ItemDataRole.UserRole + 1, entry.is_dir)
-            name_item.setData(Qt.ItemDataRole.UserRole + 2, entry.is_symlink)
-            name_item.setToolTip(entry.path)
-            size_item = QTableWidgetItem(
-                "" if entry.is_dir else _format_size(entry.size))
-            type_text = "文件夹" if entry.is_dir else "文件"
-            if entry.is_symlink:
-                type_text = "链接"
-            type_item = QTableWidgetItem(type_text)
-            modified_item = QTableWidgetItem(_format_time(entry.mtime))
-            mode_item = QTableWidgetItem(str(entry.permissions))
-            owner_item = QTableWidgetItem(str(entry.owner))
-            for item in (
-                name_item,
-                size_item,
-                type_item,
-                modified_item,
-                mode_item,
-                owner_item,
-            ):
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.table.setItem(row, 0, name_item)
-            self.table.setItem(row, 1, size_item)
-            self.table.setItem(row, 2, type_item)
-            self.table.setItem(row, 3, modified_item)
-            self.table.setItem(row, 4, mode_item)
-            self.table.setItem(row, 5, owner_item)
+        self._populating_table = True
+        try:
+            self.table.setRowCount(0)
+            folder_icon = self.style().standardIcon(
+                QStyle.StandardPixmap.SP_DirIcon)
+            file_icon = self.style().standardIcon(
+                QStyle.StandardPixmap.SP_FileIcon)
+            for entry in entries:
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                name = str(entry.name)
+                name_item = QTableWidgetItem(name)
+                name_item.setIcon(
+                    folder_icon if entry.is_dir else file_icon)
+                name_item.setData(Qt.ItemDataRole.UserRole, entry.path)
+                name_item.setData(
+                    Qt.ItemDataRole.UserRole + 1, entry.is_dir)
+                name_item.setData(
+                    Qt.ItemDataRole.UserRole + 2, entry.is_symlink)
+                name_item.setToolTip(entry.path)
+                name_item.setFlags(
+                    name_item.flags() | Qt.ItemFlag.ItemIsEditable)
+                size_item = QTableWidgetItem(
+                    "" if entry.is_dir else _format_size(entry.size))
+                type_text = "文件夹" if entry.is_dir else "文件"
+                if entry.is_symlink:
+                    type_text = "链接"
+                type_item = QTableWidgetItem(type_text)
+                modified_item = QTableWidgetItem(_format_time(entry.mtime))
+                mode_item = QTableWidgetItem(str(entry.permissions))
+                owner_item = QTableWidgetItem(str(entry.owner))
+                for item in (
+                    size_item,
+                    type_item,
+                    modified_item,
+                    mode_item,
+                    owner_item,
+                ):
+                    item.setFlags(
+                        item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(row, 0, name_item)
+                self.table.setItem(row, 1, size_item)
+                self.table.setItem(row, 2, type_item)
+                self.table.setItem(row, 3, modified_item)
+                self.table.setItem(row, 4, mode_item)
+                self.table.setItem(row, 5, owner_item)
+        finally:
+            self._populating_table = False
         self._populate_directory_tree(entries)
         self._sync_actions()
 
@@ -959,8 +1020,8 @@ class RemoteFileBrowser(QWidget):
         if normalized != self._current_path:
             self.navigate(normalized)
 
-    def _selected_entry(self):
-        row = self.table.currentRow()
+    def _entry_for_row(self, row):
+        row = int(row)
         if row < 0:
             return None
         item = self.table.item(row, 0)
@@ -975,8 +1036,27 @@ class RemoteFileBrowser(QWidget):
                 item.data(Qt.ItemDataRole.UserRole + 2)),
         }
 
+    def _selected_entries(self):
+        rows = sorted({
+            int(index.row())
+            for index in self.table.selectionModel().selectedRows(0)
+        })
+        if not rows and self.table.currentRow() >= 0:
+            rows = [self.table.currentRow()]
+        entries = []
+        for row in rows:
+            entry = self._entry_for_row(row)
+            if entry is not None:
+                entries.append(entry)
+        return entries
+
+    def _selected_entry(self):
+        entries = self._selected_entries()
+        return entries[0] if entries else None
+
     def _sync_actions(self):
-        selected = self._selected_entry() if self.table.rowCount() else None
+        entries = self._selected_entries() if self.table.rowCount() else []
+        selected = entries[0] if len(entries) == 1 else None
         can_browse = self._connected and not self._loading_directory
         self.refresh_button.setEnabled(can_browse)
         self.upload_button.setEnabled(can_browse)
@@ -991,7 +1071,7 @@ class RemoteFileBrowser(QWidget):
         self.rename_button.setEnabled(
             can_browse and selected is not None)
         self.delete_button.setEnabled(
-            can_browse and selected is not None)
+            can_browse and bool(entries))
 
     def _open_selected(self):
         entry = self._selected_entry()
@@ -1052,7 +1132,17 @@ class RemoteFileBrowser(QWidget):
     def _show_context_menu(self, position):
         index = self.table.indexAt(position)
         if index.isValid():
-            self.table.setCurrentCell(index.row(), 0)
+            selected_rows = {
+                selected.row()
+                for selected in self.table.selectionModel().selectedRows(0)
+            }
+            if index.row() not in selected_rows:
+                self.table.clearSelection()
+                self.table.selectRow(index.row())
+            self.table.selectionModel().setCurrentIndex(
+                self.table.model().index(index.row(), 0),
+                QItemSelectionModel.SelectionFlag.NoUpdate,
+            )
         else:
             self.table.clearSelection()
             self.table.setCurrentCell(-1, -1)
@@ -1062,7 +1152,8 @@ class RemoteFileBrowser(QWidget):
         menu.exec(self.table.viewport().mapToGlobal(position))
 
     def _build_context_menu(self):
-        entry = self._selected_entry()
+        entries = self._selected_entries()
+        entry = entries[0] if len(entries) == 1 else None
         menu = QMenu(self.table)
         menu.setObjectName("remoteSftpContextMenu")
         add = menu.addAction
@@ -1080,17 +1171,23 @@ class RemoteFileBrowser(QWidget):
         rename_action = add("重命名…", self._rename)
         permission_action = add("文件权限…", self._change_permissions)
         menu.addSeparator()
-        delete_action = add("删除", self._delete)
+        delete_text = (
+            "删除所选 {} 项…".format(len(entries))
+            if len(entries) > 1
+            else "删除"
+        )
+        delete_action = add(delete_text, self._delete_selected)
         can_browse = self._connected and not self._loading_directory
         has_entry = entry is not None
-        is_file = has_entry and not entry["is_dir"]
+        has_single_entry = len(entries) == 1
+        is_file = has_single_entry and not entry["is_dir"]
         refresh_action.setEnabled(can_browse)
         upload_action.setEnabled(can_browse)
         folder_action.setEnabled(can_browse)
         copy_action.setEnabled(has_entry)
-        rename_action.setEnabled(can_browse and has_entry)
-        permission_action.setEnabled(can_browse and has_entry)
-        delete_action.setEnabled(can_browse and has_entry)
+        rename_action.setEnabled(can_browse and has_single_entry)
+        permission_action.setEnabled(can_browse and has_single_entry)
+        delete_action.setEnabled(can_browse and bool(entries))
         if open_action is not None:
             open_action.setEnabled(can_browse)
             edit_action.setEnabled(can_browse and is_file)
@@ -1375,51 +1472,112 @@ class RemoteFileBrowser(QWidget):
         )
 
     def _rename(self):
-        entry = self._selected_entry()
-        if entry is None:
+        entries = self._selected_entries()
+        if len(entries) != 1:
+            if len(entries) > 1:
+                self.status_label.setText("一次只能重命名一个项目")
             return
-        name, accepted = QInputDialog.getText(
-            self,
-            "重命名远程项目",
-            "新名称：",
-            text=entry["name"],
-        )
-        name = str(name or "").strip()
-        if not accepted or not name or name == entry["name"]:
+        row = self.table.currentRow()
+        item = self.table.item(row, 0)
+        if item is None:
             return
-        if "/" in name or "\\" in name or name in (".", ".."):
-            QMessageBox.warning(self, "名称无效", "请输入单个项目名称。")
+        self.table.setCurrentCell(row, 0)
+        self.table.editItem(item)
+
+    def _on_name_item_changed(self, item):
+        if self._populating_table or item.column() != 0:
             return
-        destination = posixpath.join(
-            posixpath.dirname(entry["path"]), name)
+        path = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        original_name = posixpath.basename(path)
+        new_name = str(item.text() or "").strip()
+        if new_name == original_name:
+            return
+
+        self.table.blockSignals(True)
+        try:
+            item.setText(original_name)
+        finally:
+            self.table.blockSignals(False)
+
+        if (
+            not new_name
+            or new_name in (".", "..")
+            or "/" in new_name
+            or "\\" in new_name
+            or "\x00" in new_name
+        ):
+            self.status_label.setText(
+                "名称无效：请输入单个文件或文件夹名称。")
+            return
+        if not path or not self._connected:
+            return
+        destination = posixpath.join(posixpath.dirname(path), new_name)
         self._request(
             self._worker.rename,
             lambda _result: self.refresh(),
-            entry["path"],
+            path,
             destination,
+            on_error=lambda _message: self.refresh(),
         )
 
     def _delete(self):
-        entry = self._selected_entry()
-        if entry is None:
+        self._delete_selected()
+
+    def _delete_selected(self):
+        entries = self._selected_entries()
+        if not entries:
             return
-        label = "文件夹" if entry["is_dir"] else "文件"
+        if len(entries) == 1:
+            entry = entries[0]
+            label = "文件夹" if entry["is_dir"] else "文件"
+            title = "删除远程{}".format(label)
+            message = "确定永久删除远程{}“{}”吗？".format(
+                label, entry["name"])
+        else:
+            names = "、".join(entry["name"] for entry in entries[:8])
+            if len(entries) > 8:
+                names += " 等 {} 个项目".format(len(entries))
+            title = "删除远程项目"
+            message = (
+                "确定永久删除选中的 {} 个项目吗？\n\n{}"
+                .format(len(entries), names)
+            )
         result = QMessageBox.question(
             self,
-            "删除远程{}".format(label),
-            "确定永久删除远程{}“{}”吗？".format(label, entry["name"]),
+            title,
+            message,
             QMessageBox.StandardButton.Yes
             | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
         if result != QMessageBox.StandardButton.Yes:
             return
-        self._request(
-            self._worker.remove,
-            lambda _result: self.refresh(),
-            entry["path"],
-            is_dir=entry["is_dir"],
-        )
+        remaining = len(entries)
+        completed = set()
+
+        def finish_one(index):
+            nonlocal remaining
+            if index in completed:
+                return
+            completed.add(index)
+            remaining -= 1
+            if remaining <= 0:
+                self.refresh()
+
+        for index, entry in enumerate(entries):
+            done = (
+                lambda _result=None, index=index:
+                finish_one(index)
+            )
+            request_id = self._request(
+                self._worker.remove,
+                done,
+                entry["path"],
+                is_dir=entry["is_dir"],
+                on_error=done,
+            )
+            if request_id is None:
+                finish_one(index)
 
     def restart_after_host_key_trusted(self):
         self._start_worker()

@@ -59,6 +59,14 @@ class RemoteTerminalTests(unittest.TestCase):
         buffer.feed(b"\x1b[2J\x1b[Hclean")
         self.assertEqual(buffer.screen.display[0], "clean               ")
 
+    def test_ansi_black_foreground_stays_readable_on_dark_surface(self):
+        foreground = TerminalWidget._color("black", is_background=False)
+        background = TerminalWidget._color("black", is_background=True)
+        self.assertIsNotNone(foreground)
+        self.assertIsNotNone(background)
+        self.assertGreater(foreground.lightnessF(), 0.45)
+        self.assertLess(background.lightnessF(), 0.35)
+
     def test_history_resize_and_clear_keep_screen_bounded(self):
         buffer = TerminalBuffer(12, 6, history=8)
         buffer.feed(
@@ -137,6 +145,41 @@ class RemoteTerminalTests(unittest.TestCase):
             terminal.close()
             terminal.deleteLater()
             APP.processEvents()
+
+    def test_terminal_does_not_render_unused_blank_rows_above_the_prompt(self):
+        terminal = TerminalWidget(columns=80, rows=24)
+        try:
+            terminal.feed(b"\x1b[7;1H[root@localhost ~]# ")
+            terminal.render_now()
+
+            blocks = []
+            block = terminal.document().firstBlock()
+            while block.isValid():
+                blocks.append(block.text())
+                block = block.next()
+            self.assertEqual(blocks, ["[root@localhost ~]#  "])
+        finally:
+            terminal.close()
+            terminal.deleteLater()
+            APP.processEvents()
+
+    def test_login_banner_and_last_login_text_are_preserved(self):
+        buffer = TerminalBuffer(100, 20, history=20)
+        buffer.feed(
+            b"Authorized users only. All activities may be monitored.\r\n"
+            b"Activate the web console with: systemctl enable cockpit.socket"
+            b"\r\n\r\n"
+            b"Last login: Mon Dec 14 14:31:56 2026 from 192.168.2.188\r\n"
+            b"[root@localhost ~]# "
+        )
+        text = "\n".join(
+            "".join(char.data for char in line.chars).rstrip()
+            for line in buffer.visible_lines()
+        )
+        self.assertIn("Authorized users only", text)
+        self.assertIn("Activate the web console", text)
+        self.assertIn("Last login:", text)
+        self.assertIn("[root@localhost ~]#", text)
 
     def test_repeated_enter_updates_only_the_changed_terminal_tail(self):
         terminal = TerminalWidget(columns=80, rows=24)

@@ -535,7 +535,7 @@ class SFTPWorker(QThread):
                 except Exception as restore_error:
                     raise RemoteSFTPError(
                         "新文件安装失败，原文件仍保存在 {}，恢复失败：{}".format(
-                            backup_path, restore_error))
+                            backup_path, restore_error)) from restore_error
             raise
         if backup_path is not None:
             await asyncio.shield(self._remove_remote_temp(backup_path))

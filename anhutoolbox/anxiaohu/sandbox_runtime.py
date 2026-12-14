@@ -730,8 +730,8 @@ def _environment_block(overrides, profile_directories):
             "HOMEDRIVE": drive,
             "HOMEPATH": tail or "\\",
         })
-    for key, value in (overrides or {}).items():
-        key = str(key or "")
+    for raw_key, value in (overrides or {}).items():
+        key = str(raw_key or "")
         if (
                 not key
                 or "=" in key

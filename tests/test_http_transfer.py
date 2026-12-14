@@ -109,6 +109,20 @@ class HttpTransferTests(unittest.TestCase):
         self.assertEqual(interface["request"]["body_type"], "raw")
         self.assertIn("demo", interface["request"]["body"])
 
+    def test_swagger_import_skips_non_object_operations(self):
+        data = {
+            "openapi": "3.0.0",
+            "paths": {
+                "/invalid": {"get": "not-an-operation"},
+                "/valid": {"get": {"summary": "有效接口"}},
+            },
+        }
+        result = parse_transfer(data)
+        self.assertEqual(
+            [item["name"] for item in result["interfaces"]],
+            ["有效接口"],
+        )
+
     def test_apipost_export_can_be_parsed_back(self):
         data = build_transfer(
             _library(), FORMAT_APIPOST, "测试项目")

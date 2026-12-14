@@ -21,22 +21,44 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QMenu, QPlainTextEdit
 
 _ANSI_COLORS = {
+    # The terminal surface is always dark, so even ANSI black has to be
+    # readable. Backgrounds use the darker palette below to preserve reverse
+    # video and coloured highlights.
+    "black": "#ADB8C4",
+    "red": "#F07178",
+    "green": "#A7D17A",
+    "brown": "#E6C07B",
+    "blue": "#82B7F5",
+    "magenta": "#D19AE8",
+    "cyan": "#79D3D5",
+    "white": "#E8EDF2",
+    "brightblack": "#C9D2DB",
+    "brightred": "#FF8C92",
+    "brightgreen": "#C4E89A",
+    "brightyellow": "#FFE09A",
+    "brightblue": "#A7CEFF",
+    "brightmagenta": "#E7B5F5",
+    "brightcyan": "#A5ECEF",
+    "brightwhite": "#FFFFFF",
+}
+
+_ANSI_BACKGROUND_COLORS = {
     "black": "#20242B",
-    "red": "#D84A4A",
-    "green": "#3B9A5A",
-    "brown": "#A86F1F",
-    "blue": "#3B70C7",
-    "magenta": "#9A57B8",
-    "cyan": "#2B8C99",
-    "white": "#DADDE2",
-    "brightblack": "#626A75",
-    "brightred": "#F06A6A",
-    "brightgreen": "#61B879",
-    "brightyellow": "#C99544",
-    "brightblue": "#6F96DD",
-    "brightmagenta": "#BD7CD4",
-    "brightcyan": "#63B8C2",
-    "brightwhite": "#F5F6F8",
+    "red": "#8E3339",
+    "green": "#356B3E",
+    "brown": "#78551F",
+    "blue": "#31578C",
+    "magenta": "#704080",
+    "cyan": "#2E6971",
+    "white": "#C8CDD4",
+    "brightblack": "#59626E",
+    "brightred": "#C84E56",
+    "brightgreen": "#4F8A59",
+    "brightyellow": "#A57B31",
+    "brightblue": "#4772B2",
+    "brightmagenta": "#8E57A5",
+    "brightcyan": "#438D98",
+    "brightwhite": "#F0F2F5",
 }
 
 
@@ -88,6 +110,34 @@ class TerminalBuffer:
         for mapping in self.screen.history.bottom:
             result.append(TerminalCellLine(self._mapping_chars(mapping)))
         return result
+
+    def visible_lines(self):
+        """Trim unused blank rows around the actual terminal content."""
+        lines = self.lines()
+        if not lines:
+            return lines
+        content_rows = [
+            index
+            for index, line in enumerate(lines)
+            if any(char.data.strip() for char in line.chars)
+        ]
+        cursor_rows = [
+            index
+            for index, line in enumerate(lines)
+            if line.screen_row == self.cursor.y
+        ]
+        cursor_row = cursor_rows[0] if cursor_rows else None
+        if content_rows:
+            first = content_rows[0]
+            last = content_rows[-1]
+            if cursor_row is not None:
+                first = min(first, cursor_row)
+                last = max(last, cursor_row)
+        elif cursor_row is not None:
+            first = last = cursor_row
+        else:
+            first = last = 0
+        return lines[first:last + 1]
 
     def _mapping_chars(self, mapping):
         return tuple(
@@ -319,9 +369,11 @@ class TerminalWidget(QPlainTextEdit):
         self.viewport().update()
 
     def _repolish_background(self):
-        style = self.style()
-        style.unpolish(self)
-        style.polish(self)
+        for widget in (self, self.viewport()):
+            style = widget.style()
+            style.unpolish(widget)
+            style.polish(widget)
+            widget.update()
 
     def _sync_background_image(self):
         if not self._background_active or self._background_pixmap is None:
@@ -399,7 +451,7 @@ class TerminalWidget(QPlainTextEdit):
         at_bottom = bar.value() >= bar.maximum() - 2
         old_maximum = max(1, bar.maximum())
         old_ratio = bar.value() / old_maximum
-        lines = self._buffer.lines()
+        lines = self._buffer.visible_lines()
         if len(lines) > 5000:
             lines = lines[-5000:]
         cursor = self._buffer.cursor
@@ -591,7 +643,13 @@ class TerminalWidget(QPlainTextEdit):
         if name.startswith("#"):
             color = QColor(name)
         else:
-            color = QColor(_ANSI_COLORS.get(str(name).lower(), "#D7DCE3"))
+            palette = (
+                _ANSI_BACKGROUND_COLORS
+                if is_background
+                else _ANSI_COLORS
+            )
+            fallback = "#59626E" if is_background else "#D7DCE3"
+            color = QColor(palette.get(str(name).lower(), fallback))
         if not color.isValid():
             return None
         if is_background and color.lightnessF() > 0.9:

@@ -485,9 +485,9 @@ class PluginManager(QObject):
                 "下载失败 HTTP %d（%s）\n\n下载地址：\n%s\n\n"
                 "常见原因：仓库 plugins/ 目录里还没有这个 zip，或 index.json 里 "
                 "file 字段的名字和实际上传的文件名不一致（含版本号）。"
-                % (e.code, url.split("/")[2], url))
+                % (e.code, url.split("/")[2], url)) from e
         except Exception as e:
-            raise ValueError("下载失败：%s\n地址：%s" % (e, url))
+            raise ValueError("下载失败：%s\n地址：%s" % (e, url)) from e
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

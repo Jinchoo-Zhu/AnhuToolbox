@@ -660,8 +660,8 @@ def search_workspace(
                 try:
                     if not item.match(pattern):
                         continue
-                except ValueError:
-                    raise AgentRuntimeError("搜索 glob 无效。")
+                except ValueError as exc:
+                    raise AgentRuntimeError("搜索 glob 无效。") from exc
                 if scope != PERMISSION_SCOPE_FULL:
                     try:
                         item = resolve_workspace_path(

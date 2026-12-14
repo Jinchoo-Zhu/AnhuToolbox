@@ -102,6 +102,7 @@ def main():
         result = subprocess.run(
             installer_args,
             creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            check=False,
         )
         logging.info("installer exit code=%s", result.returncode)
         success = result.returncode in (0, 3010)

@@ -492,10 +492,7 @@ class LogPanel(QWidget):
             # HEX 串本身不含换行符, 末尾补 "\n" 让每条数据独立成行, 便于阅读
             line = ts + arrow + data.hex(" ").upper() + "\n"
         else:
-            try:
-                txt = data.decode("utf-8", errors="replace")
-            except:
-                txt = data.decode("latin-1", errors="replace")
+            txt = data.decode("utf-8", errors="replace")
             # 每条数据独立成行; 若勾选“加回车换行”则数据自带 \r\n, 显示上会多出一个空行
             line = ts + arrow + txt + "\n"
         return line
@@ -877,7 +874,7 @@ class SendBar(QWidget):
         try:
             v = int(t)
             return data_len + v if v < 0 else v
-        except:
+        except ValueError:
             idx = self.cb_end.findText(t)
             if idx >= 0:
                 v = self.cb_end.itemData(idx)
