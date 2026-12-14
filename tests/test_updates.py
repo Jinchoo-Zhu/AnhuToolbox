@@ -1130,6 +1130,168 @@ class UpdateTests(unittest.TestCase):
                 window.deleteLater()
                 APP.processEvents()
 
+    def test_newer_pending_release_replaces_previous_version(self):
+        old_release = ReleaseInfo(
+            version="9.9.8",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.8/AnhuToolbox_Setup_9.9.8.exe"
+            ),
+            sha256="b" * 64,
+            size=100,
+        )
+        new_release = ReleaseInfo(
+            version="9.9.9",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.9/AnhuToolbox_Setup_9.9.9.exe"
+            ),
+            sha256="a" * 64,
+            size=100,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch(
+                    "anhutoolbox.hardware.collect_hardware_info",
+                    return_value={}):
+                window = MainWindow(temp)
+            try:
+                window._on_update_available(old_release)
+                self.assertEqual(window._pending_update, old_release)
+                self.assertEqual(
+                    window._update_check_timer.interval(),
+                    UPDATE_PENDING_RECHECK_INTERVAL_MS)
+
+                window._on_update_available(new_release)
+                self.assertEqual(window._pending_update, new_release)
+                self.assertEqual(
+                    window._btn_update_available.text(),
+                    "发现新版本 V9.9.9")
+                self.assertEqual(
+                    window._update_check_timer.interval(),
+                    UPDATE_PENDING_RECHECK_INTERVAL_MS)
+            finally:
+                window.close()
+                window.deleteLater()
+                APP.processEvents()
+
+    def test_update_prompt_downloads_newer_release_found_while_open(self):
+        old_release = ReleaseInfo(
+            version="9.9.8",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.8/AnhuToolbox_Setup_9.9.8.exe"
+            ),
+            sha256="b" * 64,
+            size=100,
+        )
+        new_release = ReleaseInfo(
+            version="9.9.9",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.9/AnhuToolbox_Setup_9.9.9.exe"
+            ),
+            sha256="a" * 64,
+            size=100,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch(
+                    "anhutoolbox.hardware.collect_hardware_info",
+                    return_value={}):
+                window = MainWindow(temp)
+            try:
+                window._pending_update = old_release
+                with mock.patch(
+                        "anhutoolbox.main_window.UpdateAvailableDialog"
+                ) as prompt_cls, mock.patch.object(
+                        window, "_start_update_download") as start_download:
+                    dialog = prompt_cls.return_value
+                    dialog.decision = "update"
+                    dialog.exec.side_effect = (
+                        lambda: window._on_update_available(new_release))
+                    window._show_update_prompt()
+
+                start_download.assert_called_once_with(new_release)
+            finally:
+                window.close()
+                window.deleteLater()
+                APP.processEvents()
+
+    def test_newer_release_replaces_downloaded_update_waiting_to_install(self):
+        old_release = ReleaseInfo(
+            version="9.9.8",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.8/AnhuToolbox_Setup_9.9.8.exe"
+            ),
+            sha256="b" * 64,
+            size=100,
+        )
+        new_release = ReleaseInfo(
+            version="9.9.9",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.9/AnhuToolbox_Setup_9.9.9.exe"
+            ),
+            sha256="a" * 64,
+            size=100,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            installer_path = Path(temp) / "AnhuToolbox_Setup_9.9.8.exe"
+            installer_path.write_bytes(b"installer")
+            with mock.patch(
+                    "anhutoolbox.hardware.collect_hardware_info",
+                    return_value={}):
+                window = MainWindow(temp)
+            try:
+                window._pending_update = old_release
+                window._downloaded_update = (
+                    old_release, str(installer_path))
+                window._on_update_available(new_release)
+
+                self.assertIsNone(window._downloaded_update)
+                self.assertFalse(installer_path.exists())
+                self.assertEqual(window._pending_update, new_release)
+                self.assertEqual(
+                    window._btn_update_available.text(),
+                    "发现新版本 V9.9.9")
+            finally:
+                window.close()
+                window.deleteLater()
+                APP.processEvents()
+
+    def test_redetected_downloaded_release_keeps_ready_state(self):
+        release = ReleaseInfo(
+            version="9.9.9",
+            installer_url=(
+                "https://github.com/Jinchoo-Zhu/AnhuToolbox/"
+                "releases/download/v9.9.9/AnhuToolbox_Setup_9.9.9.exe"
+            ),
+            sha256="a" * 64,
+            size=100,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            installer_path = Path(temp) / "AnhuToolbox_Setup_9.9.9.exe"
+            installer_path.write_bytes(b"installer")
+            with mock.patch(
+                    "anhutoolbox.hardware.collect_hardware_info",
+                    return_value={}):
+                window = MainWindow(temp)
+            try:
+                downloaded = (release, str(installer_path))
+                window._downloaded_update = downloaded
+                window._on_update_available(release)
+
+                self.assertEqual(window._downloaded_update, downloaded)
+                self.assertTrue(installer_path.exists())
+                self.assertEqual(window._pending_update, release)
+                self.assertEqual(
+                    window._btn_update_available.text(),
+                    "更新已下载，点击安装")
+            finally:
+                window.close()
+                window.deleteLater()
+                APP.processEvents()
+
     def test_manual_update_check_bypasses_skipped_version(self):
         release = ReleaseInfo(
             version="9.9.9",
@@ -1190,6 +1352,22 @@ class UpdateTests(unittest.TestCase):
                 window.close()
                 window.deleteLater()
                 APP.processEvents()
+
+    def test_update_cache_cleanup_preserves_downloaded_update(self):
+        with tempfile.TemporaryDirectory() as temp:
+            downloaded = Path(temp) / "AnhuToolbox_Setup_9.9.9.exe"
+            stale = Path(temp) / "AnhuToolbox_Setup_old.exe"
+            downloaded.write_bytes(b"downloaded")
+            stale.write_bytes(b"stale")
+            os.utime(downloaded, (0, 0))
+            os.utime(stale, (0, 0))
+
+            with mock.patch.object(
+                    updates, "update_cache_dir", return_value=temp):
+                updates.cleanup_update_cache((str(downloaded),))
+
+            self.assertTrue(downloaded.exists())
+            self.assertFalse(stale.exists())
 
 
 if __name__ == "__main__":

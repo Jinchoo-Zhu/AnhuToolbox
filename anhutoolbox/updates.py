@@ -160,14 +160,20 @@ def update_cache_dir():
     return os.path.join(root, "AnhuToolbox", "updates")
 
 
-def cleanup_update_cache():
+def cleanup_update_cache(preserve_paths=()):
     directory = update_cache_dir()
     if not os.path.isdir(directory):
         return
+    preserved = {
+        os.path.normcase(os.path.abspath(path))
+        for path in preserve_paths
+        if path
+    }
     for name in os.listdir(directory):
         path = os.path.join(directory, name)
         try:
             if (os.path.isfile(path)
+                    and os.path.normcase(os.path.abspath(path)) not in preserved
                     and time.time() - os.path.getmtime(path) > 10 * 60):
                 os.remove(path)
         except OSError:

@@ -40,7 +40,7 @@ from .anxiaohu.tool_registry import TOOL_REGISTRY, ToolExecutor
 from .projects import ProjectManager, DEFAULT_PROJECT_NAME
 from .secrets_guard import contains_sensitive_values
 from .updates import (
-    UpdateCheckWorker, cleanup_update_cache, launch_updater,
+    UpdateCheckWorker, cleanup_update_cache, launch_updater, version_tuple,
 )
 from .update_ui import UpdateAvailableDialog, UpdateDownloadDialog
 from .about_dialog import AboutDialog
@@ -871,7 +871,7 @@ class MainWindow(QMainWindow):
             return
         if self._about_dialog is not None:
             self._about_dialog.set_toolbox_preparing()
-        cleanup_update_cache()
+        cleanup_update_cache(self._preserved_update_cache_paths())
         worker = UpdateCheckWorker(__version__, self)
         worker.release_found.connect(self._on_toolbox_release_found)
         worker.failed.connect(self._on_toolbox_release_failed)
@@ -927,14 +927,6 @@ class MainWindow(QMainWindow):
                 if self._about_dialog is not None:
                     self._about_dialog.set_result("更新包正在下载中...")
             return False
-        if self._downloaded_update is not None:
-            if manual:
-                self.status_bar.showMessage(
-                    "更新包已下载，请点击顶部提示安装", 4000)
-                if self._about_dialog is not None:
-                    self._about_dialog.set_result(
-                        "更新包已下载，请点击顶部提示安装")
-            return False
         if self._downloaded_toolbox is not None:
             if manual:
                 self.status_bar.showMessage(
@@ -951,7 +943,7 @@ class MainWindow(QMainWindow):
                     self._about_dialog.set_result(
                         "正在检查更新，请稍候...")
             return False
-        cleanup_update_cache()
+        cleanup_update_cache(self._preserved_update_cache_paths())
         self._update_check_succeeded = False
         worker = UpdateCheckWorker(__version__, self)
         worker.available.connect(
@@ -977,10 +969,39 @@ class MainWindow(QMainWindow):
         else:
             self._restore_update_notice()
 
+    def _preserved_update_cache_paths(self):
+        paths = []
+        for downloaded in (
+                self._downloaded_update, self._downloaded_toolbox):
+            if downloaded is not None:
+                paths.append(downloaded[1])
+        return tuple(paths)
+
     def _on_update_available(self, release, manual=False):
         self._update_check_succeeded = True
         if self._update_download_dialog is not None:
             return
+        downloaded = self._downloaded_update
+        if (downloaded is not None
+                and version_tuple(downloaded[0].version)
+                >= version_tuple(release.version)):
+            release = downloaded[0]
+            self._pending_update = release
+            self._btn_update_available.setText("更新已下载，点击安装")
+            self._btn_update_available.show()
+            self._set_update_recheck_interval(pending=True)
+            if self._about_dialog is not None:
+                self._about_dialog.set_update_available(release)
+            if manual:
+                self.status_bar.showMessage(
+                    "更新包已下载，请点击顶部提示安装", 4000)
+            return
+        if downloaded is not None:
+            self._downloaded_update = None
+            try:
+                os.remove(downloaded[1])
+            except OSError:
+                pass
         if self._about_dialog is not None:
             self._about_dialog.set_update_available(release)
         if (not manual
@@ -1080,11 +1101,15 @@ class MainWindow(QMainWindow):
         dialog = UpdateAvailableDialog(release, self)
         dialog.exec()
         if dialog.decision == "skip":
+            release = self._pending_update or release
             cfg.set("update_skipped_version", release.version)
             cfg.save()
             self._clear_update_notice()
             return
         if dialog.decision != "update":
+            return
+        release = self._pending_update
+        if release is None:
             return
         self._start_update_download(release)
 
