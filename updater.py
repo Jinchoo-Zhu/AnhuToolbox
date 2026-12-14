@@ -94,7 +94,7 @@ def main():
             "/CLOSEAPPLICATIONS",
             "/FORCECLOSEAPPLICATIONS",
             "/LOGCLOSEAPPLICATIONS",
-            '/LOG="{}"'.format(installer_log),
+            "/LOG={}".format(installer_log),
         ]
         if args.merge_tasks:
             installer_args.append(

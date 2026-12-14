@@ -241,6 +241,105 @@ begin
       '请手动退出百宝箱后重试。';
 end;
 
+function ApplicationExecutableIsRunning(): Boolean;
+var
+  ExeName: String;
+  Params: String;
+  ResultCode: Integer;
+  Output: TExecOutput;
+  I: Integer;
+begin
+  // 无法查询时按“可能仍在运行”处理，随后让用户确认并尝试关闭，
+  // 避免因权限或安全软件限制而绕过卸载前进程清理。
+  Result := True;
+  ExeName := ExpandConstant('{#MyAppExeName}');
+  Params := '/NH /FO CSV /FI "IMAGENAME eq ' + ExeName + '"';
+  try
+    if not ExecAndCaptureOutput(
+        ExpandConstant('{sys}\tasklist.exe'), Params, '',
+        SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode, Output) then
+      exit;
+  except
+    exit;
+  end;
+  if ResultCode <> 0 then
+    exit;
+  Result := False;
+
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+    if Pos(ExeName, Output.StdOut[I]) > 0 then
+    begin
+      Result := True;
+      exit;
+    end;
+end;
+
+function StopApplicationExecutable(): Boolean;
+var
+  TaskKill: String;
+  TaskKillParams: String;
+  ResultCode: Integer;
+  Attempt: Integer;
+begin
+  TaskKill := ExpandConstant('{sys}\taskkill.exe');
+  TaskKillParams :=
+    '/F /T /IM "' + ExpandConstant('{#MyAppExeName}') + '"';
+  Log('Stopping application processes before uninstall.');
+  if not Exec(
+      TaskKill, TaskKillParams, '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode) then
+  begin
+    Result := False;
+    exit;
+  end;
+  Log(Format('Uninstall application cleanup exit code: %d', [ResultCode]));
+  Result := (ResultCode = 0) or (ResultCode = 128);
+  if not Result then
+    exit;
+
+  // 文件句柄释放可能有短暂延迟，确认进程真正退出后再继续删除。
+  for Attempt := 1 to 50 do
+  begin
+    if not ApplicationExecutableIsRunning() then
+      exit;
+    Sleep(100);
+  end;
+  Result := False;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  PromptResult: Integer;
+begin
+  Result := True;
+  if not ApplicationExecutableIsRunning() then
+    exit;
+
+  if not UninstallSilent() then
+  begin
+    PromptResult := MsgBox(
+      'Anhu百宝箱正在运行。' + #13#10#13#10 +
+      '点击“是”将强制关闭所有百宝箱实例并继续卸载，' +
+      '尚未保存的内容可能会丢失。' + #13#10 +
+      '点击“否”将取消卸载，请手动退出百宝箱后再试。',
+      mbConfirmation, MB_YESNO);
+    if PromptResult <> IDYES then
+    begin
+      Result := False;
+      exit;
+    end;
+  end;
+
+  if not StopApplicationExecutable() then
+  begin
+    MsgBox(
+      '无法关闭正在运行的 Anhu百宝箱，卸载已取消。' + #13#10 +
+      '请手动退出所有百宝箱窗口和托盘实例后重试。',
+      mbError, MB_OK);
+    Result := False;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   StateFile: String;
@@ -299,13 +398,17 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    if MsgBox('是否同时删除用户数据（配置和预设命令）？' + #13#10 +
-              '数据保存在应用 data 目录或 %LOCALAPPDATA%\AnhuToolbox 中。' + #13#10#13#10 +
+    if MsgBox('是否同时删除用户数据（配置、会话和自定义内容）？' + #13#10 +
+              '包括配置、会话、默认工作区、自定义工具清单和日志；' +
+              '数据保存在应用 data/log 目录或 %LOCALAPPDATA%\AnhuToolbox 中。' + #13#10#13#10 +
               '点击「是」删除数据，点击「否」保留数据，方便以后重装继续使用。',
               mbConfirmation, MB_YESNO) = IDYES then
     begin
       DelTree(ExpandConstant('{app}\data'), True, True, True);
+      DelTree(ExpandConstant('{app}\log'), True, True, True);
       DelTree(ExpandConstant('{localappdata}\AnhuToolbox'), True, True, True);
+      DeleteFile(ExpandConstant('{app}\tools\tools.user.json'));
+      DeleteFile(ExpandConstant('{app}\tools\toolbox.install-state'));
     end;
   end;
 end;

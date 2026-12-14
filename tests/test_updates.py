@@ -864,7 +864,7 @@ class UpdateTests(unittest.TestCase):
             installer = Path(temp) / "update.exe"
             installer.write_bytes(b"installer")
             app_path = str(Path(temp) / "Anhu百宝箱.exe")
-            log_path = str(Path(temp) / "updater.log")
+            log_path = str(Path(temp) / "updater logs" / "updater.log")
             argv = [
                 "AnhuUpdater.exe",
                 "--pid", "123",
@@ -897,11 +897,20 @@ class UpdateTests(unittest.TestCase):
                 "/FORCECLOSEAPPLICATIONS", installer_args)
             self.assertIn(
                 "/LOGCLOSEAPPLICATIONS", installer_args)
-            self.assertTrue(any(
-                argument.startswith('/LOG="')
-                and argument.endswith('installer.log"')
-                for argument in installer_args
-            ))
+            expected_installer_log = str(
+                Path(log_path).with_name("installer.log"))
+            self.assertIn(
+                "/LOG={}".format(expected_installer_log),
+                installer_args,
+            )
+            self.assertFalse(any(
+                '"' in argument for argument in installer_args))
+            command_line = updater.subprocess.list2cmdline(installer_args)
+            self.assertIn(
+                '"/LOG={}"'.format(expected_installer_log),
+                command_line,
+            )
+            self.assertNotIn('\\"', command_line)
 
     def test_updater_returns_failure_when_installer_aborts(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1001,6 +1010,34 @@ class UpdateTests(unittest.TestCase):
         )
         self.assertIn(
             "if (ResultCode <> 0) and (ResultCode <> 128) then",
+            installer,
+        )
+
+    def test_uninstaller_prompts_and_force_closes_running_application(self):
+        installer = (ROOT / "installer.iss").read_text(encoding="utf-8")
+        self.assertIn(
+            "function ApplicationExecutableIsRunning(): Boolean;",
+            installer,
+        )
+        self.assertIn(
+            "function StopApplicationExecutable(): Boolean;",
+            installer,
+        )
+        self.assertIn("function InitializeUninstall(): Boolean;", installer)
+        self.assertIn("if not UninstallSilent() then", installer)
+        self.assertIn("点击“是”将强制关闭所有百宝箱实例并继续卸载", installer)
+        self.assertIn(
+            "'/F /T /IM \"' + ExpandConstant('{#MyAppExeName}') + '\"'",
+            installer,
+        )
+        self.assertIn(
+            "if not ApplicationExecutableIsRunning() then",
+            installer,
+        )
+        self.assertIn("if ResultCode <> 0 then", installer)
+        self.assertIn("DelTree(ExpandConstant('{app}\\log')", installer)
+        self.assertIn(
+            "DeleteFile(ExpandConstant('{app}\\tools\\tools.user.json'));",
             installer,
         )
 

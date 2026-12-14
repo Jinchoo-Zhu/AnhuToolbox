@@ -3,6 +3,8 @@
 import hashlib
 import os
 
+from anhutoolbox.packaging_filters import prune_release_payload
+
 
 def _verify_external_tools():
     """拒绝缺少第三方工具资源的安装包。"""
@@ -153,6 +155,22 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+
+_kept_binaries, _kept_datas, _prune_stats = prune_release_payload(
+    a.binaries,
+    a.datas,
+    os.path.join(os.path.dirname(os.path.abspath(SPEC)), "capture", "engine"),
+)
+a.binaries = _kept_binaries
+a.datas = _kept_datas
+print(
+    "Release payload trimmed: "
+    + ", ".join(
+        "{}={}".format(name, value)
+        for name, value in _prune_stats.items()
+    )
+)
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
