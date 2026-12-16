@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import serial
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QGroupBox, QLabel, QSplitter, QWidget
@@ -26,6 +26,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from anhutoolbox.app.main_window import MainWindow, _profile_bool, _profile_int
+from anhutoolbox.app.sidebar import Sidebar
 from anhutoolbox.core.app_paths import (
     choose_data_root, ensure_default_agent_workspace,
 )
@@ -1507,6 +1508,28 @@ raise SystemExit(0 if not icon.isNull() else 1)
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_project_menu_button_uses_centered_svg_icon(self):
+        sidebar = Sidebar()
+        try:
+            button = sidebar._btn_project_menu
+            self.assertEqual(button.text(), "")
+            self.assertFalse(button.icon().isNull())
+            self.assertEqual(button.iconSize(), QSize(16, 16))
+            self.assertEqual(button.size(), QSize(26, 24))
+            stylesheet = button.styleSheet().replace(" ", "")
+            self.assertIn("padding:0;", stylesheet)
+            self.assertNotIn("font-size", stylesheet)
+            triggered = []
+            sidebar.project_menu_requested.connect(
+                lambda: triggered.append(True))
+            button.click()
+            self.assertEqual(triggered, [True])
+        finally:
+            sidebar.deleteLater()
+            APP.processEvents()
+        spec = (ROOT / "AnhuToolbox.spec").read_text(encoding="utf-8")
+        self.assertIn("anhutoolbox/assets/settings.svg", spec)
 
     def test_exit_confirmation_lists_running_modules(self):
         with tempfile.TemporaryDirectory() as temp:

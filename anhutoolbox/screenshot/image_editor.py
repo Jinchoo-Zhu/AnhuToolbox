@@ -30,7 +30,11 @@ from .annotation import (
     Annotation,
     paint_annotations,
 )
-from .models import AnnotationTool
+from .models import (
+    DEFAULT_ANNOTATION_TOOL,
+    AnnotationTool,
+    normalize_annotation_tool,
+)
 from .overlay import CaptureToolbar
 from .hotkeys import HotkeyParseError
 from .shortcut_config import EDITOR_SHORTCUTS, normalize_shortcut
@@ -52,6 +56,16 @@ _HANDLE_SIZE = 8
 _HANDLE_HIT_RADIUS = 9.0
 _ROTATION_HANDLE_DISTANCE = 18.0
 _MIN_RESIZE_SIZE = 6.0
+_RESIZE_HANDLE_CURSORS = (
+    Qt.CursorShape.SizeFDiagCursor,
+    Qt.CursorShape.SizeBDiagCursor,
+    Qt.CursorShape.SizeFDiagCursor,
+    Qt.CursorShape.SizeBDiagCursor,
+    Qt.CursorShape.SizeVerCursor,
+    Qt.CursorShape.SizeHorCursor,
+    Qt.CursorShape.SizeVerCursor,
+    Qt.CursorShape.SizeHorCursor,
+)
 _HIDDEN_TOOLBAR_ACTIONS = {
     "旋转",
     "长截图",
@@ -61,6 +75,7 @@ _HIDDEN_TOOLBAR_ACTIONS = {
     "保存",
     "复制",
     "×",
+    "✓",
 }
 _EDITOR_TOOL_ACTIONS = {
     "rect": AnnotationTool.RECTANGLE,
@@ -167,7 +182,7 @@ class ImageAnnotationCanvas(QWidget):
         self._undo_stack: list[tuple[list[Annotation], int | None]] = []
         self._redo_stack: list[tuple[list[Annotation], int | None]] = []
         self._selected_index: int | None = None
-        self._tool = AnnotationTool.SELECT
+        self._tool = DEFAULT_ANNOTATION_TOOL
         self._color = color
         self._width = max(1, min(40, int(width)))
         self._font_size = 24
@@ -192,7 +207,7 @@ class ImageAnnotationCanvas(QWidget):
         self._text_point: QPointF | None = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.setMinimumSize(560, 360)
 
     @property
@@ -224,17 +239,13 @@ class ImageAnnotationCanvas(QWidget):
         return _copy_annotation(self._annotations[self._selected_index])
 
     def set_tool(self, tool: AnnotationTool | str) -> None:
-        if isinstance(tool, str):
-            tool = AnnotationTool(tool)
+        tool = normalize_annotation_tool(tool)
         self._tool = tool
         self._active = None
         self._text_point = None
         self._clear_drag()
-        if tool is not AnnotationTool.SELECT:
-            self._set_selected_index(None)
-            self.setCursor(Qt.CursorShape.CrossCursor)
-        else:
-            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._set_selected_index(None)
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.state_changed.emit()
 
     def set_color(self, color: str) -> None:
@@ -526,27 +537,24 @@ class ImageAnnotationCanvas(QWidget):
             super().mousePressEvent(event)
             return
         self.setFocus(Qt.FocusReason.MouseFocusReason)
-        if self._tool is AnnotationTool.SELECT:
-            handle = self._selection_handle_at(event.position())
-            if handle is not None and self._selected() is not None:
-                self._begin_transform(handle, event.position())
-                event.accept()
-                return
-            point = self.widget_to_image(event.position())
-            if point is None:
-                return
-            self._set_selected_index(self._hit_annotation(point))
-            if self._selected_index is not None:
-                self._drag_index = self._selected_index
-                self._drag_mode = "move"
-                self._drag_last = QPointF(point)
-                self._drag_changed = False
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            self.update()
+        handle = self._selection_handle_at(event.position())
+        if handle is not None and self._selected() is not None:
+            self._begin_transform(handle, event.position())
             event.accept()
             return
         point = self.widget_to_image(event.position())
         if point is None:
+            return
+        hit = self._hit_annotation(point)
+        if hit is not None:
+            self._set_selected_index(hit)
+            self._drag_index = hit
+            self._drag_mode = "move"
+            self._drag_last = QPointF(point)
+            self._drag_changed = False
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.update()
+            event.accept()
             return
         self._set_selected_index(None)
         if self._tool is AnnotationTool.TEXT:
@@ -628,8 +636,7 @@ class ImageAnnotationCanvas(QWidget):
             event.accept()
             return
         if (
-            self._tool is AnnotationTool.SELECT
-            and self._drag_mode == "move"
+            self._drag_mode == "move"
             and self._drag_index is not None
             and self._drag_last is not None
         ):
@@ -647,6 +654,7 @@ class ImageAnnotationCanvas(QWidget):
             self.state_changed.emit()
             event.accept()
             return
+        self._update_hover_cursor(event.position())
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -658,8 +666,7 @@ class ImageAnnotationCanvas(QWidget):
             self._clear_drag()
             if changed:
                 self._notify()
-            if self._tool is AnnotationTool.SELECT:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
+            self._update_hover_cursor(event.position())
             event.accept()
             return
         if self._text_point is not None:
@@ -704,10 +711,7 @@ class ImageAnnotationCanvas(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if (
-            event.button() != Qt.MouseButton.LeftButton
-            or self._tool is not AnnotationTool.SELECT
-        ):
+        if event.button() != Qt.MouseButton.LeftButton:
             super().mouseDoubleClickEvent(event)
             return
         point = self.widget_to_image(event.position())
@@ -768,11 +772,7 @@ class ImageAnnotationCanvas(QWidget):
             event.accept()
             return
         if event.key() == Qt.Key.Key_Escape:
-            if self._selected_index is not None:
-                self._set_selected_index(None)
-                self._notify()
-            else:
-                self.cancel_requested.emit()
+            self.cancel_requested.emit()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -804,7 +804,7 @@ class ImageAnnotationCanvas(QWidget):
 
     def _hit_annotation(self, point: QPointF) -> int | None:
         for index in range(len(self._annotations) - 1, -1, -1):
-            if self._annotations[index].contains(point):
+            if self._annotations[index].hit_outline(point):
                 return index
         return None
 
@@ -898,6 +898,29 @@ class ImageAnnotationCanvas(QWidget):
                 return f"resize:{index}"
         return None
 
+    def _update_hover_cursor(self, point: QPointF) -> None:
+        if self._drag_mode is not None or self._active is not None:
+            return
+        handle = self._selection_handle_at(point)
+        if handle == "rotate":
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
+        if handle is not None and handle.startswith("resize:"):
+            try:
+                index = int(handle.partition(":")[2])
+            except ValueError:
+                self.setCursor(Qt.CursorShape.CrossCursor)
+                return
+            self.setCursor(
+                _RESIZE_HANDLE_CURSORS[index % len(_RESIZE_HANDLE_CURSORS)]
+            )
+            return
+        image_point = self.widget_to_image(point)
+        if image_point is not None and self._hit_annotation(image_point) is not None:
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+            return
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
     def _begin_transform(self, handle: str, pointer: QPointF) -> None:
         annotation = self._selected()
         if annotation is None:
@@ -916,7 +939,7 @@ class ImageAnnotationCanvas(QWidget):
                     pointer.x() - widget_center.x(),
                 )
             )
-            self.setCursor(Qt.CursorShape.CrossCursor)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
         self._drag_mode = "resize"
         self._drag_handle = int(handle.partition(":")[2])
@@ -925,7 +948,11 @@ class ImageAnnotationCanvas(QWidget):
             self._drag_bounds,
             self._drag_handle,
         )
-        self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        self.setCursor(
+            _RESIZE_HANDLE_CURSORS[
+                self._drag_handle % len(_RESIZE_HANDLE_CURSORS)
+            ]
+        )
 
     @staticmethod
     def _resize_fixed_point(bounds: QRectF, handle: int) -> QPointF:
@@ -1135,7 +1162,7 @@ class ImageAnnotationEditor(QDialog):
         title = QLabel("编辑图片标注", self)
         title.setObjectName("ScreenshotEditorTitle")
         hint = QLabel(
-            "选择工具后在图片上绘制；用选择工具移动标注，"
+            "在图片上直接绘制；拖动标注边框可移动，拖动控制点可缩放或旋转，"
             "双击文字或序号可直接修改。",
             self,
         )

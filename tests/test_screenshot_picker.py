@@ -188,6 +188,7 @@ class ColorPickerControllerTests(unittest.TestCase):
         return value
 
     def test_picker_copies_hex_and_restores_host(self) -> None:
+        settings.set("screenshot.hide_toolbox_on_capture", True)
         with patch(
             "anhutoolbox.screenshot.controller.capture_virtual_desktop",
             return_value=_frame(),

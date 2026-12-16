@@ -77,7 +77,13 @@ from .annotation import (
     paint_annotations,
 )
 from .hotkeys import HotkeyParseError
-from .models import AnnotationTool, CaptureIntent, CaptureResult
+from .models import (
+    DEFAULT_ANNOTATION_TOOL,
+    AnnotationTool,
+    CaptureIntent,
+    CaptureResult,
+    normalize_annotation_tool,
+)
 from .monitors import (
     DesktopFrame,
     logical_point_to_physical,
@@ -105,6 +111,16 @@ _HANDLE_SIGNS = (
     (0, 1),
     (-1, 1),
     (-1, 0),
+)
+_RESIZE_CURSORS = (
+    Qt.CursorShape.SizeFDiagCursor,
+    Qt.CursorShape.SizeVerCursor,
+    Qt.CursorShape.SizeBDiagCursor,
+    Qt.CursorShape.SizeHorCursor,
+    Qt.CursorShape.SizeFDiagCursor,
+    Qt.CursorShape.SizeVerCursor,
+    Qt.CursorShape.SizeBDiagCursor,
+    Qt.CursorShape.SizeHorCursor,
 )
 
 _EDITOR_INTENT_ACTIONS = {
@@ -371,7 +387,6 @@ class CaptureToolbar(QFrame):
     line_style_changed = Signal(str)
 
     _TOOLS = (
-        (AnnotationTool.SELECT, "↖", "选择与移动"),
         (AnnotationTool.RECTANGLE, "□", "矩形"),
         (AnnotationTool.ELLIPSE, "○", "椭圆"),
         (AnnotationTool.LINE, "╱", "直线"),
@@ -515,7 +530,7 @@ class CaptureToolbar(QFrame):
             self._tool_group.addButton(button, index)
             self._tool_buttons[tool] = button
             tool_row.addWidget(button)
-        self._tool_buttons[AnnotationTool.SELECT].setChecked(True)
+        self._tool_buttons[DEFAULT_ANNOTATION_TOOL].setChecked(True)
 
         tool_row.addSpacing(5)
         self.undo_button = self._small_button("↶", "撤销")
@@ -621,7 +636,7 @@ class CaptureToolbar(QFrame):
         property_row.addWidget(self.confirm_button)
         property_row.addStretch(1)
         root.addLayout(property_row)
-        self._update_property_visibility(AnnotationTool.SELECT, False)
+        self._update_property_visibility(DEFAULT_ANNOTATION_TOOL, False)
 
     def set_shortcut_hints(
         self,
@@ -708,7 +723,8 @@ class CaptureToolbar(QFrame):
             self._set_color_button(chosen.name())
             self.color_changed.emit(chosen.name())
 
-    def set_tool(self, tool: AnnotationTool) -> None:
+    def set_tool(self, tool: AnnotationTool | str) -> None:
+        tool = normalize_annotation_tool(tool)
         button = self._tool_buttons.get(tool)
         if button is not None:
             button.setChecked(True)
@@ -962,7 +978,7 @@ class CaptureOverlay(QWidget):
         self._annotation_rotate_center = QPointF()
         self._annotation_rotate_start_angle = 0.0
         self._annotation_drag_checkpointed = False
-        self._tool = AnnotationTool.SELECT
+        self._tool = DEFAULT_ANNOTATION_TOOL
         self._color = default_color
         self._width = max(1, int(default_width))
         self._font_size = 24
@@ -995,17 +1011,10 @@ class CaptureOverlay(QWidget):
             ocr_enabled=self._ocr_enabled,
         )
         if initial_tool is not None:
-            initial_value = (
-                initial_tool.value
-                if isinstance(initial_tool, AnnotationTool)
-                else str(initial_tool)
+            self._activate_tool(
+                normalize_annotation_tool(initial_tool),
+                remember=False,
             )
-            try:
-                initial = AnnotationTool(initial_value)
-            except ValueError:
-                initial = None
-            if initial is not None:
-                self._activate_tool(initial, remember=False)
 
     @property
     def selection(self) -> QRect:
@@ -1044,13 +1053,20 @@ class CaptureOverlay(QWidget):
 
     def _refresh_hover(self) -> None:
         self._cancel_uia_lookup()
-        if (
-            self._selection.isValid()
-            or self._snap_provider is None
-            or self._sampling_color
-        ):
+        if self._sampling_color:
             self._base_hover_target = None
             self._hover_target = None
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+        if self._selection.isValid():
+            self._base_hover_target = None
+            self._hover_target = None
+            self._update_hover_cursor(self._cursor_point)
+            return
+        if self._snap_provider is None:
+            self._base_hover_target = None
+            self._hover_target = None
+            self._update_hover_cursor(self._cursor_point)
             return
         global_point = self.mapToGlobal(self._cursor_point)
         try:
@@ -1262,6 +1278,38 @@ class CaptureOverlay(QWidget):
         )
         return self._selection_rectf().contains(local)
 
+    def _selection_border_at(
+        self,
+        point: QPointF,
+        *,
+        tolerance: float = 7.0,
+    ) -> bool:
+        if not self._selection.isValid():
+            return False
+        rect = self._selection_rectf().normalized()
+        local = point
+        if abs(self._selection_rotation) >= 0.0001:
+            local = _rotate_point_about(
+                point,
+                rect.center(),
+                -self._selection_rotation,
+            )
+        outer = rect.adjusted(
+            -tolerance,
+            -tolerance,
+            tolerance,
+            tolerance,
+        )
+        if not outer.contains(local):
+            return False
+        inner = rect.adjusted(
+            tolerance,
+            tolerance,
+            -tolerance,
+            -tolerance,
+        )
+        return not inner.isValid() or not inner.contains(local)
+
     def _clamp_rotated_selection(
         self,
         rect: QRect,
@@ -1444,13 +1492,16 @@ class CaptureOverlay(QWidget):
                 return annotation
         return None
 
-    def _direct_object_edit_enabled(self) -> bool:
-        """Allow the selected object to be adjusted without changing tools."""
-
-        return self._tool not in {
-            AnnotationTool.TEXT,
-            AnnotationTool.LENS,
-        }
+    def _annotation_outline_at(
+        self,
+        point: QPointF,
+        *,
+        tolerance: float = 6.0,
+    ) -> Annotation | None:
+        for annotation in reversed(self._annotations):
+            if annotation.hit_outline(point, tolerance):
+                return annotation
+        return None
 
     def _annotation_index(self, annotation: Annotation | None) -> int:
         if annotation is None:
@@ -1548,6 +1599,48 @@ class CaptureOverlay(QWidget):
             rect.isValid()
             and rect.adjusted(-4, -4, 4, 4).contains(point)
         )
+
+    @staticmethod
+    def _resize_cursor_for_handle(handle: int) -> Qt.CursorShape:
+        return _RESIZE_CURSORS[handle % len(_RESIZE_CURSORS)]
+
+    def _update_hover_cursor(self, point: QPoint) -> None:
+        if self._sampling_color or not self._selection.isValid():
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+        if self._selected_annotation is not None:
+            if self._annotation_rotation_handle_at(point):
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                return
+            annotation_handle = self._annotation_handle_at(point)
+            if annotation_handle is not None:
+                self.setCursor(
+                    self._resize_cursor_for_handle(annotation_handle)
+                )
+                return
+        selection_rotation = self._selection_rotation_handle_rect()
+        if (
+            selection_rotation.isValid()
+            and selection_rotation.adjusted(
+                -3, -3, 3, 3
+            ).contains(point)
+        ):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
+        selection_handle = self._handle_at(point)
+        if selection_handle is not None:
+            self.setCursor(
+                self._resize_cursor_for_handle(selection_handle)
+            )
+            return
+        local_point = QPointF(point)
+        if (
+            self._selection_contains(local_point)
+            and self._annotation_outline_at(local_point) is not None
+        ) or self._selection_border_at(local_point):
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+            return
+        self.setCursor(Qt.CursorShape.CrossCursor)
 
     def _resize_selected_annotation(self, point: QPoint) -> None:
         annotation = self._selected_annotation
@@ -1701,6 +1794,7 @@ class CaptureOverlay(QWidget):
         self._annotation_drag_checkpointed = False
         self._selection = QRect(point, QSize(1, 1))
         self._toolbar.hide()
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -1709,11 +1803,7 @@ class CaptureOverlay(QWidget):
             self._cursor_point = point
             if event.button() == Qt.MouseButton.RightButton:
                 self._sampling_color = False
-                self.setCursor(
-                    Qt.CursorShape.ArrowCursor
-                    if self._tool is AnnotationTool.SELECT
-                    else Qt.CursorShape.CrossCursor
-                )
+                self.setCursor(Qt.CursorShape.CrossCursor)
                 self.update()
             elif event.button() == Qt.MouseButton.LeftButton:
                 self._sample_color_at(point)
@@ -1754,8 +1844,7 @@ class CaptureOverlay(QWidget):
             return
 
         if (
-            self._direct_object_edit_enabled()
-            and self._selected_annotation is not None
+            self._selected_annotation is not None
             and self._annotation_rotation_handle_at(point)
         ):
             annotation = self._selected_annotation
@@ -1768,42 +1857,12 @@ class CaptureOverlay(QWidget):
                 point.x() - center.x(),
             ))
             self._operation = "rotating_annotation"
-            event.accept()
-            return
-
-        selection_rotation_handle = (
-            self._selection_rotation_handle_rect()
-        )
-        if (
-            self._tool is AnnotationTool.SELECT
-            and selection_rotation_handle.isValid()
-            and selection_rotation_handle.adjusted(
-                -3, -3, 3, 3).contains(point)
-        ):
-            self._selection_before_drag = QRect(self._selection)
-            center = self._selection_rectf().center()
-            self._selection_rotation_before_drag = self._selection_rotation
-            self._selection_rotation_start_angle = degrees(atan2(
-                point.y() - center.y(),
-                point.x() - center.x(),
-            ))
-            self._selection_rotation_changed = False
-            self._operation = "rotating_selection"
-            event.accept()
-            return
-
-        handle = self._handle_at(point)
-        if handle is not None and self._tool is AnnotationTool.SELECT:
-            self._selection_before_drag = QRect(self._selection)
-            self._selection_resize_started = False
-            self._resize_handle = handle
-            self._operation = "resizing_selection"
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
 
         if (
-            self._direct_object_edit_enabled()
-            and self._selected_annotation is not None
+            self._selected_annotation is not None
             and self._selected_annotation.resizable_by_box
         ):
             annotation_handle = self._annotation_handle_at(point)
@@ -1817,17 +1876,46 @@ class CaptureOverlay(QWidget):
                 self._annotation_resize_bounds = (
                     self._selected_annotation.geometry_bounds())
                 self._operation = "resizing_annotation"
+                self.setCursor(
+                    self._resize_cursor_for_handle(annotation_handle)
+                )
                 event.accept()
                 return
 
-        if self._selection_contains(QPointF(point)):
-            annotation = None
-            if self._tool is AnnotationTool.SELECT:
-                annotation = self._annotation_at(QPointF(point))
-            elif self._direct_object_edit_enabled():
-                selected = self._selected_annotation
-                if selected is not None and selected.contains(QPointF(point)):
-                    annotation = selected
+        selection_rotation_handle = (
+            self._selection_rotation_handle_rect()
+        )
+        if (
+            selection_rotation_handle.isValid()
+            and selection_rotation_handle.adjusted(
+                -3, -3, 3, 3).contains(point)
+        ):
+            self._selection_before_drag = QRect(self._selection)
+            center = self._selection_rectf().center()
+            self._selection_rotation_before_drag = self._selection_rotation
+            self._selection_rotation_start_angle = degrees(atan2(
+                point.y() - center.y(),
+                point.x() - center.x(),
+            ))
+            self._selection_rotation_changed = False
+            self._operation = "rotating_selection"
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+
+        handle = self._handle_at(point)
+        if handle is not None:
+            self._selection_before_drag = QRect(self._selection)
+            self._selection_resize_started = False
+            self._resize_handle = handle
+            self._operation = "resizing_selection"
+            self.setCursor(self._resize_cursor_for_handle(handle))
+            event.accept()
+            return
+
+        pointf = QPointF(point)
+        if self._selection_contains(pointf):
+            annotation = self._annotation_outline_at(pointf)
             if annotation is not None:
                 self._annotation_drag_checkpointed = False
                 self._selected_annotation = annotation
@@ -1866,8 +1954,9 @@ class CaptureOverlay(QWidget):
                 else:
                     self._operation = "moving_annotation"
                 self._sync_annotation_actions()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 self.update()
-            elif self._tool is AnnotationTool.SELECT:
+            elif self._selection_border_at(pointf):
                 self._selected_annotation = None
                 self._selection_before_drag = QRect(self._selection)
                 self._selection_move_started = False
@@ -1877,8 +1966,10 @@ class CaptureOverlay(QWidget):
                 ]
                 self._operation = "moving_selection"
                 self._sync_annotation_actions()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
             else:
-                self._begin_annotation(QPointF(point))
+                self.setCursor(Qt.CursorShape.CrossCursor)
+                self._begin_annotation(pointf)
             event.accept()
             return
 
@@ -1980,6 +2071,7 @@ class CaptureOverlay(QWidget):
         editor = self.sender()
         if isinstance(editor, CaptureTextEdit):
             self._cancel_text_editor(editor)
+        self._request_cancel(right_click=False)
 
     def _commit_text_editor(
         self,
@@ -2270,6 +2362,7 @@ class CaptureOverlay(QWidget):
         self._annotation_drag_checkpointed = False
         self._selection_rotation_changed = False
         self._selection_resize_started = False
+        self._update_hover_cursor(point)
         self.update()
         if (
             self._quick_intent is not None
@@ -2328,22 +2421,19 @@ class CaptureOverlay(QWidget):
         *,
         remember: bool,
     ) -> None:
+        tool = normalize_annotation_tool(tool)
         self._sampling_color = False
         self._tool = tool
         self._selected_annotation = None
         self._sync_annotation_actions()
         self._toolbar.set_tool(tool)
-        self.setCursor(
-            Qt.CursorShape.ArrowCursor
-            if tool is AnnotationTool.SELECT
-            else Qt.CursorShape.CrossCursor
-        )
+        self.setCursor(Qt.CursorShape.CrossCursor)
         if remember and self._remember_tools:
             self.tool_remembered.emit(tool.value)
         self.update()
 
     def _on_tool_changed(self, value: str) -> None:
-        self._activate_tool(AnnotationTool(value), remember=True)
+        self._activate_tool(normalize_annotation_tool(value), remember=True)
 
     def _on_color_changed(self, color: str) -> None:
         self._color = color
@@ -2506,8 +2596,6 @@ class CaptureOverlay(QWidget):
         self._base_hover_target = None
         self._hover_target = None
         self.setCursor(Qt.CursorShape.CrossCursor)
-        if not self._sampling_color and self._tool is AnnotationTool.SELECT:
-            self.setCursor(Qt.CursorShape.ArrowCursor)
         self.update()
         return self._sampling_color
 
@@ -2526,11 +2614,7 @@ class CaptureOverlay(QWidget):
             annotation.color = color
             self._sync_annotation_actions()
         self._sampling_color = False
-        self.setCursor(
-            Qt.CursorShape.ArrowCursor
-            if self._tool is AnnotationTool.SELECT
-            else Qt.CursorShape.CrossCursor
-        )
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.update()
         return True
 
@@ -2750,6 +2834,8 @@ class CaptureOverlay(QWidget):
         if self._completed:
             return
         self._completed = True
+        if self._text_editor is not None:
+            self._cancel_text_editor(self._text_editor)
         self._sampling_color = False
         self._shutdown_uia()
         self.hide()
@@ -2780,31 +2866,12 @@ class CaptureOverlay(QWidget):
         key = event.key()
         modifiers = event.modifiers()
         if key == Qt.Key.Key_Escape:
-            if self._cancel_text_editor():
-                return
-            if self._sampling_color:
-                self._sampling_color = False
-                self.setCursor(
-                    Qt.CursorShape.ArrowCursor
-                    if self._tool is AnnotationTool.SELECT
-                    else Qt.CursorShape.CrossCursor
-                )
-                self.update()
-                return
-            if self._active_annotation is not None:
-                self._active_annotation = None
-                self._operation = ""
-                self.update()
-                return
-            if self._selected_annotation is not None:
-                self._selected_annotation = None
-                self._sync_annotation_actions()
-                self.update()
-                return
-            if self._selection.isValid() and self._tool is not AnnotationTool.SELECT:
-                self._activate_tool(AnnotationTool.SELECT, remember=False)
-                return
+            if self._text_editor is not None:
+                self._cancel_text_editor()
+            self._operation = ""
+            self._active_annotation = None
             self._request_cancel(right_click=False)
+            event.accept()
             return
         if self._text_editor is not None:
             super().keyPressEvent(event)
@@ -2908,8 +2975,7 @@ class CaptureOverlay(QWidget):
             painter.setBrush(QColor("#2B9AF3"))
             for handle in self._handle_rects():
                 painter.drawRect(handle)
-            if self._tool is AnnotationTool.SELECT:
-                self._paint_selection_rotation_handle(painter)
+            self._paint_selection_rotation_handle(painter)
             self._paint_selected_annotation(painter)
             self._paint_size_badge(painter)
         else:

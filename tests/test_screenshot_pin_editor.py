@@ -64,7 +64,6 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         dialog = self._new_dialog(_solid_image())
         available = set(dialog.toolbar._tool_buttons)
         expected = {
-            AnnotationTool.SELECT,
             AnnotationTool.RECTANGLE,
             AnnotationTool.ELLIPSE,
             AnnotationTool.LINE,
@@ -78,7 +77,16 @@ class ImageAnnotationEditorTests(unittest.TestCase):
             AnnotationTool.LENS,
             AnnotationTool.STAR,
         }
-        self.assertTrue(expected.issubset(available))
+        self.assertEqual(expected, available)
+        self.assertIs(
+            dialog.canvas.current_tool,
+            AnnotationTool.RECTANGLE,
+        )
+        self.assertTrue(
+            dialog.toolbar._tool_buttons[
+                AnnotationTool.RECTANGLE
+            ].isChecked()
+        )
 
     def test_drag_draw_exports_annotated_image_at_original_pixel_ratio(
         self,
@@ -290,20 +298,20 @@ class ImageAnnotationEditorTests(unittest.TestCase):
             AnnotationTool.ELLIPSE,
         )
 
-    def test_select_tool_moves_an_existing_annotation_and_undoes(self) -> None:
+    def test_direct_border_drag_moves_an_existing_annotation_and_undoes(
+        self,
+    ) -> None:
         dialog = self._new_dialog(_solid_image())
         dialog.add_annotation(
             Annotation(
                 tool=AnnotationTool.RECTANGLE,
                 points=[QPointF(20, 20), QPointF(60, 50)],
                 color="#EF4444",
-            ),
-            select=True,
+            )
         )
-        dialog.select_tool(AnnotationTool.SELECT)
         canvas = dialog.canvas
-        start = canvas.image_to_widget(QPointF(40, 35)).toPoint()
-        end = canvas.image_to_widget(QPointF(70, 55)).toPoint()
+        start = canvas.image_to_widget(QPointF(30, 20)).toPoint()
+        end = canvas.image_to_widget(QPointF(50, 38)).toPoint()
         QTest.mousePress(
             canvas,
             Qt.MouseButton.LeftButton,
@@ -326,7 +334,7 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         self.assertAlmostEqual(restored.x(), 20.0)
         self.assertAlmostEqual(restored.y(), 20.0)
 
-    def test_select_tool_resizes_box_annotation_from_handle_and_undoes(
+    def test_selected_annotation_resizes_from_handle_and_undoes(
         self,
     ) -> None:
         dialog = self._new_dialog(_solid_image())
@@ -338,7 +346,6 @@ class ImageAnnotationEditorTests(unittest.TestCase):
             ),
             select=True,
         )
-        dialog.select_tool(AnnotationTool.SELECT)
         canvas = dialog.canvas
         start = canvas.image_to_widget(QPointF(60, 50)).toPoint()
         end = canvas.image_to_widget(QPointF(90, 70)).toPoint()
@@ -366,7 +373,7 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         self.assertAlmostEqual(restored.width(), 40.0)
         self.assertAlmostEqual(restored.height(), 30.0)
 
-    def test_select_tool_rotates_annotation_and_snaps_to_right_angle(self) -> None:
+    def test_selected_annotation_rotates_and_snaps_to_right_angle(self) -> None:
         dialog = self._new_dialog(_solid_image())
         dialog.add_annotation(
             Annotation(
@@ -376,7 +383,6 @@ class ImageAnnotationEditorTests(unittest.TestCase):
             ),
             select=True,
         )
-        dialog.select_tool(AnnotationTool.SELECT)
         canvas = dialog.canvas
         center = QPointF(40, 35)
         rotation_point = canvas._rotation_handle_point(
@@ -404,6 +410,86 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         self.assertAlmostEqual(canvas.annotations[0].rotation, 90.0)
         self.assertTrue(canvas.undo())
         self.assertAlmostEqual(canvas.annotations[0].rotation, 0.0)
+
+    def test_legacy_select_tool_falls_back_to_rectangle(self) -> None:
+        dialog = self._new_dialog(_solid_image())
+        dialog.select_tool(AnnotationTool.SELECT)
+        self.assertIs(
+            dialog.canvas.current_tool,
+            AnnotationTool.RECTANGLE,
+        )
+        self.assertTrue(
+            dialog.toolbar._tool_buttons[
+                AnnotationTool.RECTANGLE
+            ].isChecked()
+        )
+
+    def test_hovering_outline_and_handles_shows_move_and_resize_cursors(
+        self,
+    ) -> None:
+        dialog = self._new_dialog(_solid_image())
+        dialog.add_annotation(
+            Annotation(
+                tool=AnnotationTool.RECTANGLE,
+                points=[QPointF(20, 20), QPointF(60, 50)],
+                color="#EF4444",
+            )
+        )
+        canvas = dialog.canvas
+        border = canvas.image_to_widget(QPointF(30, 20)).toPoint()
+        QTest.mouseMove(canvas, border)
+        APP.processEvents()
+        self.assertEqual(
+            canvas.cursor().shape(),
+            Qt.CursorShape.SizeAllCursor,
+        )
+
+        interior = canvas.image_to_widget(QPointF(40, 35)).toPoint()
+        QTest.mouseMove(canvas, interior)
+        APP.processEvents()
+        self.assertEqual(
+            canvas.cursor().shape(),
+            Qt.CursorShape.CrossCursor,
+        )
+
+        QTest.mousePress(
+            canvas,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            border,
+        )
+        QTest.mouseRelease(
+            canvas,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            border,
+        )
+        self.assertIsNotNone(canvas.selected_annotation)
+        corner = canvas.image_to_widget(QPointF(60, 50)).toPoint()
+        QTest.mouseMove(canvas, corner)
+        APP.processEvents()
+        self.assertEqual(
+            canvas.cursor().shape(),
+            Qt.CursorShape.SizeFDiagCursor,
+        )
+
+    def test_escape_closes_editor_even_with_annotation_selected(self) -> None:
+        dialog = self._new_dialog(_solid_image())
+        dialog.add_annotation(
+            Annotation(
+                tool=AnnotationTool.RECTANGLE,
+                points=[QPointF(20, 20), QPointF(60, 50)],
+                color="#EF4444",
+            ),
+            select=True,
+        )
+        dialog.canvas.setFocus()
+        QTest.keyClick(dialog.canvas, Qt.Key.Key_Escape)
+        APP.processEvents()
+        self.assertEqual(
+            dialog.result(),
+            QDialog.DialogCode.Rejected,
+        )
 
     def test_cancel_keeps_original_image(self) -> None:
         original = _solid_image(color="#FFFFFF")

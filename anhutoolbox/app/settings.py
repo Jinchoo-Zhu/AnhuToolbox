@@ -30,7 +30,7 @@ DEFAULTS = {
         "auto_save": False,
         "save_on_copy": False,
         "open_capture_on_launch": False,
-        "hide_toolbox_on_capture": True,
+        "hide_toolbox_on_capture": False,
         "rotate_selection": True,
         "detect_mode": "controls",
         "exit_ask_mode": "never",

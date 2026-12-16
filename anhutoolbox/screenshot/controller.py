@@ -556,7 +556,7 @@ class ScreenshotController(QObject):
         self._capture_windows_suspended = True
         self._restore_host_window = False
         self._pin_manager.suspend_for_capture()
-        if not bool(self._cfg("hide_toolbox_on_capture", True)):
+        if not bool(self._cfg("hide_toolbox_on_capture", False)):
             return
         host = self._host_window()
         if host is None:

@@ -537,6 +537,112 @@ class Annotation:
             )
         return True
 
+    def hit_outline(self, point: QPointF, tolerance: float = 6.0) -> bool:
+        """Hit only the visible border/path, leaving shape interiors drawable."""
+
+        if self.tool in {AnnotationTool.TEXT, AnnotationTool.NUMBER}:
+            return self.contains(point, tolerance)
+        bounds = self.bounds().adjusted(
+            -tolerance, -tolerance, tolerance, tolerance
+        )
+        if not bounds.contains(point):
+            return False
+        local_bounds = self._local_bounds().normalized()
+        local_point = _rotate_point(
+            point,
+            local_bounds.center(),
+            -self.rotation,
+        )
+        if not local_bounds.adjusted(
+            -tolerance, -tolerance, tolerance, tolerance
+        ).contains(local_point):
+            return False
+
+        if self.tool in {AnnotationTool.LINE, AnnotationTool.ARROW}:
+            if len(self.points) < 2:
+                return False
+            return (
+                _distance_to_segment(local_point, self.start, self.end)
+                <= max(8.0, self.width / 2.0 + tolerance)
+            )
+        if self.tool in {AnnotationTool.PEN, AnnotationTool.MARKER}:
+            stroke_width = (
+                max(10.0, self.width * 3.0)
+                if self.tool is AnnotationTool.MARKER
+                else self.width
+            )
+            threshold = max(8.0, stroke_width / 2.0 + tolerance)
+            if len(self.points) == 1:
+                return (
+                    hypot(
+                        local_point.x() - self.start.x(),
+                        local_point.y() - self.start.y(),
+                    )
+                    <= threshold
+                )
+            return any(
+                _distance_to_segment(local_point, first, second) <= threshold
+                for first, second in zip(
+                    self.points,
+                    self.points[1:],
+                    strict=False,
+                )
+            )
+        if len(self.points) < 2:
+            return False
+
+        rect = _normalized_rect(self.start, self.end)
+        edges = (
+            (rect.topLeft(), rect.topRight()),
+            (rect.topRight(), rect.bottomRight()),
+            (rect.bottomRight(), rect.bottomLeft()),
+            (rect.bottomLeft(), rect.topLeft()),
+        )
+        if self.tool in {AnnotationTool.RECTANGLE, AnnotationTool.MOSAIC}:
+            threshold = max(8.0, self.width / 2.0 + tolerance)
+            return any(
+                _distance_to_segment(local_point, first, second) <= threshold
+                for first, second in edges
+            )
+        if self.tool in {
+            AnnotationTool.ELLIPSE,
+            AnnotationTool.SPOTLIGHT,
+            AnnotationTool.LENS,
+        }:
+            radius_x = rect.width() / 2.0
+            radius_y = rect.height() / 2.0
+            if radius_x < 0.5 or radius_y < 0.5:
+                return (
+                    _distance_to_segment(
+                        local_point, self.start, self.end)
+                    <= max(8.0, self.width / 2.0 + tolerance)
+                )
+            center = rect.center()
+            normalized_radius = hypot(
+                (local_point.x() - center.x()) / radius_x,
+                (local_point.y() - center.y()) / radius_y,
+            )
+            edge_distance = (
+                abs(normalized_radius - 1.0) * min(radius_x, radius_y)
+            )
+            return edge_distance <= max(8.0, self.width / 2.0 + tolerance)
+        if self.tool is AnnotationTool.STAR:
+            polygon = _star_polygon(rect)
+            points = list(polygon)
+            if len(points) < 2:
+                return False
+            threshold = max(8.0, self.width / 2.0 + tolerance)
+            return any(
+                _distance_to_segment(
+                    local_point,
+                    points[index],
+                    points[(index + 1) % len(points)],
+                )
+                <= threshold
+                for index in range(len(points))
+            )
+        return self.contains(point, tolerance)
+
     def paint(
         self,
         painter: QPainter,

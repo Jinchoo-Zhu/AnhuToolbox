@@ -14,14 +14,27 @@ class AboutDialog(QDialog):
     update_requested = Signal(object)
     install_toolbox_requested = Signal()
 
-    def __init__(self, parent=None, toolbox_installed=False):
+    def __init__(
+        self,
+        parent=None,
+        toolbox_installed=False,
+        *,
+        embedded=False,
+    ):
         super().__init__(parent)
-        self.setWindowTitle("关于 Anhu 百宝箱")
-        self.setModal(True)
-        self.setFixedWidth(440)
+        self._embedded = bool(embedded)
+        self.setObjectName("aboutPanel" if self._embedded else "aboutDialog")
+        if self._embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+            self.setModal(False)
+        else:
+            self.setWindowTitle("关于 Anhu 百宝箱")
+            self.setModal(True)
+            self.setFixedWidth(440)
         self._available_release = None
+        background = "transparent" if self._embedded else "#FFFFFF"
         self.setStyleSheet(
-            "QDialog{background:#FFFFFF;}"
+            f"QDialog{{background:{background};}}"
             "QLabel{color:#1A1A1A;font-family:'Microsoft YaHei UI';}"
             "QLabel#aboutName{font-size:18px;font-weight:600;}"
             "QLabel#aboutVersion{color:#555;font-size:13px;}"
@@ -99,8 +112,7 @@ class AboutDialog(QDialog):
             "已安装工具箱" if toolbox_installed else "安装工具箱")
         self.toolbox_button.setObjectName("installToolboxButton")
         self.toolbox_button.setEnabled(not toolbox_installed)
-        self.toolbox_button.clicked.connect(
-            lambda: self.install_toolbox_requested.emit())
+        self.toolbox_button.clicked.connect(self._request_toolbox_install)
         component.addWidget(self.toolbox_button)
         root.addLayout(component)
 
@@ -119,12 +131,20 @@ class AboutDialog(QDialog):
         self.check_button.clicked.connect(self._handle_check_button)
         buttons.addWidget(self.check_button)
         close_button = QPushButton("关闭")
+        self.close_button = close_button
         close_button.setObjectName("closeButton")
         close_button.clicked.connect(self.accept)
         buttons.addWidget(close_button)
         root.addLayout(buttons)
 
-        self.check_button.setFocus()
+        if self._embedded:
+            self.check_button.hide()
+            self.close_button.hide()
+        else:
+            self.check_button.setFocus()
+
+    def _request_toolbox_install(self, _checked=False):
+        self.install_toolbox_requested.emit()
 
     def _handle_check_button(self):
         if self._available_release is not None:

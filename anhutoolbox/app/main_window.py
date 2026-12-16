@@ -860,6 +860,29 @@ class MainWindow(QMainWindow):
         )
         self.log_panel.text.setPlainText(msg)
 
+    def _update_status_targets(self):
+        targets = []
+        seen = set()
+
+        def add(target):
+            if target is None or id(target) in seen:
+                return
+            seen.add(id(target))
+            targets.append(target)
+
+        add(self._about_dialog)
+        center = self._settings_center_dialog
+        if center is not None:
+            add(getattr(center, "_about_panel", None))
+            add(center)
+        return targets
+
+    def _notify_update_surfaces(self, method_name, *args, **kwargs):
+        for target in self._update_status_targets():
+            callback = getattr(target, method_name, None)
+            if callable(callback):
+                callback(*args, **kwargs)
+
     @Slot()
     def _show_about(self):
         tools_dir = os.path.join(self._base_dir, "tools")
@@ -891,9 +914,10 @@ class MainWindow(QMainWindow):
     def _request_toolbox_install(self):
         if (not getattr(sys, "frozen", False)
                 and os.environ.get("ANHUTOOLBOX_FORCE_UPDATE") != "1"):
-            if self._about_dialog is not None:
-                self._about_dialog.set_toolbox_unavailable(
-                    "当前运行方式不能安装工具箱，请使用安装版程序")
+            self._notify_update_surfaces(
+                "set_toolbox_unavailable",
+                "当前运行方式不能安装工具箱，请使用安装版程序",
+            )
             return
         if self._update_download_dialog is not None:
             self._update_download_dialog.showNormal()
@@ -902,12 +926,12 @@ class MainWindow(QMainWindow):
             return
         if (self._update_check_worker is not None
                 and self._update_check_worker.isRunning()):
-            if self._about_dialog is not None:
-                self._about_dialog.set_toolbox_unavailable(
-                    "正在检查更新，请稍后再安装工具箱")
+            self._notify_update_surfaces(
+                "set_toolbox_unavailable",
+                "正在检查更新，请稍后再安装工具箱",
+            )
             return
-        if self._about_dialog is not None:
-            self._about_dialog.set_toolbox_preparing()
+        self._notify_update_surfaces("set_toolbox_preparing")
         cleanup_update_cache(self._preserved_update_cache_paths())
         worker = UpdateCheckWorker(__version__, self)
         worker.release_found.connect(self._on_toolbox_release_found)
@@ -917,29 +941,40 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_toolbox_release_found(self, release):
-        dialog = self._about_dialog
-        if dialog is None:
+        center = self._settings_center_dialog
+        surface = self._about_dialog
+        if surface is None and center is not None:
+            surface = getattr(center, "_about_panel", None)
+        if surface is None:
             return
         size_mb = release.size / (1024 * 1024)
+        parent = self._about_dialog or center or self
         install = ask_yes_no(
-            dialog,
+            parent,
             "安装安护工具箱",
             "安装工具箱需要下载完整安装包（约 {:.1f} MB），"
             "安装期间程序会关闭，完成后自动重新启动。\n"
             "是否继续？".format(size_mb),
         )
         if not install:
-            dialog.set_toolbox_ready("已取消安装安护工具箱")
+            self._notify_update_surfaces(
+                "set_toolbox_ready",
+                "已取消安装安护工具箱",
+            )
             return
-        dialog.accept()
+        if self._about_dialog is not None:
+            self._about_dialog.accept()
+        elif center is not None and center.isVisible():
+            center.accept()
         QTimer.singleShot(
             0, lambda: self._start_update_download(
                 release, purpose="toolbox"))
 
     def _on_toolbox_release_failed(self, _message):
-        if self._about_dialog is not None:
-            self._about_dialog.set_toolbox_unavailable(
-                "获取工具箱安装包失败，请检查网络后重试")
+        self._notify_update_surfaces(
+            "set_toolbox_unavailable",
+            "获取工具箱安装包失败，请检查网络后重试",
+        )
 
     def _manual_check_update(self):
         self._start_update_check(manual=True)
@@ -947,38 +982,42 @@ class MainWindow(QMainWindow):
     def _start_update_check(self, manual=False):
         if manual:
             self.status_bar.showMessage("正在检查更新...", 2500)
-            if self._about_dialog is not None:
-                self._about_dialog.set_checking()
+            self._notify_update_surfaces("set_checking")
         if (not getattr(sys, "frozen", False)
                 and os.environ.get("ANHUTOOLBOX_FORCE_UPDATE") != "1"):
             if manual:
                 self.status_bar.showMessage(
                     "当前运行方式不执行在线更新检查", 4000)
-                if self._about_dialog is not None:
-                    self._about_dialog.set_result(
-                        "当前运行方式不执行在线更新检查")
+                self._notify_update_surfaces(
+                    "set_result",
+                    "当前运行方式不执行在线更新检查",
+                )
             return False
         if self._update_download_dialog is not None:
             if manual:
                 self.status_bar.showMessage("更新包正在下载中...", 3000)
-                if self._about_dialog is not None:
-                    self._about_dialog.set_result("更新包正在下载中...")
+                self._notify_update_surfaces(
+                    "set_result",
+                    "更新包正在下载中...",
+                )
             return False
         if self._downloaded_toolbox is not None:
             if manual:
                 self.status_bar.showMessage(
                     "工具箱安装包已下载，请点击顶部提示安装", 4000)
-                if self._about_dialog is not None:
-                    self._about_dialog.set_result(
-                        "工具箱安装包已下载，请点击顶部提示安装")
+                self._notify_update_surfaces(
+                    "set_result",
+                    "工具箱安装包已下载，请点击顶部提示安装",
+                )
             return False
         if (self._update_check_worker is not None
                 and self._update_check_worker.isRunning()):
             if manual:
                 self.status_bar.showMessage("正在检查更新，请稍候...", 2500)
-                if self._about_dialog is not None:
-                    self._about_dialog.set_result(
-                        "正在检查更新，请稍候...")
+                self._notify_update_surfaces(
+                    "set_result",
+                    "正在检查更新，请稍候...",
+                )
             return False
         cleanup_update_cache(self._preserved_update_cache_paths())
         self._update_check_succeeded = False
@@ -1027,8 +1066,10 @@ class MainWindow(QMainWindow):
             self._btn_update_available.setText("更新已下载，点击安装")
             self._btn_update_available.show()
             self._set_update_recheck_interval(pending=True)
-            if self._about_dialog is not None:
-                self._about_dialog.set_update_available(release)
+            self._notify_update_surfaces(
+                "set_update_available",
+                release,
+            )
             if manual:
                 self.status_bar.showMessage(
                     "更新包已下载，请点击顶部提示安装", 4000)
@@ -1039,8 +1080,7 @@ class MainWindow(QMainWindow):
                 os.remove(downloaded[1])
             except OSError:
                 pass
-        if self._about_dialog is not None:
-            self._about_dialog.set_update_available(release)
+        self._notify_update_surfaces("set_update_available", release)
         if (not manual
                 and cfg.get("update_skipped_version", "") == release.version):
             self._clear_update_notice()
@@ -1054,6 +1094,13 @@ class MainWindow(QMainWindow):
             if self._about_dialog is not None:
                 message = (
                     "发现新版本 V{}，可直接在关于窗口更新".format(
+                        release.version))
+            elif (
+                self._settings_center_dialog is not None
+                and self._settings_center_dialog.isVisible()
+            ):
+                message = (
+                    "发现新版本 V{}，可在“检查更新”页更新".format(
                         release.version))
             else:
                 message = (
@@ -1069,18 +1116,22 @@ class MainWindow(QMainWindow):
             self._clear_update_notice()
         if manual:
             self.status_bar.showMessage("当前已是最新版本", 4000)
-        if self._about_dialog is not None:
-            self._about_dialog.set_result(
-                "当前已是最新版本", clear_update=True)
+        self._notify_update_surfaces(
+            "set_result",
+            "当前已是最新版本",
+            clear_update=True,
+        )
 
     def _on_update_check_failed(self, _message, manual=False):
         self._update_check_succeeded = False
         if manual:
             self.status_bar.showMessage(
                 "检查更新失败，请检查网络连接后重试", 5000)
-        if self._about_dialog is not None:
-            self._about_dialog.set_result(
-                "检查更新失败，请检查网络连接后重试", error=True)
+        self._notify_update_surfaces(
+            "set_result",
+            "检查更新失败，请检查网络连接后重试",
+            error=True,
+        )
 
     def _clear_update_notice(self):
         self._pending_update = None

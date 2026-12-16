@@ -2,14 +2,18 @@
 """Screenshot models, annotation, hotkey, monitor, and pin regressions."""
 
 import ctypes
+import math
 import os
 import tempfile
 import unittest
 from ctypes import wintypes
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PIL import Image
 from PySide6.QtCore import QByteArray, QPoint, QPointF, QRect, QSize
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtTest import QSignalSpy
@@ -45,7 +49,18 @@ from anhutoolbox.screenshot.monitors import (
     physical_rect_to_logical,
 )
 from anhutoolbox.screenshot.overlay import CaptureOverlay
-from anhutoolbox.screenshot.ocr import OcrLine, OcrWord, ocr_table
+from anhutoolbox.screenshot.ocr import (
+    OcrLine,
+    OcrResult,
+    OcrWord,
+    _line_from_winrt,
+    _ocr_scale,
+    _OcrImageGeometry,
+    _prepare_ocr_image,
+    clean_ocr_text,
+    ocr_table,
+    recognize_image,
+)
 from anhutoolbox.screenshot.pin import ImagePinWindow, PinManager
 
 
@@ -366,6 +381,136 @@ class CoordinateAndHotkeyTests(unittest.TestCase):
 
 
 class OcrAndLongCaptureTests(unittest.TestCase):
+    def test_clean_ocr_text_removes_spaces_around_chinese_punctuation(self):
+        self.assertEqual(
+            clean_ocr_text(
+                "默认格式、 目录、\n"
+                "标注样式， 选区吸附。\n"
+                "（ 测试 ）\n"
+                "Name, Age"
+            ),
+            "默认格式、目录、\n"
+            "标注样式，选区吸附。\n"
+            "（测试）\n"
+            "Name, Age",
+        )
+
+    def test_ocr_geometry_maps_processed_rectangles_to_source_pixels(self):
+        geometry = _OcrImageGeometry(
+            width=100,
+            height=80,
+            scale_x=4.0,
+            scale_y=4.0,
+            padding=16,
+        )
+        self.assertEqual(
+            geometry.map_rect(QRect(56, 36, 80, 40)),
+            QRect(10, 5, 20, 10),
+        )
+        self.assertEqual(
+            geometry.map_rect(QRect(16, 16, 400, 320)),
+            QRect(0, 0, 100, 80),
+        )
+        self.assertTrue(geometry.map_rect(QRect(0, 0, 4, 4)).isNull())
+        self.assertEqual(
+            _ocr_scale(60, 30),
+            4.0,
+        )
+        self.assertLessEqual(
+            _ocr_scale(1920, 1080),
+            math.sqrt(12_000_000 / (1920 * 1080)),
+        )
+        dimension_scale = (10_000 - 32) / 12_000
+        self.assertAlmostEqual(
+            _ocr_scale(12_000, 100),
+            dimension_scale,
+        )
+
+    def test_prepare_ocr_image_upscales_grayscale_and_composites_alpha(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source_path = Path(temporary) / "transparent.png"
+            Image.new(
+                "RGBA",
+                (60, 30),
+                (0, 0, 0, 0),
+            ).save(source_path)
+            prepared_path, geometry = _prepare_ocr_image(str(source_path))
+            try:
+                self.assertEqual(geometry.width, 60)
+                self.assertEqual(geometry.height, 30)
+                self.assertEqual(geometry.scale_x, 4.0)
+                self.assertEqual(geometry.scale_y, 4.0)
+                self.assertEqual(geometry.padding, 16)
+                with Image.open(prepared_path) as prepared:
+                    self.assertEqual(prepared.mode, "L")
+                    self.assertEqual(
+                        prepared.size,
+                        (60 * 4 + 32, 30 * 4 + 32),
+                    )
+                    self.assertEqual(prepared.getpixel((0, 0)), 255)
+                    self.assertEqual(prepared.getpixel((100, 80)), 255)
+            finally:
+                try:
+                    os.remove(prepared_path)
+                except OSError:
+                    pass
+
+    def test_line_from_winrt_uses_configured_coordinate_geometry(self):
+        geometry = _OcrImageGeometry(
+            width=100,
+            height=80,
+            scale_x=4.0,
+            scale_y=4.0,
+            padding=16,
+        )
+        raw = SimpleNamespace(
+            text="测试",
+            words=(
+                SimpleNamespace(
+                    text="测试",
+                    bounding_rect=SimpleNamespace(
+                        x=56,
+                        y=36,
+                        width=80,
+                        height=40,
+                    ),
+                ),
+            ),
+        )
+        line = _line_from_winrt(raw, geometry)
+        self.assertEqual(line.rect, QRect(10, 5, 20, 10))
+        self.assertEqual(line.words[0].rect, QRect(10, 5, 20, 10))
+
+    def test_recognize_image_preprocesses_and_removes_its_temp_file(self):
+        image = QImage(120, 48, QImage.Format.Format_ARGB32)
+        image.fill(QColor(0, 0, 0, 0))
+        observed = {}
+
+        async def fake_recognize(path, language, geometry=None):
+            observed["path"] = path
+            observed["language"] = language
+            observed["geometry"] = geometry
+            with Image.open(path) as prepared:
+                observed["mode"] = prepared.mode
+                observed["size"] = prepared.size
+                observed["background"] = prepared.getpixel((100, 100))
+            return OcrResult(text="识别结果", language="zh-Hans-CN"), (
+                "zh-Hans-CN"
+            )
+
+        with patch(
+            "anhutoolbox.screenshot.ocr._recognize_image_bytes",
+            fake_recognize,
+        ):
+            result = recognize_image(image, "zh-Hans-CN")
+
+        self.assertEqual(result.text, "识别结果")
+        self.assertEqual(observed["language"], "zh-Hans-CN")
+        self.assertEqual(observed["mode"], "L")
+        self.assertEqual(observed["size"], (120 * 4 + 32, 48 * 4 + 32))
+        self.assertEqual(observed["background"], 255)
+        self.assertFalse(Path(observed["path"]).exists())
+
     def test_ocr_table_requires_and_formats_aligned_columns(self):
         lines = (
             OcrLine(

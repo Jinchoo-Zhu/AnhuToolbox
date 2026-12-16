@@ -275,8 +275,15 @@ class ScreenshotPageTests(unittest.TestCase):
         self.assertFalse(dialog.isVisible())
         self.assertEqual(
             [tabs.tabText(index) for index in range(tabs.count())],
-            ["截图与保存", "贴图与 OCR", "录制", "全局快捷键", "编辑器快捷键"],
+            ["截图与保存", "贴图与 OCR", "录制", "快捷键设置"],
         )
+        self.assertFalse(hasattr(page, "_shortcut_dialog"))
+        self.assertFalse(hasattr(page, "_shortcut_button"))
+        shortcut_scroll = page._settings_scrolls["shortcuts"]
+        self.assertIs(page._shortcut_global_card.parentWidget(),
+                      shortcut_scroll.widget())
+        self.assertIs(page._shortcut_editor_card.parentWidget(),
+                      shortcut_scroll.widget())
 
         page._settings_button.click()
         self.assertTrue(dialog.isVisible())
@@ -289,6 +296,80 @@ class ScreenshotPageTests(unittest.TestCase):
         self.assertIn("恢复当前页默认", button_texts)
         self.assertNotIn("保存设置", button_texts)
         self.assertNotIn("恢复默认", button_texts)
+
+        self.assertTrue(page.focus_settings_section("editor"))
+        self.assertTrue(dialog.isVisible())
+        self.assertIs(tabs.currentWidget(), shortcut_scroll)
+        self.assertGreater(
+            shortcut_scroll.verticalScrollBar().value(),
+            0,
+        )
+
+    def test_inline_shortcut_settings_auto_save_without_focus(self) -> None:
+        page = ScreenshotPage(
+            self.temp.name,
+            controller=self.controller,
+        )
+        self.addCleanup(page.close)
+        page.show()
+        page.activateWindow()
+        self.app.processEvents()
+
+        self.assertTrue(page.focus_settings_section("editor"))
+        self.app.processEvents()
+        self.assertTrue(page._settings_dialog.isVisible())
+        self.assertIs(
+            page._settings_tabs.currentWidget(),
+            page._settings_scrolls["shortcuts"],
+        )
+        inputs = [
+            field
+            for field in page._fields.values()
+            if isinstance(field, (QLineEdit, QComboBox, QSpinBox))
+        ]
+        self.assertFalse(any(field.hasFocus() for field in inputs))
+        self.assertIsNone(page._settings_wheel_active_control)
+
+        page._fields["editor_color"].setText("E")
+        self.assertTrue(page._settings_save_timer.isActive())
+        page._settings_save_timer.timeout.emit()
+        self.assertEqual(settings.get("screenshot.editor_color"), "E")
+        self.assertEqual(self.controller.reload_calls, 1)
+        self.assertTrue(page._settings_status_label.isHidden())
+
+    def test_inline_shortcut_validation_and_restore_current_page(self) -> None:
+        page = ScreenshotPage(
+            self.temp.name,
+            controller=self.controller,
+        )
+        self.addCleanup(page.close)
+        self.assertTrue(page.focus_settings_section("editor"))
+        page._fields["hotkey_capture"].setText("F2")
+        page._fields["editor_copy"].setText("X")
+        page._fields["editor_undo"].setText("Ctrl+Shift+Z")
+        page._settings_save_timer.timeout.emit()
+        self.assertEqual(settings.get("screenshot.hotkey_capture"), "F2")
+        self.assertEqual(settings.get("screenshot.editor_copy"), "X")
+        self.assertEqual(
+            settings.get("screenshot.editor_undo"),
+            "Ctrl+Shift+Z",
+        )
+
+        page._fields["editor_copy"].setText("W")
+        page._settings_save_timer.timeout.emit()
+        self.assertEqual(settings.get("screenshot.editor_copy"), "X")
+        self.assertIn("W、A、S、D", page._settings_status_label.text())
+        self.assertFalse(page._settings_status_label.isHidden())
+
+        page._fields["editor_copy"].setText("Ctrl+C")
+        page._restore_settings_tab_button.click()
+        self.assertEqual(settings.get("screenshot.editor_copy"), "Ctrl+C")
+        self.assertEqual(
+            settings.get("screenshot.editor_undo"),
+            "Ctrl+Z",
+        )
+        self.assertEqual(settings.get("screenshot.hotkey_capture"), "F1")
+        self.assertEqual(self.controller.reload_calls, 2)
 
     def test_settings_dialog_opens_without_selecting_an_input(self) -> None:
         page = ScreenshotPage(
@@ -507,9 +588,15 @@ class ScreenshotPageTests(unittest.TestCase):
             page._settings_scrolls["record"],
         )
         self.assertTrue(page.focus_settings_section("editor"))
+        self.assertTrue(page._settings_dialog.isVisible())
         self.assertEqual(
             page._settings_tabs.currentWidget(),
-            page._settings_scrolls["editor"],
+            page._settings_scrolls["shortcuts"],
+        )
+        self.assertGreater(
+            page._settings_scrolls["shortcuts"]
+            .verticalScrollBar().value(),
+            0,
         )
         self.assertFalse(page.focus_settings_section("missing"))
 

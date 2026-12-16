@@ -183,6 +183,7 @@ class ScreenshotControllerTests(unittest.TestCase):
         self.assertEqual(messages, [])
 
     def test_capture_hides_host_until_cancel_and_restores_it(self) -> None:
+        settings.set("screenshot.hide_toolbox_on_capture", True)
         with patch(
             "anhutoolbox.screenshot.controller.capture_virtual_desktop",
             return_value=_frame(),
@@ -197,12 +198,12 @@ class ScreenshotControllerTests(unittest.TestCase):
         self.assertIsNone(self.controller.overlay)
         self.assertTrue(self.host.isVisible())
 
-    def test_capture_can_keep_host_visible_while_still_suspending_pins(
+    def test_capture_keeps_host_visible_by_default_while_suspending_pins(
         self,
     ) -> None:
-        self.assertTrue(
+        self.assertFalse(
             settings.DEFAULTS["screenshot"]["hide_toolbox_on_capture"])
-        settings.set("screenshot.hide_toolbox_on_capture", False)
+        self.assertFalse(settings.get("screenshot.hide_toolbox_on_capture"))
         with patch(
             "anhutoolbox.screenshot.controller.capture_virtual_desktop",
             return_value=_frame(),
@@ -218,12 +219,31 @@ class ScreenshotControllerTests(unittest.TestCase):
             overlay = self._wait_for_overlay()
             self.assertIsNotNone(overlay)
             self.assertTrue(self.host.isVisible())
+            self.assertFalse(self.controller._restore_host_window)
             suspend_pins.assert_called_once_with()
             overlay.cancel()
             self.app.processEvents()
         self.assertIsNone(self.controller.overlay)
         self.assertTrue(self.host.isVisible())
         restore_pins.assert_called_once_with()
+
+    def test_capture_preserves_minimized_host_state(self) -> None:
+        self.host.showMinimized()
+        self.app.processEvents()
+        self.assertTrue(self.host.isMinimized())
+        with patch(
+            "anhutoolbox.screenshot.controller.capture_virtual_desktop",
+            return_value=_frame(),
+        ):
+            self.controller.capture_interactive()
+            overlay = self._wait_for_overlay()
+            self.assertIsNotNone(overlay)
+            self.assertTrue(self.host.isMinimized())
+            self.assertFalse(self.controller._restore_host_window)
+            overlay.cancel()
+            self.app.processEvents()
+        self.assertIsNone(self.controller.overlay)
+        self.assertTrue(self.host.isMinimized())
 
     def test_capture_failure_restores_host_and_reports_error(self) -> None:
         messages = []
@@ -370,13 +390,14 @@ class ScreenshotControllerTests(unittest.TestCase):
             return_value=_frame(),
         ) as capture:
             self.controller.capture_interactive()
-            self.assertFalse(self.host.isVisible())
+            self.assertTrue(self.host.isVisible())
             self.controller.shutdown()
             deadline = time.monotonic() + 0.3
             while time.monotonic() < deadline:
                 self.app.processEvents()
                 time.sleep(0.01)
         capture.assert_not_called()
+        self.assertTrue(self.host.isVisible())
 
     def test_image_pin_recognizes_its_visible_content(self) -> None:
         image = QImage(8, 8, QImage.Format.Format_ARGB32)

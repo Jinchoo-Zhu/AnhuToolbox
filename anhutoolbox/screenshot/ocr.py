@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import tempfile
@@ -10,6 +11,12 @@ from dataclasses import dataclass, field
 
 from PySide6.QtCore import QRect, QThread, Signal
 from PySide6.QtGui import QImage
+
+_OCR_MAX_SCALE = 4.0
+_OCR_MAX_PIXELS = 12_000_000
+_OCR_MAX_IMAGE_DIMENSION = 10_000
+_OCR_PADDING = 16
+_OCR_SHARPNESS = 2.5
 
 
 class OcrError(RuntimeError):
@@ -39,6 +46,43 @@ class OcrResult:
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
 
+@dataclass(frozen=True)
+class _OcrImageGeometry:
+    width: int
+    height: int
+    scale_x: float
+    scale_y: float
+    padding: int
+
+    def map_rect(self, rect: QRect) -> QRect:
+        if rect.isNull():
+            return QRect()
+        left = max(
+            0,
+            min(self.width, math.floor(
+                (rect.x() - self.padding) / self.scale_x)),
+        )
+        top = max(
+            0,
+            min(self.height, math.floor(
+                (rect.y() - self.padding) / self.scale_y)),
+        )
+        right = max(
+            0,
+            min(self.width, math.ceil(
+                (rect.x() + rect.width() - self.padding) / self.scale_x)),
+        )
+        bottom = max(
+            0,
+            min(self.height, math.ceil(
+                (rect.y() + rect.height() - self.padding)
+                / self.scale_y)),
+        )
+        if right <= left or bottom <= top:
+            return QRect()
+        return QRect(left, top, right - left, bottom - top)
+
+
 def clean_ocr_text(text: str) -> str:
     cleaned_lines = []
     for raw_line in str(text or "").replace("\r", "\n").split("\n"):
@@ -54,16 +98,95 @@ def clean_ocr_text(text: str) -> str:
             "",
             line,
         )
+        line = re.sub(
+            r"(?<=[，。；：、！？）》」』】]) +"
+            r"(?=[\u3400-\u9fffA-Za-z0-9（《「『【])",
+            "",
+            line,
+        )
+        line = re.sub(
+            r"(?<=[（《「『【]) +(?=[\u3400-\u9fffA-Za-z0-9])",
+            "",
+            line,
+        )
         if line:
             cleaned_lines.append(line)
     return "\n".join(cleaned_lines)
 
 
-def _rect_from_winrt(value) -> QRect:
+def _ocr_scale(width: int, height: int) -> float:
+    if width <= 0 or height <= 0:
+        return 1.0
+    pixel_scale = math.sqrt(_OCR_MAX_PIXELS / (width * height))
+    dimension_scale = (
+        _OCR_MAX_IMAGE_DIMENSION - 2 * _OCR_PADDING
+    ) / max(width, height)
+    return max(
+        0.05,
+        min(_OCR_MAX_SCALE, pixel_scale, dimension_scale),
+    )
+
+
+def _prepare_ocr_image(source_path: str) -> tuple[str, _OcrImageGeometry]:
+    from PIL import Image, ImageEnhance
+
+    descriptor, prepared_path = tempfile.mkstemp(
+        prefix="anhu_screenshot_ocr_ready_", suffix=".png")
+    os.close(descriptor)
+    try:
+        with Image.open(source_path) as source:
+            width, height = source.size
+            if width <= 0 or height <= 0:
+                raise ValueError("OCR 图片尺寸无效")
+            if "A" in source.getbands() or "transparency" in source.info:
+                rgba = source.convert("RGBA")
+                background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                image = Image.alpha_composite(background, rgba).convert("L")
+            else:
+                image = source.convert("L")
+            scale = _ocr_scale(width, height)
+            target_width = max(1, round(width * scale))
+            target_height = max(1, round(height * scale))
+            if (target_width, target_height) != (width, height):
+                image = image.resize(
+                    (target_width, target_height),
+                    Image.Resampling.LANCZOS,
+                )
+            image = ImageEnhance.Sharpness(image).enhance(_OCR_SHARPNESS)
+            canvas = Image.new(
+                "L",
+                (
+                    target_width + 2 * _OCR_PADDING,
+                    target_height + 2 * _OCR_PADDING,
+                ),
+                255,
+            )
+            canvas.paste(image, (_OCR_PADDING, _OCR_PADDING))
+            canvas.save(prepared_path, "PNG")
+        geometry = _OcrImageGeometry(
+            width=width,
+            height=height,
+            scale_x=target_width / width,
+            scale_y=target_height / height,
+            padding=_OCR_PADDING,
+        )
+        return prepared_path, geometry
+    except Exception:
+        try:
+            os.remove(prepared_path)
+        except OSError:
+            pass
+        raise
+
+
+def _rect_from_winrt(
+    value,
+    geometry: _OcrImageGeometry | None = None,
+) -> QRect:
     if value is None:
         return QRect()
     try:
-        return QRect(
+        rect = QRect(
             int(value.x),
             int(value.y),
             int(value.width),
@@ -71,16 +194,22 @@ def _rect_from_winrt(value) -> QRect:
         )
     except (AttributeError, TypeError, ValueError):
         return QRect()
+    return geometry.map_rect(rect) if geometry is not None else rect
 
 
-def _line_from_winrt(value) -> OcrLine:
+def _line_from_winrt(
+    value,
+    geometry: _OcrImageGeometry | None = None,
+) -> OcrLine:
     words = []
     for raw_word in getattr(value, "words", None) or ():
         text = str(getattr(raw_word, "text", "") or "").strip()
         if text:
             words.append(
                 OcrWord(text, _rect_from_winrt(
-                    getattr(raw_word, "bounding_rect", None)))
+                    getattr(raw_word, "bounding_rect", None),
+                    geometry,
+                ))
             )
     text = clean_ocr_text(getattr(value, "text", "") or "")
     if not text and words:
@@ -157,6 +286,7 @@ def ocr_table(lines: tuple[OcrLine, ...] | list[OcrLine]) -> tuple[str, str]:
 async def _recognize_image_bytes(
     image_path: str,
     language: str,
+    geometry: _OcrImageGeometry | None = None,
 ) -> tuple[OcrResult, str]:
     from winrt.windows.globalization import Language
     from winrt.windows.graphics.imaging import BitmapDecoder
@@ -189,7 +319,7 @@ async def _recognize_image_bytes(
         if callable(close):
             close()
     lines = tuple(
-        _line_from_winrt(line)
+        _line_from_winrt(line, geometry)
         for line in (getattr(raw_result, "lines", None) or ())
     )
     lines = tuple(line for line in lines if line.text)
@@ -220,15 +350,27 @@ def recognize_image(image: QImage, language: str = "auto") -> OcrResult:
     descriptor, path = tempfile.mkstemp(
         prefix="anhu_screenshot_ocr_", suffix=".png")
     os.close(descriptor)
+    prepared_path = ""
     try:
         if not image.save(path, "PNG"):
             raise OcrError("无法准备 OCR 临时图片")
+        try:
+            prepared_path, geometry = _prepare_ocr_image(path)
+        except ImportError as exc:
+            raise OcrError("OCR 图片预处理组件不可用") from exc
+        except Exception as exc:
+            raise OcrError("无法预处理 OCR 图片") from exc
         result, _recognized = asyncio.run(
-            _recognize_image_bytes(path, language))
+            _recognize_image_bytes(prepared_path, language, geometry))
         return result
     except ImportError as exc:
         raise OcrError("Windows 离线 OCR 组件不可用") from exc
     finally:
+        if prepared_path:
+            try:
+                os.remove(prepared_path)
+            except OSError:
+                pass
         try:
             os.remove(path)
         except OSError:

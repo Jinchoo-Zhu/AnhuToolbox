@@ -37,6 +37,26 @@ class AnnotationTool(str, Enum):
     STAR = "star"
 
 
+DEFAULT_ANNOTATION_TOOL = AnnotationTool.RECTANGLE
+
+
+def normalize_annotation_tool(
+    value: AnnotationTool | str | None,
+) -> AnnotationTool:
+    """Resolve a drawing tool while keeping legacy "select" configs usable."""
+
+    if isinstance(value, AnnotationTool):
+        tool = value
+    else:
+        try:
+            tool = AnnotationTool(str(value or ""))
+        except (TypeError, ValueError):
+            return DEFAULT_ANNOTATION_TOOL
+    if tool is AnnotationTool.SELECT:
+        return DEFAULT_ANNOTATION_TOOL
+    return tool
+
+
 @dataclass(frozen=True)
 class CaptureResult:
     image: QImage

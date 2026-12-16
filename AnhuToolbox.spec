@@ -114,6 +114,7 @@ a = Analysis(
            ('anhutoolbox/assets/http_more.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/http_previous.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/http_next.svg', 'anhutoolbox/assets'),
+           ('anhutoolbox/assets/settings.svg', 'anhutoolbox/assets'),
            # 安小护浏览器工具栏图标
            ('anhutoolbox/assets/browser_reload.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/browser_globe.svg', 'anhutoolbox/assets'),

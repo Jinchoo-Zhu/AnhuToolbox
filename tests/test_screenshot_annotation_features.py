@@ -8,12 +8,14 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPointF, QRect  # noqa: E402
+from PySide6.QtCore import QPointF, QRect, QRectF  # noqa: E402
 from PySide6.QtGui import QColor, QImage  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from anhutoolbox.screenshot.annotation import (  # noqa: E402
     Annotation,
+    _rotate_point,
+    _star_polygon,
     compose_selection,
 )
 from anhutoolbox.screenshot.models import AnnotationTool  # noqa: E402
@@ -35,6 +37,73 @@ def _source() -> QImage:
 
 
 class AnnotationPropertyTests(unittest.TestCase):
+    def test_hit_outline_matches_visible_edges_without_blocking_interiors(self) -> None:
+        rectangle = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(20, 20), QPointF(100, 80)],
+            width=4,
+            filled=True,
+        )
+        self.assertTrue(rectangle.hit_outline(QPointF(20, 50)))
+        self.assertTrue(rectangle.hit_outline(QPointF(16, 50)))
+        self.assertFalse(rectangle.hit_outline(QPointF(10, 50)))
+        self.assertFalse(rectangle.hit_outline(QPointF(60, 50)))
+
+        rotated = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(20, 20), QPointF(100, 80)],
+            width=4,
+            rotation=45,
+        )
+        center = rotated._local_bounds().center()
+        self.assertTrue(
+            rotated.hit_outline(_rotate_point(QPointF(20, 50), center, 45))
+        )
+        self.assertFalse(rotated.hit_outline(center))
+
+        ellipse = Annotation(
+            AnnotationTool.ELLIPSE,
+            [QPointF(20, 20), QPointF(100, 80)],
+            width=4,
+        )
+        self.assertTrue(ellipse.hit_outline(QPointF(60, 20)))
+        self.assertFalse(ellipse.hit_outline(QPointF(80, 60)))
+        self.assertFalse(ellipse.hit_outline(QPointF(90, 90)))
+        self.assertFalse(ellipse.hit_outline(QPointF(60, 50)))
+
+        arrow = Annotation(
+            AnnotationTool.ARROW,
+            [QPointF(10, 60), QPointF(90, 60)],
+            width=4,
+        )
+        self.assertTrue(arrow.hit_outline(QPointF(50, 64)))
+        self.assertFalse(arrow.hit_outline(QPointF(50, 80)))
+
+        pen = Annotation(
+            AnnotationTool.PEN,
+            [QPointF(20, 80), QPointF(60, 40), QPointF(100, 80)],
+            width=6,
+        )
+        self.assertTrue(pen.hit_outline(QPointF(80, 60)))
+        self.assertFalse(pen.hit_outline(QPointF(60, 80)))
+
+        star = Annotation(
+            AnnotationTool.STAR,
+            [QPointF(20, 20), QPointF(100, 100)],
+            width=4,
+        )
+        vertices = list(_star_polygon(QRectF(20, 20, 80, 80)))
+        edge_center = (vertices[0] + vertices[1]) / 2
+        self.assertTrue(star.hit_outline(edge_center))
+        self.assertFalse(star.hit_outline(QPointF(60, 60)))
+
+        empty = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(20, 20), QPointF(20, 80)],
+            width=4,
+        )
+        self.assertTrue(empty.hit_outline(QPointF(20, 50)))
+
     def test_mosaic_width_changes_pixel_block_size(self) -> None:
         source = _source()
         selection = QRect(0, 0, 120, 120)

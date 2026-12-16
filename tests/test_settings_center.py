@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -23,6 +24,7 @@ from anhutoolbox.app import settings  # noqa: E402
 from anhutoolbox.desktop_pet import config as pet_config  # noqa: E402
 from anhutoolbox.desktop_pet.panels import SettingsDialog  # noqa: E402
 from anhutoolbox.app.main_window import MainWindow  # noqa: E402
+from anhutoolbox.ui.about_dialog import AboutDialog  # noqa: E402
 
 
 APP = QApplication.instance() or QApplication([])
@@ -75,6 +77,17 @@ class SettingsCenterTests(unittest.TestCase):
         ]
         self.assertEqual(groups, ["桌宠", "截图与贴图", "通用与启动"])
         self.assertIn("screenshot_record", center._section_items)
+        self.assertIn("screenshot_shortcuts", center._section_items)
+        self.assertNotIn("screenshot_hotkeys", center._section_items)
+        self.assertNotIn("screenshot_editor", center._section_items)
+        screenshot_root = center._tree.topLevelItem(1)
+        self.assertEqual(
+            [
+                screenshot_root.child(index).text(0)
+                for index in range(screenshot_root.childCount())
+            ],
+            ["截图与保存", "贴图与 OCR", "录制", "快捷键设置"],
+        )
         self.assertIn("pet_plugins", center._section_items)
         self.assertNotIn("pet_about", center._section_items)
         general_root = center._tree.topLevelItem(2)
@@ -82,7 +95,7 @@ class SettingsCenterTests(unittest.TestCase):
             general_root.child(index).text(0)
             for index in range(general_root.childCount())
         ]
-        self.assertEqual(general_labels, ["启动与关闭", "更新", "关于"])
+        self.assertEqual(general_labels, ["启动与关闭", "检查更新", "关于"])
         self.assertIn("general_update", center._section_items)
         self.assertIn("general_about", center._section_items)
         self.assertIsNone(
@@ -130,7 +143,18 @@ class SettingsCenterTests(unittest.TestCase):
             center._stack.currentWidget(),
             center._general_about_page,
         )
-        self.assertTrue(center._general_about_button.isVisible())
+        self.assertIsInstance(center._about_panel, AboutDialog)
+        self.assertTrue(center._about_panel._embedded)
+        self.assertTrue(center._about_panel.isVisible())
+        about_labels = [
+            label.text()
+            for label in center._about_panel.findChildren(QLabel)
+        ]
+        self.assertIn("Anhu 百宝箱", about_labels)
+        self.assertIn("作者：Jinchoo Zhu | Jerry Lyu", about_labels)
+        self.assertTrue(center._about_panel.toolbox_button.isVisible())
+        self.assertFalse(center._about_panel.check_button.isVisible())
+        self.assertFalse(center._about_panel.close_button.isVisible())
         self.assertFalse(center._general_update_card.isVisible())
 
         self.assertTrue(center.focus_settings_section("record"))
@@ -142,6 +166,169 @@ class SettingsCenterTests(unittest.TestCase):
         self.assertIsNone(page._settings_wheel_active_control)
         APP.processEvents()
         self.assertIs(APP.focusWidget(), center._tree)
+
+    def test_shortcut_settings_open_inline_in_settings_center(self):
+        self.assertTrue(self.window.open_settings_center("editor"))
+        center = self.window._settings_center_dialog
+        page = self.window._ensure_screenshot_page()
+        self.assertTrue(center.isVisible())
+        self.assertFalse(hasattr(page, "_shortcut_dialog"))
+        self.assertIs(
+            page._settings_tabs.currentWidget(),
+            page._settings_scrolls["shortcuts"],
+        )
+        self.assertIs(
+            center._tree.currentItem(),
+            center._section_items["screenshot_shortcuts"],
+        )
+        self.assertEqual(center._last_section, "screenshot_shortcuts")
+        scroll = page._settings_scrolls["shortcuts"]
+        self.assertGreater(scroll.verticalScrollBar().value(), 0)
+        self.assertIs(
+            page._shortcut_editor_card.parentWidget(),
+            scroll.widget(),
+        )
+
+        shortcut_item = center._section_items["screenshot_shortcuts"]
+        center._tree.setCurrentItem(shortcut_item)
+        center._tree.itemClicked.emit(shortcut_item, 0)
+        APP.processEvents()
+        self.assertIs(
+            page._settings_tabs.currentWidget(),
+            scroll,
+        )
+        self.assertEqual(scroll.verticalScrollBar().value(), 0)
+
+        self.assertTrue(center.focus_settings_section("editor"))
+        APP.processEvents()
+        self.assertTrue(center.isVisible())
+        self.assertIs(
+            page._settings_tabs.currentWidget(),
+            scroll,
+        )
+        self.assertGreater(scroll.verticalScrollBar().value(), 0)
+
+    def test_clicking_check_update_starts_check_automatically(self):
+        with patch.object(
+            self.window,
+            "_start_update_check",
+            return_value=True,
+        ) as check:
+            self.assertTrue(
+                self.window.open_settings_center("general_update")
+            )
+            center = self.window._settings_center_dialog
+            APP.processEvents()
+            check.assert_called_once_with(manual=True)
+            self.assertEqual(
+                center._general_update_status.text(),
+                "正在检查更新...",
+            )
+            self.assertTrue(center._general_update_action.isHidden())
+
+            item = center._section_items["general_update"]
+            center._tree.itemClicked.emit(item, 0)
+            APP.processEvents()
+            self.assertEqual(check.call_count, 2)
+
+        release = SimpleNamespace(
+            version="1.2.2",
+            installer_url="https://example.test/setup.exe",
+            sha256="a" * 64,
+            size=1024,
+        )
+        center.set_update_available(release)
+        self.assertIn("V1.2.2", center._general_update_status.text())
+        self.assertTrue(center._general_update_action.isVisible())
+        self.assertEqual(
+            center._general_update_action.text(),
+            "更新到 V1.2.2",
+        )
+        center.set_result("当前已是最新版本", clear_update=True)
+        self.assertTrue(center._general_update_action.isHidden())
+        center.set_result("检查更新失败", error=True)
+        self.assertTrue(center._general_update_action.isVisible())
+        self.assertEqual(
+            center._general_update_action.text(),
+            "重新检查",
+        )
+
+    def test_update_page_receives_main_window_update_state(self):
+        with patch.object(
+            self.window,
+            "_start_update_check",
+            return_value=True,
+        ):
+            self.assertTrue(
+                self.window.open_settings_center("general_update")
+            )
+            APP.processEvents()
+        center = self.window._settings_center_dialog
+        release = SimpleNamespace(version="9.9.9")
+        self.window._on_update_available(release, manual=True)
+        self.assertIn(
+            "V9.9.9",
+            center._general_update_status.text(),
+        )
+        self.assertEqual(
+            center._general_update_action.text(),
+            "更新到 V9.9.9",
+        )
+        self.assertTrue(center._general_update_action.isVisible())
+        self.assertIn(
+            "V9.9.9",
+            center._about_panel.status.text(),
+        )
+
+        self.window._on_update_up_to_date(manual=True)
+        self.assertEqual(
+            center._general_update_status.text(),
+            "当前已是最新版本",
+        )
+        self.assertTrue(center._general_update_action.isHidden())
+
+        self.window._on_update_check_failed("network", manual=True)
+        self.assertIn(
+            "检查更新失败",
+            center._general_update_status.text(),
+        )
+        self.assertEqual(
+            center._general_update_action.text(),
+            "重新检查",
+        )
+        self.assertTrue(center._general_update_action.isVisible())
+
+    def test_update_action_closes_center_and_starts_download(self):
+        with patch.object(
+            self.window,
+            "_start_update_check",
+            return_value=True,
+        ):
+            self.assertTrue(
+                self.window.open_settings_center("general_update")
+            )
+            APP.processEvents()
+        center = self.window._settings_center_dialog
+        release = SimpleNamespace(version="9.9.9")
+        center.set_update_available(release)
+        with patch.object(
+            self.window,
+            "_start_update_from_about",
+        ) as start_update:
+            center._general_update_action.click()
+            APP.processEvents()
+        self.assertFalse(center.isVisible())
+        start_update.assert_called_once_with(release)
+
+    def test_embedded_about_install_action_reaches_main_window(self):
+        self.assertTrue(self.window.open_settings_center("about"))
+        center = self.window._settings_center_dialog
+        with patch.object(
+            self.window,
+            "_request_toolbox_install",
+        ) as request_install:
+            center._about_panel.install_toolbox_requested.emit()
+            request_install.assert_called_once_with()
 
     def test_general_close_behavior_saves_immediately(self):
         self.assertTrue(self.window.open_settings_center("startup"))

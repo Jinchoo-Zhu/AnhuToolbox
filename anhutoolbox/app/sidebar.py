@@ -416,15 +416,16 @@ class Sidebar(QWidget):
         proj_label.setStyleSheet("color: #3D3D3D; font-size: 14px; font-weight: 600;")
         proj_head.addWidget(proj_label)
         proj_head.addStretch()
-        # "\ufe0e" 是"文本呈现"变体选择符: 不加它时 Windows 会用彩色 emoji 字体
-        # 渲染这个齿轮, color 样式直接失效, 按钮里就变成一个突兀的彩色图标。
-        self._btn_project_menu = QPushButton("⚙\ufe0e")
+        self._btn_project_menu = QPushButton()
+        self._btn_project_menu.setIcon(QIcon(os.path.join(
+            _find_assets_dir(), "settings.svg")))
+        self._btn_project_menu.setIconSize(QSize(16, 16))
         self._btn_project_menu.setFixedSize(26, 24)
         self._btn_project_menu.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_project_menu.setToolTip("新建 / 重命名 / 复制 / 导入 / 导出 / 删除项目")
         self._btn_project_menu.setStyleSheet(
-            "QPushButton{background:#E8F0FE;color:#0078D4;border:1px solid #B3D4FC;"
-            "border-radius:4px;font-size:15px;padding:0}"
+            "QPushButton{background:#E8F0FE;border:1px solid #B3D4FC;"
+            "border-radius:4px;padding:0;}"
             "QPushButton:hover{background:#D0E4FC}QPushButton:pressed{background:#B3D4FC}"
         )
         self._btn_project_menu.clicked.connect(self.project_menu_requested.emit)

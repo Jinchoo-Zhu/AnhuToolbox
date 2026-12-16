@@ -105,6 +105,9 @@ class ScreenshotPage(QWidget):
         self._settings_dialog: QDialog | None = None
         self._settings_tabs: QTabWidget | None = None
         self._settings_status_label: QLabel | None = None
+        self._shortcut_global_card: ToolCard | None = None
+        self._shortcut_editor_card: ToolCard | None = None
+        self._shortcut_scroll_target = "hotkeys"
         self._settings_wheel_active_control: QWidget | None = None
         self._settings_center_host = None
         self._settings_loading = False
@@ -138,7 +141,7 @@ class ScreenshotPage(QWidget):
         hero = ToolCard(
             "快速操作",
             "按 F1 可随时开始；截图时是否隐藏百宝箱可在设置中调整。"
-            " 完整参数和快捷键都集中在设置弹框中，修改后自动生效。",
+            " 截图参数与快捷键均在设置中心中调整，修改后自动生效。",
         )
         self._status_badge = _badge("就绪", "success")
         hero.add_header_widget(self._status_badge)
@@ -185,7 +188,7 @@ class ScreenshotPage(QWidget):
         utility.addWidget(self._open_dir_button)
         utility.addStretch()
         self._status_label = QLabel(
-            "截图快捷键已注册；可在“设置”中修改。")
+            "截图快捷键已注册；可在设置中心的“快捷键设置”页中修改。")
         self._status_label.setObjectName("toolHint")
         self._status_label.setWordWrap(True)
         utility.addWidget(self._status_label, 2)
@@ -528,10 +531,47 @@ class ScreenshotPage(QWidget):
         record_layout.addWidget(record_card)
         record_layout.addStretch(1)
 
-        hotkey_layout = self._new_settings_tab("hotkeys", "全局快捷键")
+        shortcut_layout = self._new_settings_tab(
+            "shortcuts",
+            "快捷键设置",
+        )
+        self._build_shortcut_settings(shortcut_layout)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self._settings_status_label = _hint_label("")
+        self._settings_status_label.setWordWrap(True)
+        self._settings_status_label.hide()
+        self._restore_settings_tab_button = _secondary_button(
+            "恢复当前页默认")
+        self._restore_settings_tab_button.clicked.connect(
+            self._restore_current_settings_tab)
+        close_button = _primary_button("完成")
+        close_button.clicked.connect(dialog.accept)
+        footer.addWidget(self._settings_status_label, 1)
+        footer.addStretch(1)
+        footer.addWidget(self._restore_settings_tab_button)
+        footer.addWidget(close_button)
+        outer.addLayout(footer)
+        dialog.finished.connect(self._on_settings_dialog_finished)
+
+        self._field_tabs = {}
+        for key, field in self._fields.items():
+            for tab_key, scroll in self._settings_scrolls.items():
+                content = scroll.widget()
+                if content is not None and (
+                    content is field or content.isAncestorOf(field)
+                ):
+                    self._field_tabs[key] = tab_key
+                    break
+        self._scroll_area = self._settings_scrolls["capture"]
+        self._install_settings_wheel_guard()
+
+    def _build_shortcut_settings(self, layout: QVBoxLayout) -> None:
         hotkey_card, hotkey_form = _form_card(
             "全局快捷键",
-            "支持 F1-F24、Ctrl/Alt/Shift/Win 组合；修改后立即检查冲突并应用。",
+            "可在任何界面使用，支持 F1-F24 与 Ctrl/Alt/Shift/Win 组合；"
+            "修改后自动保存并立即应用。",
         )
         for spec in GLOBAL_SHORTCUTS:
             line = QLineEdit()
@@ -541,10 +581,10 @@ class ScreenshotPage(QWidget):
                 hotkey_form, spec.setting, spec.label, line)
             line.editingFinished.connect(
                 lambda field=line: self._validate_hotkey_field(field))
-        hotkey_hint = _hint_label(
+        hotkey_form.addRow(_hint_label(
             "留空表示停用该快捷键。若与其他软件冲突，"
-            "注册失败信息会显示在本页。")
-        hotkey_form.addRow(hotkey_hint)
+            "注册失败信息会显示在设置底部。"
+        ))
         self._add_check(
             hotkey_form,
             "yield_hotkey_fullscreen",
@@ -556,13 +596,13 @@ class ScreenshotPage(QWidget):
             "排除的应用",
             "进程名，多个用逗号分隔，例如 game.exe, obs64.exe",
         )
-        hotkey_layout.addWidget(hotkey_card)
-        hotkey_layout.addStretch(1)
+        self._shortcut_global_card = hotkey_card
+        layout.addWidget(hotkey_card)
 
-        editor_layout = self._new_settings_tab("editor", "编辑器快捷键")
         editor_card = ToolCard(
             "编辑器快捷键",
-            "仅在截图选区内生效。留空可停用；W、A、S、D 保留给选区移动。",
+            "仅在截图选区内生效，修改后自动保存并立即应用。"
+            "留空可停用；W、A、S、D 保留给选区移动。",
         )
         editor_grid = QGridLayout()
         editor_grid.setContentsMargins(0, 0, 0, 0)
@@ -585,39 +625,9 @@ class ScreenshotPage(QWidget):
             editor_grid.addWidget(line, row, column * 2 + 1)
             editor_grid.setColumnStretch(column * 2 + 1, 1)
         editor_card.body.addLayout(editor_grid)
-        editor_layout.addWidget(editor_card)
-        editor_layout.addStretch(1)
-
-        footer = QHBoxLayout()
-        footer.setSpacing(8)
-        self._settings_status_label = _hint_label("")
-        self._settings_status_label.setWordWrap(True)
-        self._settings_status_label.hide()
-        self._restore_settings_tab_button = _secondary_button(
-            "恢复当前页默认")
-        self._restore_settings_tab_button.clicked.connect(
-            self._restore_current_settings_tab,
-        )
-        close_button = _primary_button("完成")
-        close_button.clicked.connect(dialog.accept)
-        footer.addWidget(self._settings_status_label, 1)
-        footer.addStretch(1)
-        footer.addWidget(self._restore_settings_tab_button)
-        footer.addWidget(close_button)
-        outer.addLayout(footer)
-        dialog.finished.connect(self._on_settings_dialog_finished)
-
-        self._field_tabs = {}
-        for key, field in self._fields.items():
-            for tab_key, scroll in self._settings_scrolls.items():
-                content = scroll.widget()
-                if content is not None and (
-                    content is field or content.isAncestorOf(field)
-                ):
-                    self._field_tabs[key] = tab_key
-                    break
-        self._scroll_area = self._settings_scrolls["capture"]
-        self._install_settings_wheel_guard()
+        self._shortcut_editor_card = editor_card
+        layout.addWidget(editor_card)
+        layout.addStretch(1)
 
     def _install_settings_wheel_guard(self) -> None:
         dialog = self._settings_dialog
@@ -866,12 +876,76 @@ class ScreenshotPage(QWidget):
         self._settings_save_timer.stop()
         self.save_settings(automatic=True)
 
+    def _show_shortcut_section(self, section: str) -> bool:
+        scroll = self._settings_scrolls.get("shortcuts")
+        if scroll is None:
+            return False
+        key = (section or "hotkeys").strip().lower()
+        target = (
+            "editor"
+            if key in {"editor", "编辑器快捷键"}
+            else "hotkeys"
+        )
+        self._shortcut_scroll_target = target
+        if self._settings_tabs is not None:
+            self._settings_tabs.setCurrentWidget(scroll)
+        self._scroll_area = scroll
+        if target == "editor":
+            card = self._shortcut_editor_card
+            if card is not None:
+                self._scroll_shortcut_card(scroll, card)
+                QTimer.singleShot(
+                    0,
+                    lambda: self._finish_shortcut_scroll(
+                        scroll,
+                        card,
+                        target,
+                    ),
+                )
+        else:
+            scroll.verticalScrollBar().setValue(0)
+        return True
+
+    def _finish_shortcut_scroll(
+        self,
+        scroll: QScrollArea,
+        card: QWidget,
+        target: str,
+    ) -> None:
+        if self._shortcut_scroll_target != target:
+            return
+        if (
+            self._settings_tabs is not None
+            and self._settings_tabs.currentWidget() is not scroll
+        ):
+            return
+        self._scroll_shortcut_card(scroll, card)
+
+    @staticmethod
+    def _scroll_shortcut_card(
+        scroll: QScrollArea,
+        card: QWidget,
+    ) -> None:
+        scroll.verticalScrollBar().setValue(
+            max(0, card.y() - 8)
+        )
+
     def focus_settings_section(self, section: str | None = None) -> bool:
         if self._settings_center_host is not None:
             return bool(
                 self._settings_center_host.focus_settings_section(
                     section or "screenshot"
                 )
+            )
+        key = (section or "screenshot").strip().lower()
+        if key in {"hotkeys", "editor", "shortcuts"}:
+            if (
+                self._settings_dialog is not None
+                and not self._settings_dialog.isVisible()
+            ):
+                self.open_settings_dialog()
+            return self._show_shortcut_section(
+                "editor" if key == "editor" else "hotkeys"
             )
         targets = {
             "screenshot": ("capture", "save_dir"),
@@ -880,10 +954,7 @@ class ScreenshotPage(QWidget):
             "record": ("record", "record_format"),
             "picker": ("capture", "picker_format"),
             "ocr": ("pin_ocr", "ocr_enabled"),
-            "hotkeys": ("hotkeys", GLOBAL_SHORTCUTS[0].setting),
-            "editor": ("editor", EDITOR_SHORTCUTS[0].setting),
         }
-        key = section or "screenshot"
         target = targets.get(key)
         if target is None:
             return False

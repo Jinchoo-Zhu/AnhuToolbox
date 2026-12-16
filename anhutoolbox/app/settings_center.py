@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt
+import os
+
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -21,9 +23,10 @@ from PySide6.QtWidgets import (
 
 from anhutoolbox.app import settings
 from ..screenshot.page import ScreenshotPage
-from ..screenshot.shortcut_config import EDITOR_SHORTCUTS, GLOBAL_SHORTCUTS
+from ..toolbox.manager import is_toolbox_available
+from ..ui.about_dialog import AboutDialog
 from ..ui.styles import DIALOG_STYLE, _find_assets_dir
-from ..toolbox.pages import _primary_button, _secondary_button
+from ..toolbox.pages import _primary_button
 from ..core.version import __version__
 
 
@@ -51,8 +54,9 @@ _SECTION_ALIASES = {
     "pin": "screenshot_pin_ocr",
     "ocr": "screenshot_pin_ocr",
     "record": "screenshot_record",
-    "hotkeys": "screenshot_hotkeys",
-    "editor": "screenshot_editor",
+    "hotkeys": "screenshot_shortcuts",
+    "editor": "screenshot_shortcuts",
+    "shortcuts": "screenshot_shortcuts",
     "pet": "pet_appearance",
 }
 for _pet_key, _label in _PET_SECTIONS:
@@ -151,9 +155,12 @@ class SettingsCenterDialog(QDialog):
         self._pet_controller = pet_controller
         self._pet_panel = None
         self._pet_panel_ready = False
+        self._about_panel: AboutDialog | None = None
         self._last_section = "general_startup"
         self._syncing_tree = False
         self._loading_general = False
+        self._available_update = None
+        self._update_check_scheduled = False
         self._section_items: dict[str, QTreeWidgetItem] = {}
         self._section_data: dict[str, tuple[str, str]] = {}
 
@@ -235,6 +242,7 @@ class SettingsCenterDialog(QDialog):
             """.replace("__ASSETS__", branch_assets)
         )
         self._tree.currentItemChanged.connect(self._on_tree_current_changed)
+        self._tree.itemClicked.connect(self._on_tree_item_clicked)
         nav_layout.addWidget(self._tree, 1)
         body.addWidget(nav)
 
@@ -301,8 +309,7 @@ class SettingsCenterDialog(QDialog):
             ("capture", "截图与保存"),
             ("pin_ocr", "贴图与 OCR"),
             ("record", "录制"),
-            ("hotkeys", "全局快捷键"),
-            ("editor", "编辑器快捷键"),
+            ("shortcuts", "快捷键设置"),
         ):
             self._add_leaf(
                 screenshot_root, label, f"screenshot_{key}",
@@ -311,7 +318,7 @@ class SettingsCenterDialog(QDialog):
         general_root = self._add_group("通用与启动")
         self._add_leaf(general_root, "启动与关闭", "general_startup",
                        "general", "startup")
-        self._add_leaf(general_root, "更新", "general_update",
+        self._add_leaf(general_root, "检查更新", "general_update",
                        "general", "update")
         self._add_leaf(general_root, "关于", "general_about",
                        "general", "about")
@@ -388,14 +395,23 @@ class SettingsCenterDialog(QDialog):
         update_page_layout.setContentsMargins(16, 16, 16, 16)
         update_page_layout.setSpacing(14)
         update_card, update_layout = _card(
-            "更新",
-            f"当前版本 {__version__}。",
+            "检查更新",
+            f"当前版本 {__version__}。打开此页时会自动检查是否有新版本。",
         )
+        self._general_update_status = _label(
+            "进入此页面时会自动检查更新。",
+            "settingsHint",
+        )
+        self._general_update_status.setObjectName("generalUpdateStatus")
+        update_layout.addWidget(self._general_update_status)
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
-        self._general_update_button = _secondary_button("检查更新")
-        self._general_update_button.clicked.connect(self._check_for_updates)
-        buttons.addWidget(self._general_update_button)
+        self._general_update_action = _primary_button("更新")
+        self._general_update_action.setAutoDefault(False)
+        self._general_update_action.clicked.connect(
+            self._activate_update_action)
+        self._general_update_action.hide()
+        buttons.addWidget(self._general_update_action)
         buttons.addStretch(1)
         update_layout.addLayout(buttons)
         self._general_update_card = update_card
@@ -406,17 +422,28 @@ class SettingsCenterDialog(QDialog):
         about_page_layout = QVBoxLayout(about_content)
         about_page_layout.setContentsMargins(16, 16, 16, 16)
         about_page_layout.setSpacing(14)
-        about_card, about_layout = _card(
-            "关于",
-            f"Anhu百宝箱 {__version__}",
+        about_card = QFrame()
+        about_card.setObjectName("settingsCard")
+        about_layout = QVBoxLayout(about_card)
+        about_layout.setContentsMargins(0, 0, 0, 0)
+        about_layout.setSpacing(0)
+        tools_dir = os.path.join(
+            str(getattr(self._window, "_base_dir", "")),
+            "tools",
         )
-        about_buttons = QHBoxLayout()
-        about_buttons.setSpacing(8)
-        self._general_about_button = _secondary_button("关于百宝箱")
-        self._general_about_button.clicked.connect(self._show_about)
-        about_buttons.addWidget(self._general_about_button)
-        about_buttons.addStretch(1)
-        about_layout.addLayout(about_buttons)
+        self._about_panel = AboutDialog(
+            self._window,
+            toolbox_installed=is_toolbox_available(tools_dir),
+            embedded=True,
+        )
+        self._about_panel.install_toolbox_requested.connect(
+            self._request_toolbox_install)
+        self._about_panel.check_update_requested.connect(
+            self._check_for_updates)
+        pending_update = getattr(self._window, "_pending_update", None)
+        if pending_update is not None:
+            self._about_panel.set_update_available(pending_update)
+        about_layout.addWidget(self._about_panel)
         self._general_about_card = about_card
         about_page_layout.addWidget(about_card)
         about_page_layout.addStretch(1)
@@ -518,6 +545,8 @@ class SettingsCenterDialog(QDialog):
             self._stack.setCurrentWidget(target_page)
             target_page.verticalScrollBar().setValue(0)
             self._last_section = f"general_{section}"
+            if section == "update":
+                self._schedule_update_check()
         elif page == "pet":
             self._ensure_pet_panel()
             self._stack.setCurrentWidget(self._pet_host)
@@ -532,8 +561,26 @@ class SettingsCenterDialog(QDialog):
             if scroll is not None and tabs is not None:
                 tabs.setCurrentWidget(scroll)
                 self._screenshot_page._scroll_area = scroll
+                if section == "shortcuts":
+                    self._screenshot_page._show_shortcut_section(
+                        "hotkeys"
+                    )
             self._stack.setCurrentWidget(self._screenshot_host)
             self._last_section = f"screenshot_{section}"
+
+    def _on_tree_item_clicked(
+        self,
+        item: QTreeWidgetItem | None,
+        _column: int,
+    ) -> None:
+        if item is None:
+            return
+        page = item.data(0, _PAGE_ROLE)
+        section = item.data(0, _SECTION_ROLE)
+        if page == "general" and section == "update":
+            self._schedule_update_check()
+        elif page == "screenshot" and section == "shortcuts":
+            self._screenshot_page._show_shortcut_section("hotkeys")
 
     def _activate_section(self, key: str) -> None:
         data = self._section_data.get(key)
@@ -554,6 +601,9 @@ class SettingsCenterDialog(QDialog):
         return None
 
     def open_section(self, section: str | None = None) -> bool:
+        requested = (
+            str(section).strip().lower() if section is not None else ""
+        )
         key = self._resolve_section(section)
         if key is None:
             return False
@@ -567,6 +617,10 @@ class SettingsCenterDialog(QDialog):
         self.raise_()
         self.activateWindow()
         self._tree.setFocus(Qt.FocusReason.OtherFocusReason)
+        if key == "screenshot_shortcuts":
+            self._screenshot_page._show_shortcut_section(
+                "editor" if requested == "editor" else "hotkeys"
+            )
         return True
 
     def focus_settings_section(self, section: str | None = None) -> bool:
@@ -580,8 +634,6 @@ class SettingsCenterDialog(QDialog):
             "pin": ("pin_ocr", "pin_topmost"),
             "ocr": ("pin_ocr", "ocr_enabled"),
             "record": ("record", "record_format"),
-            "hotkeys": ("hotkeys", GLOBAL_SHORTCUTS[0].setting),
-            "editor": ("editor", EDITOR_SHORTCUTS[0].setting),
         }
         target = targets.get(requested)
         if target is not None:
@@ -691,16 +743,149 @@ class SettingsCenterDialog(QDialog):
         if callable(sync):
             sync(self._pet_panel)
 
-    def _check_for_updates(self) -> None:
-        start = getattr(self._window, "_start_update_check", None)
-        if callable(start):
-            self._clear_center_error()
-            start(manual=True)
+    def _schedule_update_check(self) -> None:
+        if self._update_check_scheduled:
+            return
+        self._update_check_scheduled = True
+        QTimer.singleShot(0, self._run_scheduled_update_check)
 
-    def _show_about(self) -> None:
-        show = getattr(self._window, "_show_about", None)
-        if callable(show):
-            show()
+    def _run_scheduled_update_check(self) -> None:
+        self._update_check_scheduled = False
+        if (
+            self.isVisible()
+            and self._last_section == "general_update"
+        ):
+            self._check_for_updates()
+
+    @staticmethod
+    def _update_version_text(release) -> str:
+        return f" V{getattr(release, 'version', '')}".rstrip()
+
+    def _set_update_status(
+        self,
+        message: str,
+        *,
+        error: bool = False,
+    ) -> None:
+        self._general_update_status.setText(str(message or ""))
+        color = "#C42B1C" if error else "#5F6B78"
+        self._general_update_status.setStyleSheet(
+            f"color:{color};background:transparent;"
+        )
+
+    def set_checking(self) -> None:
+        self._available_update = None
+        self._set_update_status("正在检查更新...")
+        self._general_update_action.hide()
+
+    def set_refreshing(self) -> None:
+        self._set_update_status("正在确认最新版本...")
+        self._general_update_action.hide()
+
+    def set_update_available(self, release) -> None:
+        self._available_update = release
+        version_text = self._update_version_text(release)
+        downloaded = getattr(self._window, "_downloaded_update", None)
+        ready_to_install = (
+            downloaded is not None
+            and getattr(downloaded[0], "version", "") == getattr(
+                release, "version", None,
+            )
+        )
+        action = "安装" if ready_to_install else "更新到"
+        self._set_update_status(f"发现新版本{version_text}")
+        self._general_update_action.setText(
+            f"{action}{version_text}"
+        )
+        self._general_update_action.show()
+
+    def set_result(
+        self,
+        message: str,
+        error: bool = False,
+        clear_update: bool = False,
+    ) -> None:
+        if clear_update:
+            self._available_update = None
+        self._set_update_status(message, error=error)
+        if self._available_update is not None:
+            version_text = self._update_version_text(
+                self._available_update
+            )
+            self._general_update_action.setText(
+                f"更新到{version_text}"
+            )
+            self._general_update_action.show()
+        elif error:
+            self._general_update_action.setText("重新检查")
+            self._general_update_action.show()
+        else:
+            self._general_update_action.hide()
+
+    def _check_for_updates(self) -> None:
+        self.set_checking()
+        start = getattr(self._window, "_start_update_check", None)
+        if not callable(start):
+            self.set_result(
+                "当前环境不支持在线检查更新",
+                error=True,
+            )
+            return
+        self._clear_center_error()
+        try:
+            started = start(manual=True)
+        except Exception as exc:
+            self.set_result(
+                f"检查更新失败：{exc}",
+                error=True,
+            )
+            return
+        if (
+            started is False
+            and self._general_update_status.text()
+            == "正在检查更新..."
+        ):
+            self.set_result(
+                "检查更新暂时无法开始，请稍后重试",
+                error=True,
+            )
+
+    def _activate_update_action(self) -> None:
+        release = self._available_update
+        if release is None:
+            self._check_for_updates()
+            return
+        window = self._window
+        downloaded = getattr(window, "_downloaded_update", None)
+        if (
+            downloaded is not None
+            and getattr(downloaded[0], "version", "") == getattr(
+                release, "version", None,
+            )
+        ):
+            self.accept()
+            prompt = getattr(
+                window,
+                "_prompt_install_downloaded_update",
+                None,
+            )
+            if callable(prompt):
+                QTimer.singleShot(0, prompt)
+            return
+        starter = getattr(window, "_start_update_from_about", None)
+        if callable(starter):
+            self.accept()
+            QTimer.singleShot(0, lambda: starter(release))
+            return
+        prompt = getattr(window, "_prompt_for_update", None)
+        if callable(prompt):
+            self.accept()
+            QTimer.singleShot(0, prompt)
+
+    def _request_toolbox_install(self) -> None:
+        request = getattr(self._window, "_request_toolbox_install", None)
+        if callable(request):
+            request()
 
     def _on_finished(self, _result: int) -> None:
         self._flush_pending()

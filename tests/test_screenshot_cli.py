@@ -873,14 +873,15 @@ class CommandServiceTests(unittest.TestCase):
             return True
 
         window = SimpleNamespace(open_settings_center=open_center)
-        result = handle_window_command(
-            window,
-            "settings",
-            {"page": "pet"},
-        )
-        self.assertEqual(result, {"opened": True, "page": "pet"})
+        for page in ("pet", "hotkeys", "editor"):
+            result = handle_window_command(
+                window,
+                "settings",
+                {"page": page},
+            )
+            self.assertEqual(result, {"opened": True, "page": page})
         self.app.processEvents()
-        self.assertEqual(opened, ["pet"])
+        self.assertEqual(opened, ["pet", "hotkeys", "editor"])
 
     def test_capture_wait_returns_completed_and_timeout_results(self) -> None:
         controller = _WaitingController(

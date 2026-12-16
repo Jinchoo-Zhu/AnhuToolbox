@@ -203,12 +203,12 @@ class OverlayRegressionTests(unittest.TestCase):
         )
         overlay._annotations.extend([reference, cursor])
 
-        overlay.mousePressEvent(mouse_event(QEvent.Type.MouseButtonPress, QPointF(130, 105)))
-        overlay.mouseMoveEvent(mouse_event(QEvent.Type.MouseMove, QPointF(142, 117)))
+        overlay.mousePressEvent(mouse_event(QEvent.Type.MouseButtonPress, QPointF(100, 20)))
+        overlay.mouseMoveEvent(mouse_event(QEvent.Type.MouseMove, QPointF(112, 32)))
         overlay.mouseReleaseEvent(
             mouse_event(
                 QEvent.Type.MouseButtonRelease,
-                QPointF(142, 117),
+                QPointF(112, 32),
                 buttons=Qt.MouseButton.NoButton,
             )
         )
@@ -302,13 +302,13 @@ class OverlayRegressionTests(unittest.TestCase):
         overlay.mousePressEvent(
             mouse_event(
                 QEvent.Type.MouseButtonPress,
-                QPointF(60, 60),
+                QPointF(60, 40),
             )
         )
         overlay.mouseReleaseEvent(
             mouse_event(
                 QEvent.Type.MouseButtonRelease,
-                QPointF(60, 60),
+                QPointF(60, 40),
                 buttons=Qt.MouseButton.NoButton,
             )
         )
@@ -727,7 +727,7 @@ class OverlayRegressionTests(unittest.TestCase):
                 Qt.KeyboardModifier.NoModifier,
             )
         )
-        self.assertEqual(overlay.active_tool, AnnotationTool.SELECT)
+        self.assertEqual(overlay.active_tool, AnnotationTool.RECTANGLE)
         overlay._set_selection(QRect(20, 20, 100, 60))
         overlay.keyPressEvent(
             QKeyEvent(
@@ -1598,6 +1598,63 @@ class RotationRegressionTests(unittest.TestCase):
         self.assertEqual(canceled, [])
         question.assert_called_once()
 
+    def test_escape_closes_overlay_immediately_from_any_interaction_state(self):
+        def selected_annotation(overlay):
+            overlay._set_selection(QRect(10, 10, 220, 170))
+            annotation = Annotation(
+                AnnotationTool.RECTANGLE,
+                [QPointF(40, 40), QPointF(90, 80)],
+            )
+            overlay._annotations.append(annotation)
+            overlay._selected_annotation = annotation
+
+        def active_drawing(overlay):
+            overlay._set_selection(QRect(10, 10, 220, 170))
+            overlay._begin_annotation(QPointF(40, 40))
+            overlay.mouseMoveEvent(
+                mouse_event(QEvent.Type.MouseMove, QPointF(80, 70))
+            )
+
+        def color_sampling(overlay):
+            overlay._set_selection(QRect(10, 10, 220, 170))
+            overlay._toggle_color_sampling()
+
+        def text_editing(overlay):
+            overlay._set_selection(QRect(10, 10, 220, 170))
+            overlay._activate_tool(AnnotationTool.TEXT, remember=False)
+            overlay._begin_annotation(QPointF(40, 40))
+
+        def assert_direct_escape(setup, *, via_editor=False):
+            overlay = self.make_overlay(exit_ask_mode="right")
+            canceled = []
+            completed = []
+            overlay.canceled.connect(
+                lambda bucket=canceled: bucket.append(True)
+            )
+            overlay.completed.connect(completed.append)
+            setup(overlay)
+            target = overlay._text_editor if via_editor else overlay
+            self.assertIsNotNone(target)
+            event = QKeyEvent(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_Escape,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            with patch(
+                "anhutoolbox.screenshot.overlay.QMessageBox.question"
+            ) as question:
+                target.keyPressEvent(event)
+            self.assertEqual(canceled, [True])
+            self.assertEqual(completed, [])
+            self.assertTrue(overlay._completed)
+            self.assertIsNone(overlay._text_editor)
+            question.assert_not_called()
+
+        assert_direct_escape(selected_annotation)
+        assert_direct_escape(active_drawing)
+        assert_direct_escape(color_sampling)
+        assert_direct_escape(text_editing, via_editor=True)
+
     def test_uniform_arrow_preference_reaches_new_annotations(self):
         overlay = self.make_overlay(uniform_arrow=True)
         overlay._set_selection(QRect(10, 10, 220, 180))
@@ -1749,6 +1806,155 @@ class RotationRegressionTests(unittest.TestCase):
             ],
         )
         self.assertEqual(len(overlay.annotations), 2)
+
+    def test_removed_select_tool_normalizes_legacy_configuration(self):
+        overlay = self.make_overlay(initial_tool="select")
+        self.assertNotIn(
+            AnnotationTool.SELECT,
+            overlay._toolbar._tool_buttons,
+        )
+        self.assertNotIn(
+            AnnotationTool.SELECT,
+            [tool for tool, _label, _tip in overlay._toolbar._TOOLS],
+        )
+        self.assertIs(overlay.active_tool, AnnotationTool.RECTANGLE)
+        overlay._activate_tool(AnnotationTool.SELECT, remember=False)
+        self.assertIs(overlay.active_tool, AnnotationTool.RECTANGLE)
+
+    def test_outline_hover_and_drag_directly_move_an_unselected_shape(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(10, 10, 260, 180))
+        annotation = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(40, 40), QPointF(100, 80)],
+        )
+        overlay._annotations.append(annotation)
+
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(70, 40),
+                button=Qt.MouseButton.NoButton,
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(
+            overlay.cursor().shape(),
+            Qt.CursorShape.SizeAllCursor,
+        )
+        overlay.mousePressEvent(
+            mouse_event(QEvent.Type.MouseButtonPress, QPointF(70, 40))
+        )
+        overlay.mouseMoveEvent(
+            mouse_event(QEvent.Type.MouseMove, QPointF(82, 52))
+        )
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(82, 52),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertIs(overlay._selected_annotation, annotation)
+        self.assertIs(overlay._tool, AnnotationTool.RECTANGLE)
+        self.assertEqual(
+            annotation.points,
+            [QPointF(52, 52), QPointF(112, 92)],
+        )
+
+        overlay._set_selection(QRect(150, 50, 80, 80))
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(70, 52),
+                button=Qt.MouseButton.NoButton,
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(
+            overlay.cursor().shape(),
+            Qt.CursorShape.CrossCursor,
+        )
+
+    def test_shape_interior_remains_available_for_drawing(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(10, 10, 260, 180))
+        existing = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(40, 40), QPointF(120, 100)],
+        )
+        overlay._annotations.append(existing)
+
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(70, 70),
+                button=Qt.MouseButton.NoButton,
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(
+            overlay.cursor().shape(),
+            Qt.CursorShape.CrossCursor,
+        )
+        overlay.mousePressEvent(
+            mouse_event(QEvent.Type.MouseButtonPress, QPointF(70, 70))
+        )
+        overlay.mouseMoveEvent(
+            mouse_event(QEvent.Type.MouseMove, QPointF(90, 90))
+        )
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(90, 90),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(len(overlay.annotations), 2)
+        self.assertEqual(
+            existing.points,
+            [QPointF(40, 40), QPointF(120, 100)],
+        )
+        self.assertIs(overlay._tool, AnnotationTool.RECTANGLE)
+        self.assertEqual(
+            overlay.annotations[-1].points,
+            [QPointF(70, 70), QPointF(90, 90)],
+        )
+
+    def test_annotation_handles_show_directional_resize_cursors(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(10, 10, 260, 180))
+        annotation = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(40, 40), QPointF(100, 80)],
+        )
+        overlay._annotations.append(annotation)
+        overlay._selected_annotation = annotation
+
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(70, 40),
+                button=Qt.MouseButton.NoButton,
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(
+            overlay.cursor().shape(),
+            Qt.CursorShape.SizeVerCursor,
+        )
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(100, 80),
+                button=Qt.MouseButton.NoButton,
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(
+            overlay.cursor().shape(),
+            Qt.CursorShape.SizeFDiagCursor,
+        )
 
 
 if __name__ == "__main__":
