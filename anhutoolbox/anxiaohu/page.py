@@ -34,15 +34,15 @@ from PySide6.QtWidgets import (
 
 from ..desktop_pet import config as pet_config
 from ..desktop_pet.ai import PROVIDERS
-from ..app_paths import ensure_default_agent_workspace
-from ..ai_profiles import (
+from ..core.app_paths import ensure_default_agent_workspace
+from ..app.ai_profiles import (
     activate_profile, active_profile, new_profile, normalize_profiles,
     sync_active_profile_from_settings,
 )
-from ..dialogs import ask_yes_no, get_text, show_information, show_warning
-from ..path_actions import reveal_path
-from ..styles import prepare_menu
-from ..ui_tokens import (
+from ..ui.dialogs import ask_yes_no, get_text, show_information, show_warning
+from ..core.path_actions import reveal_path
+from ..ui.styles import prepare_menu
+from ..ui.ui_tokens import (
     COLOR_BORDER, COLOR_PRIMARY,
     COLOR_PRIMARY_SOFT, COLOR_SURFACE,
     COLOR_SURFACE_HOVER, COLOR_SURFACE_SUBTLE, COLOR_TEXT,

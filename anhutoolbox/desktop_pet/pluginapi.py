@@ -39,7 +39,7 @@ import importlib.util
 
 from PySide6.QtCore import QEvent, QObject, Signal
 
-from . import config as cfgmod
+from anhutoolbox.desktop_pet import config as cfgmod
 
 MANIFEST = "plugin.json"
 
@@ -201,7 +201,7 @@ class PluginContext:
 
     @property
     def theme_color(self):
-        return self.cfg.get("theme_color", "#ff96bb")
+        return self.cfg.get("theme_color", cfgmod.DEFAULT_THEME_COLOR)
 
     @property
     def dark(self):

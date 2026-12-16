@@ -19,8 +19,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtCore import QRectF
 
-from . import config as cfgmod
-from . import winapi
+from anhutoolbox.desktop_pet import config as cfgmod
+from anhutoolbox.desktop_pet import winapi
 
 
 def available_screen_rects(screens=None):
@@ -889,7 +889,7 @@ class PetWidget(QWidget):
         # Qt 属性只在本进程内生效，还需系统级 WS_EX_TRANSPARENT 才能
         # 让点击真正落到下层窗口（否则小狗仍会吞掉桌面点击）。
         try:
-            from . import winapi
+            from anhutoolbox.desktop_pet import winapi
             winapi.set_click_through(int(self.winId()), bool(on))
         except Exception:
             pass

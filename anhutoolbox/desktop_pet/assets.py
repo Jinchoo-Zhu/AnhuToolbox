@@ -30,7 +30,7 @@ import wave
 import tempfile
 import random
 
-from . import config
+from anhutoolbox.desktop_pet import config
 
 PETS_DIR = os.path.join(config.APP_DIR, "pets")
 # 内置素材随程序发布；用户上传的角色、叫声和鼠标皮肤放到可写的数据目录。

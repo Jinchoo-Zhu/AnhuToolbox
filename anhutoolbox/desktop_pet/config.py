@@ -11,8 +11,8 @@ import sys
 import tempfile
 import traceback
 
-from ..secret_store import decrypt_secrets, encrypt_secrets
-from ..ai_profiles import (
+from ..core.secret_store import decrypt_secrets, encrypt_secrets
+from ..app.ai_profiles import (
     normalize_profiles, sync_active_profile_from_settings,
 )
 
@@ -23,7 +23,7 @@ else:
     EXE_DIR = os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CONFIG_NAME = "config.json"
-from ..version import __version__ as TOOLBOX_VERSION
+from ..core.version import __version__ as TOOLBOX_VERSION
 
 APP_VERSION = TOOLBOX_VERSION
 APP_NAME = "Anhu 百宝箱"
@@ -43,6 +43,9 @@ PLUGIN_INDEX_URLS = []
 PLUGIN_GUIDE_URL = ""
 
 _DATA_DIR_OVERRIDE = ""
+DEFAULT_THEME_COLOR = "#0078D4"
+LEGACY_DEFAULT_THEME_COLOR = "#ff96bb"
+_THEME_COLOR_SCHEMA = 2
 _APP_ICON_OVERRIDE = ""
 
 
@@ -187,7 +190,8 @@ DEFAULT_CONFIG = {
     "energy": 80.0,
 
     # —— 外观主题（v1.3.6）——
-    "theme_color": "#ff96bb",   # 主题色（默认淡粉色）
+    "theme_color": DEFAULT_THEME_COLOR,   # 主题色（默认与百宝箱主色一致）
+    "theme_color_schema": _THEME_COLOR_SCHEMA,
     "theme_radius": 8,          # 控件圆角半径
     "panel_opacity": 1.0,       # 面板透明度 0.5~1.0
     "pet_opacity": 1.0,         # 宠物透明度 0.3~1.0（默认不透明）
@@ -327,6 +331,15 @@ def load_config():
                 data = decrypt_secrets(data)
     except Exception:
         data = {}
+    try:
+        theme_schema = int(data.get("theme_color_schema", 1) or 1)
+    except (TypeError, ValueError):
+        theme_schema = 1
+    if theme_schema < _THEME_COLOR_SCHEMA:
+        legacy_theme = str(data.get("theme_color") or "").strip().lower()
+        if not legacy_theme or legacy_theme == LEGACY_DEFAULT_THEME_COLOR:
+            data["theme_color"] = DEFAULT_THEME_COLOR
+        data["theme_color_schema"] = _THEME_COLOR_SCHEMA
     # 旧版形象键迁移：pet_kind/skin → character（golden→小鸡毛，其余→小白）
     if "character" not in data and data.get("skin") == "golden":
         data["character"] = "xiaojimao"
@@ -337,7 +350,7 @@ def load_config():
     # 深色模式：首次运行无此配置时跟随系统（用户可在设置里手动切换并持久化）
     if "dark_mode" not in data:
         try:
-            from . import winapi
+            from anhutoolbox.desktop_pet import winapi
             sysdark = winapi.system_dark_mode()
             if sysdark is not None:
                 cfg["dark_mode"] = bool(sysdark)
@@ -403,8 +416,12 @@ def load_config():
     cfg["panel_opacity"] = round(_clamp(float(cfg.get("panel_opacity", 1.0)), 0.5, 1.0), 2)
     cfg["pet_opacity"] = round(_clamp(float(cfg.get("pet_opacity", 1.0)), 0.3, 1.0), 2)
     cfg["cursor_size"] = int(_clamp(cfg.get("cursor_size", 75), 30, 150))
-    tc = str(cfg.get("theme_color", "#ff96bb"))
-    cfg["theme_color"] = tc if tc.startswith("#") and len(tc) in (7, 9) else "#ff96bb"
+    tc = str(cfg.get("theme_color", DEFAULT_THEME_COLOR))
+    cfg["theme_color"] = (
+        tc if tc.startswith("#") and len(tc) in (7, 9)
+        else DEFAULT_THEME_COLOR
+    )
+    cfg["theme_color_schema"] = _THEME_COLOR_SCHEMA
     cfg["autostart"] = False
     normalize_profiles(cfg)
     return cfg

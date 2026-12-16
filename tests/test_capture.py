@@ -12,13 +12,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QPoint, QProcess, Qt
 
-from anhutoolbox.capture import (
+from anhutoolbox.communication.capture import (
     build_dumpcap_capture_args, build_tshark_capture_args,
     capture_resource_dirs, friendly_capture_interface_name,
     npcap_installer_path, parse_packet_fields, parse_tshark_interfaces,
 )
-from anhutoolbox.log_writer import AUTO_CLEAR_RECORDS
-from anhutoolbox.tools import NetworkTool, PacketCaptureTool
+from anhutoolbox.communication.log_writer import AUTO_CLEAR_RECORDS
+from anhutoolbox.toolbox.pages import NetworkTool, PacketCaptureTool
 
 
 APP = QApplication.instance() or QApplication([])
@@ -260,7 +260,7 @@ class CaptureTests(unittest.TestCase):
                 stream.write(b"test")
             tool._capture_temp_path = path
             with mock.patch(
-                    "anhutoolbox.tools.QProcess",
+                    "anhutoolbox.toolbox.pages.QProcess",
                     return_value=fake_process):
                 tool._load_capture_detail(18)
             args = fake_process.start.call_args.args[1]
@@ -270,7 +270,7 @@ class CaptureTests(unittest.TestCase):
 
             tool._capture_detail_cache[(path, 18)] = "cached detail"
             with mock.patch(
-                    "anhutoolbox.tools.QProcess",
+                    "anhutoolbox.toolbox.pages.QProcess",
                     side_effect=AssertionError("cache was not used")):
                 tool._load_capture_detail(18)
             self.assertEqual(
@@ -427,11 +427,11 @@ class CaptureTests(unittest.TestCase):
                 mock.patch.object(
                     tool, "_capture_engine_ready", return_value=True),
                 mock.patch(
-                    "anhutoolbox.tools.tempfile.mkstemp",
+                    "anhutoolbox.toolbox.pages.tempfile.mkstemp",
                     return_value=(1, "new-capture.pcapng")),
-                mock.patch("anhutoolbox.tools.os.close"),
+                mock.patch("anhutoolbox.toolbox.pages.os.close"),
                 mock.patch(
-                    "anhutoolbox.tools.QProcess",
+                    "anhutoolbox.toolbox.pages.QProcess",
                     return_value=fake_process),
             ):
                 tool._start_capture()
@@ -794,7 +794,7 @@ class CaptureTests(unittest.TestCase):
         installer = FakeInstaller()
         try:
             with mock.patch(
-                    "anhutoolbox.tools.launch_npcap_installer",
+                    "anhutoolbox.toolbox.pages.launch_npcap_installer",
                     return_value=installer):
                 tool._install_npcap()
             self.assertTrue(tool._capture_waiting_for_npcap)

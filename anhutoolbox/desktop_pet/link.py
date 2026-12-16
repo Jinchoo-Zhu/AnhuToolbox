@@ -7,7 +7,7 @@
 """
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import winapi
+from anhutoolbox.desktop_pet import winapi
 
 PAWLIVEWALL_MUTEX = "Local\\PawLiveWall_SingleInstance"
 PET_MUTEX = "Global\\AnhuToolboxDesktopPet_SingleInstance"

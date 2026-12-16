@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from anhutoolbox.packaging_filters import prune_release_payload
+from anhutoolbox.core.packaging_filters import prune_release_payload
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +43,7 @@ class PackagingFilterTests(unittest.TestCase):
         ]
 
         with mock.patch(
-            "anhutoolbox.packaging_filters._is_inside",
+            "anhutoolbox.core.packaging_filters._is_inside",
             return_value=False,
         ):
             _, kept, counts = prune_release_payload([], datas, CAPTURE_TEXT)
@@ -65,7 +65,7 @@ class PackagingFilterTests(unittest.TestCase):
     def test_spec_applies_the_release_pruning_before_collect(self):
         spec = (ROOT / "AnhuToolbox.spec").read_text(encoding="utf-8")
 
-        self.assertIn("from anhutoolbox.packaging_filters import prune_release_payload", spec)
+        self.assertIn("from anhutoolbox.core.packaging_filters import prune_release_payload", spec)
         self.assertIn("a.binaries = _kept_binaries", spec)
         self.assertIn("a.datas = _kept_datas", spec)
         self.assertLess(spec.index("prune_release_payload("), spec.index("pyz = PYZ"))

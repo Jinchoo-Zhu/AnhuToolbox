@@ -19,8 +19,8 @@ from PySide6.QtWidgets import (
     QApplication, QLabel, QMenu, QPushButton, QSystemTrayIcon,
 )
 
-from anhutoolbox import settings as cfg
-from anhutoolbox import version as toolbox_version
+from anhutoolbox.app import settings as cfg
+from anhutoolbox.core import version as toolbox_version
 from anhutoolbox.desktop_pet import config as pet_config
 from anhutoolbox.desktop_pet import assets as pet_assets
 from anhutoolbox.desktop_pet import diary as pet_diary
@@ -29,9 +29,9 @@ from anhutoolbox.desktop_pet import pet as pet_runtime
 from anhutoolbox.desktop_pet.app import PetApp
 from anhutoolbox.desktop_pet.panels import SettingsDialog
 from anhutoolbox.desktop_pet.pluginapi import KNOWN_PLUGINS, PluginManager
-from anhutoolbox.desktop_pet_controller import ToolboxSettingsDialog
-from anhutoolbox.main_window import MainWindow
-from anhutoolbox import tray_visibility
+from anhutoolbox.desktop_pet.controller import ToolboxSettingsDialog
+from anhutoolbox.app.main_window import MainWindow
+from anhutoolbox.app import tray_visibility
 
 
 APP = QApplication.instance() or QApplication([])
@@ -134,23 +134,16 @@ class DesktopPetDiaryTests(unittest.TestCase):
 
 
 class DesktopPetTrayTests(unittest.TestCase):
-    def test_toolbox_settings_about_opens_existing_about_flow(self):
+    def test_toolbox_settings_opens_unified_settings_center(self):
         with tempfile.TemporaryDirectory() as temp:
             window = MainWindow(temp)
             controller = window._pet_controller
-            dialog = mock.MagicMock()
-            dialog.exec.return_value = 0
-            dialog.open_about = True
             try:
                 with mock.patch.object(
-                        controller, "show_window"), mock.patch(
-                            "anhutoolbox.desktop_pet_controller."
-                            "ToolboxSettingsDialog",
-                            return_value=dialog), mock.patch.object(
-                                window, "_show_about") as show_about:
+                        controller, "show_window"), mock.patch.object(
+                            window, "open_settings_center") as open_center:
                     controller.open_toolbox_settings()
-                show_about.assert_called_once_with()
-                dialog.apply.assert_not_called()
+                open_center.assert_called_once_with()
             finally:
                 close_window(window)
 
@@ -185,11 +178,52 @@ class DesktopPetTrayTests(unittest.TestCase):
                     action.text() for action in controller._tray_menu.actions()
                 ]
                 self.assertIn("显示百宝箱", texts)
-                self.assertIn("百宝箱设置…", texts)
+                self.assertIn("设置中心…", texts)
                 self.assertIn("启用桌宠", texts)
                 self.assertIn("退出百宝箱", texts)
                 self.assertNotIn("桌宠设置…", texts)
                 self.assertIsNone(controller._pet_app)
+            finally:
+                close_window(window)
+
+    def test_tray_exposes_built_in_screenshot_actions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = MainWindow(temp)
+            controller = window._pet_controller
+            try:
+                window._build_extra_tabs()
+                with mock.patch.object(
+                        QSystemTrayIcon, "isSystemTrayAvailable",
+                        return_value=True):
+                    self.assertTrue(controller._ensure_tray())
+                controller._sync_menu()
+                self.assertIsNotNone(controller._action_screenshot)
+                self.assertTrue(controller._action_screenshot.isVisible())
+                menu = controller._screenshot_menu
+                self.assertIsNotNone(menu)
+                labels = [action.text() for action in menu.actions()]
+                self.assertIn("开始截图", labels)
+                self.assertIn("屏幕取色", labels)
+                self.assertIn("滚动长截图", labels)
+                self.assertIn("开始/停止录屏", labels)
+                self.assertIn("保存光标窗口", labels)
+                self.assertIn("保存最近截图…", labels)
+                self.assertIn("打开截图目录", labels)
+                self.assertIn("截图与贴图设置…", labels)
+                screenshot_controller = controller.window._library_pages[
+                    "screenshot"].controller
+                with mock.patch.object(
+                        screenshot_controller, "handle_hotkey") as handle:
+                    menu.actions()[0].trigger()
+                handle.assert_called_once_with("capture")
+
+                window._tab_widget.setCurrentIndex(0)
+                with mock.patch.object(
+                        window,
+                        "open_settings_center",
+                        return_value=True) as open_center:
+                    menu.actions()[-1].trigger()
+                open_center.assert_called_once_with("screenshot")
             finally:
                 close_window(window)
 
@@ -249,7 +283,7 @@ class DesktopPetTrayTests(unittest.TestCase):
                 with mock.patch.object(
                         window, "_running_modules",
                         return_value=[]), mock.patch(
-                            "anhutoolbox.main_window.ask_yes_no"
+                            "anhutoolbox.app.main_window.ask_yes_no"
                         ) as ask:
                     self.assertTrue(window._confirm_exit())
                 ask.assert_not_called()

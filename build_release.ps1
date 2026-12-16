@@ -11,7 +11,7 @@ if (-not (Test-Path -LiteralPath $python)) {
     throw "Python virtual environment not found: $python"
 }
 
-$version = (& $python -c "from anhutoolbox.version import __version__; print(__version__)").Trim()
+$version = (& $python -c "from anhutoolbox.core.version import __version__; print(__version__)").Trim()
 if ($LASTEXITCODE -ne 0 -or -not $version) {
     throw "Unable to read application version"
 }

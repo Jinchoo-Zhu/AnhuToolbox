@@ -16,9 +16,9 @@ from PySide6.QtCore import Qt, QTimer, QPoint
 from PySide6.QtGui import QPixmap, QPainter, QTransform
 from PySide6.QtWidgets import QWidget, QApplication
 
-from . import winapi
-from . import framemap
-from . import config as cfgmod
+from anhutoolbox.desktop_pet import winapi
+from anhutoolbox.desktop_pet import framemap
+from anhutoolbox.desktop_pet import config as cfgmod
 
 
 def _asset_path(name):

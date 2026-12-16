@@ -3,7 +3,7 @@
 import hashlib
 import os
 
-from anhutoolbox.packaging_filters import prune_release_payload
+from anhutoolbox.core.packaging_filters import prune_release_payload
 
 
 def _verify_external_tools():
@@ -67,6 +67,30 @@ def _verify_mqtt_runtime():
         raise SystemExit("MQTT 服务端运行时资源不完整：" + "; ".join(missing))
 
 
+def _pyside_audio_binaries():
+    """Bundle the FFmpeg libraries used by system-audio remuxing."""
+    try:
+        import PySide6
+    except ImportError as exc:
+        raise SystemExit("无法导入 PySide6，不能收集系统音频媒体库。") from exc
+    root = os.path.dirname(os.path.abspath(PySide6.__file__))
+    required = [
+        "avcodec-61.dll",
+        "avformat-61.dll",
+        "avutil-59.dll",
+        "swresample-5.dll",
+        "swscale-8.dll",
+    ]
+    missing = [
+        name for name in required
+        if not os.path.isfile(os.path.join(root, name))
+    ]
+    if missing:
+        raise SystemExit(
+            "系统音频录屏媒体库不完整：" + "; ".join(missing))
+    return [(os.path.join(root, name), ".") for name in required]
+
+
 # 构建前仍校验第三方资源完整性，但不再把官方工具打进 exe。
 # installer.iss 会根据任务选择把它们复制到安装目录的 tools\。
 _verify_external_tools()
@@ -78,7 +102,7 @@ VERSION_FILE = os.path.join(
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
+    binaries=_pyside_audio_binaries(),
     datas=[('anhutoolbox.ico', '.'),
            ('anhutoolbox/assets/down_arrow.png', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/up_arrow.png', 'anhutoolbox/assets'),
@@ -136,6 +160,7 @@ a = Analysis(
     hiddenimports=[
         'PySide6.QtPdf',
         'PySide6.QtSvg',
+        'PySide6.QtMultimedia',
         'PySide6.QtWebEngineCore',
         'PySide6.QtWebEngineWidgets',
         'asyncssh',

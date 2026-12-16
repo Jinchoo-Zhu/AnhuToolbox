@@ -24,25 +24,26 @@ from PySide6.QtWidgets import (
     QToolButton,
 )
 
-from anhutoolbox.main_window import MainWindow
-from anhutoolbox.http_environments import (
+from anhutoolbox.app.main_window import MainWindow
+from anhutoolbox.communication.http_environments import (
     EnvironmentManagerDialog, EnvironmentResolver,
 )
-from anhutoolbox.http_dialogs import UnsavedChangesDialog
-from anhutoolbox.http_page import _enabled_pairs
-from anhutoolbox.panels import PresetPanel
-from anhutoolbox.protocol_pages import (
+from anhutoolbox.communication.http_dialogs import UnsavedChangesDialog
+from anhutoolbox.communication.http_page import _enabled_pairs
+from anhutoolbox.ui.panels import PresetPanel
+from anhutoolbox.communication.protocol_pages import (
     HTTPPage, MQTTPage, WebSocketPage,
 )
-from anhutoolbox.protocol_workers import (
+from anhutoolbox.communication.protocol_workers import (
     HTTPRequestWorker, MQTTWorker, WebSocketWorker,
 )
-from anhutoolbox.sidebar import Sidebar
-from anhutoolbox.styles import GLOBAL_STYLE
-from anhutoolbox.version import __version__
+from anhutoolbox.app.sidebar import Sidebar
+from anhutoolbox.ui.wheel_guard import install_application_wheel_guard
+from anhutoolbox.ui.styles import GLOBAL_STYLE
+from anhutoolbox.core.version import __version__
 
 _HARDWARE_TEST_PATCH = mock.patch(
-    "anhutoolbox.hardware.collect_hardware_info",
+    "anhutoolbox.toolbox.hardware.collect_hardware_info",
     return_value={},
 )
 _HARDWARE_TEST_PATCH.start()
@@ -142,7 +143,7 @@ class ProtocolWorkerTests(unittest.TestCase):
             "verify_tls": True,
         })
         with mock.patch(
-                "anhutoolbox.protocol_workers.httpx.Client") as client_class:
+                "anhutoolbox.communication.protocol_workers.httpx.Client") as client_class:
             client = client_class.return_value
             client.stream.side_effect = OSError(
                 "response lost after request")
@@ -163,7 +164,7 @@ class ProtocolWorkerTests(unittest.TestCase):
         response = mock.MagicMock()
         response.iter_bytes.return_value = [b"12345"]
         with mock.patch(
-                "anhutoolbox.protocol_workers.httpx.Client") as client_class:
+                "anhutoolbox.communication.protocol_workers.httpx.Client") as client_class:
             client = client_class.return_value
             client.stream.return_value.__enter__.return_value = response
             worker.run()
@@ -435,7 +436,7 @@ class ProtocolPageTests(unittest.TestCase):
                 page = page_type()
                 page.set_log_directory(temp, prefix)
                 with mock.patch(
-                        "anhutoolbox.protocol_pages.QFileDialog."
+                        "anhutoolbox.communication.protocol_pages.QFileDialog."
                         "getSaveFileName",
                         return_value=(path, "")):
                     page.chk_save_file.setChecked(True)
@@ -502,13 +503,13 @@ class ProtocolPageTests(unittest.TestCase):
                     return target_path, ""
 
                 with mock.patch(
-                        "anhutoolbox.protocol_pages.AUTO_CLEAR_RECORDS",
+                        "anhutoolbox.communication.protocol_pages.AUTO_CLEAR_RECORDS",
                         2), \
                         mock.patch(
-                            "anhutoolbox.protocol_pages.AUTO_CLEAR_BYTES",
+                            "anhutoolbox.communication.protocol_pages.AUTO_CLEAR_BYTES",
                             1024 * 1024), \
                         mock.patch(
-                            "anhutoolbox.protocol_pages.QFileDialog."
+                            "anhutoolbox.communication.protocol_pages.QFileDialog."
                             "getSaveFileName",
                             side_effect=choose_path):
                     page.chk_save_file.setChecked(True)
@@ -633,7 +634,7 @@ class ProtocolPageTests(unittest.TestCase):
                 window.sidebar.le_mqtt_user.setText("admin")
                 window.sidebar.le_mqtt_password.clear()
                 with mock.patch(
-                        "anhutoolbox.main_window.show_warning") as warning:
+                        "anhutoolbox.app.main_window.show_warning") as warning:
                     window._connect_mqtt()
                 warning.assert_called_once()
                 self.assertEqual(
@@ -643,7 +644,7 @@ class ProtocolPageTests(unittest.TestCase):
                 window.sidebar.le_mqtt_user.clear()
                 window.sidebar.le_mqtt_password.setText("secret")
                 with mock.patch(
-                        "anhutoolbox.main_window.show_warning") as warning:
+                        "anhutoolbox.app.main_window.show_warning") as warning:
                     window._connect_mqtt()
                 self.assertEqual(
                     warning.call_args.args[2], "请填写用户名。")
@@ -653,7 +654,7 @@ class ProtocolPageTests(unittest.TestCase):
                 window.sidebar.le_mqtt_user.clear()
                 window.sidebar.le_mqtt_password.clear()
                 with mock.patch(
-                        "anhutoolbox.main_window.show_warning") as warning:
+                        "anhutoolbox.app.main_window.show_warning") as warning:
                     window._connect_mqtt()
                 self.assertEqual(
                     warning.call_args.args[2], "请填写服务端IP。")
@@ -711,7 +712,7 @@ class ProtocolPageTests(unittest.TestCase):
         )
 
         with mock.patch(
-                "anhutoolbox.protocol_pages.show_information") as info:
+                "anhutoolbox.communication.protocol_pages.show_information") as info:
             page._remove_subscription()
         info.assert_called_once()
         self.assertEqual(len(page.subscriptions()), 2)
@@ -765,7 +766,10 @@ class ProtocolPageTests(unittest.TestCase):
         self.assertTrue(page._url.isEnabled())
         close_page(page)
 
-    def test_sidebar_wheel_requires_focus_for_parameter_controls(self):
+    def test_sidebar_wheel_requires_left_click_for_parameter_controls(self):
+        guard = install_application_wheel_guard(APP)
+        self.assertIsNotNone(guard)
+        guard._set_active_control(None)
         sidebar = Sidebar()
         sidebar.resize(260, 360)
         sidebar._mode_group.button(3).click()
@@ -812,6 +816,7 @@ class ProtocolPageTests(unittest.TestCase):
         APP.processEvents()
         self.assertTrue(spin.hasFocus())
         focused_value = spin.value()
+        scrollbar.setValue(scrollbar.maximum())
         focused_wheel = QWheelEvent(
             QPointF(5, 5), QPointF(5, 5),
             QPoint(), QPoint(0, 120),
@@ -820,7 +825,42 @@ class ProtocolPageTests(unittest.TestCase):
         )
         QApplication.sendEvent(spin_editor, focused_wheel)
         APP.processEvents()
-        self.assertEqual(spin.value(), focused_value + 1)
+        self.assertEqual(spin.value(), focused_value)
+        self.assertLess(scrollbar.value(), scrollbar.maximum())
+        self.assertFalse(spin.hasFocus())
+
+        QTest.mouseClick(
+            spin_editor, Qt.MouseButton.LeftButton,
+            pos=spin_editor.rect().center())
+        APP.processEvents()
+        self.assertIs(guard.active_control, spin)
+        clicked_value = spin.value()
+        QApplication.sendEvent(spin_editor, QWheelEvent(
+            QPointF(5, 5), QPointF(5, 5),
+            QPoint(), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        ))
+        APP.processEvents()
+        self.assertEqual(spin.value(), clicked_value + 1)
+
+        QTest.mouseClick(
+            sidebar, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+        APP.processEvents()
+        self.assertIsNone(guard.active_control)
+        scrollbar.setValue(scrollbar.maximum())
+        spin.setFocus(Qt.FocusReason.TabFocusReason)
+        APP.processEvents()
+        before_tab_wheel = spin.value()
+        QApplication.sendEvent(spin_editor, QWheelEvent(
+            QPointF(5, 5), QPointF(5, 5),
+            QPoint(), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        ))
+        APP.processEvents()
+        self.assertEqual(spin.value(), before_tab_wheel)
+        self.assertLess(scrollbar.value(), scrollbar.maximum())
 
         combo = sidebar.cb_mqtt_protocol
         combo.setCurrentIndex(0)
@@ -839,6 +879,7 @@ class ProtocolPageTests(unittest.TestCase):
         combo.setFocus(Qt.FocusReason.TabFocusReason)
         APP.processEvents()
         self.assertTrue(combo.hasFocus())
+        scrollbar.setValue(scrollbar.minimum())
         focused_combo_wheel = QWheelEvent(
             QPointF(5, 5), QPointF(5, 5),
             QPoint(), QPoint(0, -120),
@@ -847,7 +888,74 @@ class ProtocolPageTests(unittest.TestCase):
         )
         QApplication.sendEvent(combo, focused_combo_wheel)
         APP.processEvents()
+        self.assertEqual(combo.currentIndex(), 0)
+        self.assertGreater(scrollbar.value(), scrollbar.minimum())
+        self.assertFalse(combo.hasFocus())
+
+        QTest.mouseClick(
+            combo, Qt.MouseButton.LeftButton,
+            pos=combo.rect().center())
+        combo.hidePopup()
+        APP.processEvents()
+        self.assertIs(guard.active_control, combo)
+        QApplication.sendEvent(combo, QWheelEvent(
+            QPointF(5, 5), QPointF(5, 5),
+            QPoint(), QPoint(0, -120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        ))
+        APP.processEvents()
         self.assertEqual(combo.currentIndex(), 1)
+        close_page(sidebar)
+
+    def test_serial_baud_requires_left_click_before_wheel_changes_it(self):
+        guard = install_application_wheel_guard(APP)
+        self.assertIsNotNone(guard)
+        guard._set_active_control(None)
+        sidebar = Sidebar()
+        sidebar.resize(260, 300)
+        sidebar._mode_group.button(0).click()
+        sidebar.show()
+        sidebar.activateWindow()
+        APP.processEvents()
+
+        combo = sidebar.cb_baud
+        self.assertTrue(combo.isEditable())
+        combo.setCurrentIndex(0)
+        focus_anchor = sidebar._mode_group.button(0)
+        focus_anchor.setFocus(Qt.FocusReason.OtherFocusReason)
+        APP.processEvents()
+        scrollbar = sidebar._settings_scroll.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+        before_scroll = scrollbar.value()
+        before_text = combo.currentText()
+        QApplication.sendEvent(combo.lineEdit(), QWheelEvent(
+            QPointF(5, 5), QPointF(5, 5),
+            QPoint(), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        ))
+        APP.processEvents()
+        self.assertEqual(combo.currentText(), before_text)
+        self.assertFalse(combo.hasFocus())
+        self.assertIs(APP.focusWidget(), focus_anchor)
+        self.assertLess(scrollbar.value(), before_scroll)
+
+        QTest.mouseClick(
+            combo.lineEdit(), Qt.MouseButton.LeftButton,
+            pos=combo.lineEdit().rect().center())
+        combo.hidePopup()
+        APP.processEvents()
+        self.assertIs(guard.active_control, combo)
+        selected = combo.currentIndex()
+        QApplication.sendEvent(combo.lineEdit(), QWheelEvent(
+            QPointF(5, 5), QPointF(5, 5),
+            QPoint(), QPoint(0, -120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        ))
+        APP.processEvents()
+        self.assertEqual(combo.currentIndex(), selected + 1)
         close_page(sidebar)
 
     def test_mqtt_websocket_sidebar_fills_without_changing_top_modes(self):
@@ -980,7 +1088,7 @@ class ProtocolPageTests(unittest.TestCase):
             import_dialog.source_name = "测试项目"
             import_dialog.conflict_policy = "merge"
             with mock.patch(
-                    "anhutoolbox.http_page.ImportTransferDialog",
+                    "anhutoolbox.communication.http_page.ImportTransferDialog",
                     return_value=import_dialog), \
                     mock.patch.object(
                         page, "_apply_transfer",
@@ -996,10 +1104,10 @@ class ProtocolPageTests(unittest.TestCase):
                 export_dialog.selected_format = "postman"
                 path = os.path.join(temp, "export.json")
                 with mock.patch(
-                        "anhutoolbox.http_page.ExportTransferDialog",
+                        "anhutoolbox.communication.http_page.ExportTransferDialog",
                         return_value=export_dialog), \
                         mock.patch(
-                            "anhutoolbox.http_page.QFileDialog."
+                            "anhutoolbox.communication.http_page.QFileDialog."
                             "getSaveFileName",
                             return_value=(path, "")), \
                         mock.patch.object(
@@ -1010,7 +1118,7 @@ class ProtocolPageTests(unittest.TestCase):
                                 "environments": [],
                             }), \
                         mock.patch(
-                            "anhutoolbox.http_page.build_transfer",
+                            "anhutoolbox.communication.http_page.build_transfer",
                             return_value={"item": []}), \
                         mock.patch.object(
                             page, "_show_http_toast") as export_toast:
@@ -1036,10 +1144,10 @@ class ProtocolPageTests(unittest.TestCase):
             with mock.patch.object(
                     page, "_transfer_library", return_value=library), \
                     mock.patch(
-                        "anhutoolbox.http_page.ask_yes_no",
+                        "anhutoolbox.communication.http_page.ask_yes_no",
                         return_value=False) as confirm, \
                     mock.patch(
-                        "anhutoolbox.http_page.ExportTransferDialog") as dialog:
+                        "anhutoolbox.communication.http_page.ExportTransferDialog") as dialog:
                 self.assertFalse(page.export_interfaces("安全项目"))
             confirm.assert_called_once()
             dialog.assert_not_called()
@@ -1327,7 +1435,7 @@ class ProtocolPageTests(unittest.TestCase):
             self.assertTrue(other.isVisible())
             self.assertFalse(other._close_button.isVisible())
         with mock.patch(
-                "anhutoolbox.http_page.UnsavedChangesDialog.ask",
+                "anhutoolbox.communication.http_page.UnsavedChangesDialog.ask",
                 return_value="discard"):
             close_tool.click()
         APP.processEvents()
@@ -1571,7 +1679,7 @@ class ProtocolPageTests(unittest.TestCase):
         worker.isRunning.return_value = False
         worker.pop_event.return_value = None
         with mock.patch(
-                "anhutoolbox.http_page.HTTPRequestWorker",
+                "anhutoolbox.communication.http_page.HTTPRequestWorker",
                 return_value=worker):
             page._send()
 
@@ -1750,7 +1858,7 @@ class ProtocolPageTests(unittest.TestCase):
         page._active_environment_id = "cycle-env"
         page._url.setText("http://example.com/{{missing}}")
         with mock.patch(
-                "anhutoolbox.http_page.show_warning") as warning:
+                "anhutoolbox.communication.http_page.show_warning") as warning:
             page._send()
         warning.assert_called_once()
         self.assertEqual(warning.call_args.args[1], "环境变量错误")
@@ -1759,7 +1867,7 @@ class ProtocolPageTests(unittest.TestCase):
 
         page._url.setText("http://example.com/{{first}}")
         with mock.patch(
-                "anhutoolbox.http_page.show_warning") as warning:
+                "anhutoolbox.communication.http_page.show_warning") as warning:
             page._send()
         warning.assert_called_once()
         self.assertIn("循环引用", warning.call_args.args[2])
@@ -1839,7 +1947,7 @@ class ProtocolPageTests(unittest.TestCase):
             {"name": "duplicate", "value": "2", "description": ""},
         ]
         with mock.patch(
-                "anhutoolbox.http_environments.show_warning") as warning:
+                "anhutoolbox.communication.http_environments.show_warning") as warning:
             dialog._save()
         warning.assert_called_once()
         self.assertEqual(warning.call_args.args[1], "变量名重复")
@@ -1848,7 +1956,7 @@ class ProtocolPageTests(unittest.TestCase):
         dialog._refresh_environment_list("second")
         dialog._name.clear()
         with mock.patch(
-                "anhutoolbox.http_environments.show_warning") as warning:
+                "anhutoolbox.communication.http_environments.show_warning") as warning:
             dialog._save()
         warning.assert_called_once()
         self.assertEqual(warning.call_args.args[1], "环境名称无效")
@@ -1893,7 +2001,7 @@ class ProtocolPageTests(unittest.TestCase):
         table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
         table.selectRow(1)
         with mock.patch(
-                "anhutoolbox.http_environments.show_information") as info:
+                "anhutoolbox.communication.http_environments.show_information") as info:
             dialog._remove_variables()
         info.assert_called_once()
         self.assertEqual(table.rowCount(), 2)
@@ -1921,7 +2029,7 @@ class ProtocolPageTests(unittest.TestCase):
         self.assertIn("force_close_all", actions)
         self.assertIn("force_close_others", actions)
         with mock.patch(
-                "anhutoolbox.http_page.UnsavedChangesDialog.ask",
+                "anhutoolbox.communication.http_page.UnsavedChangesDialog.ask",
                 return_value="discard"):
             page._close_other_documents()
         self.assertEqual(page._document_tabs.count(), 1)
@@ -1931,7 +2039,7 @@ class ProtocolPageTests(unittest.TestCase):
         page.new_document()
         page._url.setText("https://example.com/api/third")
         with mock.patch(
-                "anhutoolbox.http_page.UnsavedChangesDialog.ask") as ask:
+                "anhutoolbox.communication.http_page.UnsavedChangesDialog.ask") as ask:
             page._close_all_documents(force=True)
         ask.assert_not_called()
         self.assertEqual(page._document_tabs.count(), 0)
@@ -1943,7 +2051,7 @@ class ProtocolPageTests(unittest.TestCase):
         page.new_document()
         page._url.setText("https://example.com/api/current")
         with mock.patch(
-                "anhutoolbox.http_page.UnsavedChangesDialog.ask",
+                "anhutoolbox.communication.http_page.UnsavedChangesDialog.ask",
                 return_value="cancel"):
             page._request_close_document(page._active_document)
         self.assertEqual(page._document_tabs.count(), 1)
@@ -1951,7 +2059,7 @@ class ProtocolPageTests(unittest.TestCase):
             page._url.text(), "https://example.com/api/current")
 
         with mock.patch(
-                "anhutoolbox.http_page.UnsavedChangesDialog.ask",
+                "anhutoolbox.communication.http_page.UnsavedChangesDialog.ask",
                 return_value="discard"):
             page._request_close_document(page._active_document)
         self.assertEqual(page._document_tabs.count(), 0)
@@ -1960,7 +2068,7 @@ class ProtocolPageTests(unittest.TestCase):
         page.new_document()
         page._url.setText("https://example.com/api/saved-on-close")
         with mock.patch(
-                "anhutoolbox.http_page.UnsavedChangesDialog.ask",
+                "anhutoolbox.communication.http_page.UnsavedChangesDialog.ask",
                 return_value="save"):
             page._request_close_document(page._active_document)
         self.assertEqual(page._document_tabs.count(), 0)
@@ -2007,7 +2115,7 @@ class ProtocolPageTests(unittest.TestCase):
         self.assertIsNotNone(save)
 
         with mock.patch(
-                "anhutoolbox.http_page.get_text",
+                "anhutoolbox.communication.http_page.get_text",
                 return_value=("重命名接口", True)):
             page._rename_current_document()
         self.assertEqual(
@@ -2208,7 +2316,7 @@ class ProtocolPageTests(unittest.TestCase):
         sidebar.http_new_folder_requested.connect(
             lambda name, parent: folder_requests.append((name, parent)))
         with mock.patch(
-                "anhutoolbox.sidebar.get_text",
+                "anhutoolbox.app.sidebar.get_text",
                 return_value=("三级文件夹", True)):
             sidebar._create_http_folder()
         self.assertEqual(folder_requests, [("三级文件夹", "child")])
@@ -2646,7 +2754,7 @@ class ProtocolPageTests(unittest.TestCase):
         page._url.setText("http://127.0.0.1/")
         page._auth_type.setCurrentText("Bearer")
         page._auth_token.clear()
-        with mock.patch("anhutoolbox.http_page.show_warning") as warning:
+        with mock.patch("anhutoolbox.communication.http_page.show_warning") as warning:
             page._send()
         warning.assert_called_once()
         self.assertIsNone(page._worker)
@@ -2658,7 +2766,7 @@ class ProtocolPageTests(unittest.TestCase):
 
     def test_http_failure_is_reported_without_a_popup(self):
         page = HTTPPage()
-        with mock.patch("anhutoolbox.http_page.show_error") as error:
+        with mock.patch("anhutoolbox.communication.http_page.show_error") as error:
             page._on_failed("Request URL is invalid")
         error.assert_not_called()
         self.assertEqual(
@@ -2678,7 +2786,7 @@ class ProtocolPageTests(unittest.TestCase):
         worker.isRunning.return_value = False
         worker.pop_event.return_value = None
         with mock.patch(
-                "anhutoolbox.http_page.HTTPRequestWorker",
+                "anhutoolbox.communication.http_page.HTTPRequestWorker",
                 return_value=worker):
             QTest.mouseClick(
                 page._btn_send, Qt.MouseButton.LeftButton)
@@ -2750,7 +2858,7 @@ class ProtocolPageTests(unittest.TestCase):
 
         page._headers.selectRow(0)
         with mock.patch(
-                "anhutoolbox.protocol_pages.show_information") as info:
+                "anhutoolbox.communication.protocol_pages.show_information") as info:
             page._btn_remove_header.click()
         info.assert_called_once()
         self.assertEqual(page._headers.rowCount(), 1)
@@ -3409,7 +3517,7 @@ class ProtocolProjectTests(unittest.TestCase):
                     page.folders()[0]["name"], "核心业务")
 
                 with mock.patch(
-                        "anhutoolbox.sidebar.get_text",
+                        "anhutoolbox.app.sidebar.get_text",
                         return_value=("归档接口", True)):
                     window.sidebar._btn_http_new_folder.click()
                     APP.processEvents()

@@ -22,7 +22,8 @@ from PySide6.QtGui import (QPainter, QColor, QPixmap, QRadialGradient, QBrush,
                          QPen, QFont)
 from PySide6.QtWidgets import QWidget
 
-from . import winapi
+from anhutoolbox.desktop_pet import config as cfgmod
+from anhutoolbox.desktop_pet import winapi
 
 # 特效帧率档位 → 定时器间隔(ms)
 FPS_INTERVALS = {15: 66, 24: 42, 30: 33, 60: 16}
@@ -403,7 +404,7 @@ class EffectEngine(QObject):
         """小狗一步（约 28px）：脚下冒出小光点/花瓣屑。"""
         if not self._on("fx_step"):
             return
-        theme = self.cfg.get("theme_color", "#ff96bb")
+        theme = self.cfg.get("theme_color", cfgmod.DEFAULT_THEME_COLOR)
         colors = [theme, "#ffffff", "#ffd9e8"]
         n = random.randint(3, 5)
         for _ in range(n):
@@ -469,7 +470,7 @@ class EffectEngine(QObject):
         self._dirty = rect if self._dirty is None else self._dirty.united(rect)
 
     def _theme(self):
-        return self.cfg.get("theme_color", "#ff96bb")
+        return self.cfg.get("theme_color", cfgmod.DEFAULT_THEME_COLOR)
 
     def _ball(self, color):
         """预渲染径向渐变球（64x64），按颜色缓存，绘制时缩放。"""

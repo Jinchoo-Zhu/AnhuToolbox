@@ -9,13 +9,6 @@ if sys.platform == "win32":
     # 从而绕过旧版在系统里缓存的"无图标/默认图标"状态
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AnhuToolbox.AnhuToolbox.3.0")
 
-from PySide6.QtWidgets import QApplication
-from PySide6.QtGui import QIcon
-from PySide6.QtCore import QTimer
-from anhutoolbox.main_window import MainWindow
-from anhutoolbox import toolbox
-
-
 def _get_base_dir():
     """获取应用根目录: EXE 所在目录 (打包后) 或脚本所在目录 (开发时)"""
     if getattr(sys, 'frozen', False):
@@ -115,12 +108,39 @@ def _install_chinese_translations(app):
 
 
 def main():
+    # CLI requests must not construct the full desktop window.  Keeping the
+    # GUI imports local avoids creating the main window for command-line use.
+    cli_args = sys.argv[1:]
+    from anhutoolbox.screenshot.cli import is_cli_invocation, run_cli
+
+    if is_cli_invocation(cli_args):
+        sys.exit(run_cli(cli_args, base_dir=_get_base_dir()))
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
+
+    from anhutoolbox.toolbox import manager as toolbox
+    from anhutoolbox.app.main_window import MainWindow
+    from anhutoolbox.screenshot.command_service import (
+        ScreenshotCommandService,
+        activate_existing_instance,
+    )
+
     app = QApplication(sys.argv)
+    from anhutoolbox.ui.wheel_guard import install_application_wheel_guard
+
+    install_application_wheel_guard(app)
     app.setStyle("Fusion")
     _install_chinese_translations(app)
 
     base_dir = _get_base_dir()
     resource_dir = _get_resource_dir()
+
+    # A normal launch should reveal an already running instance instead of
+    # creating a second tray icon and a second set of global hotkeys.
+    if activate_existing_instance():
+        sys.exit(0)
 
     # 官方 tools 由安装器按用户选择复制；这里只负责创建外置目录，
     # 并兼容旧版仍内置 tools 资源的升级路径。
@@ -133,6 +153,10 @@ def main():
         icon = QIcon(icon_path)
         app.setWindowIcon(icon)
     window = MainWindow(base_dir)
+    command_service = ScreenshotCommandService(window, app)
+    if not command_service.start() and activate_existing_instance():
+        sys.exit(0)
+    app.aboutToQuit.connect(command_service.close)
     if icon is not None:
         window.setWindowIcon(icon)
     # Windows 下显式设置窗口图标, 确保任务栏图标正确

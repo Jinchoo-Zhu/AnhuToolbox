@@ -10,22 +10,31 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QSlider, QLabel, QLineEdit, QPushButton, QTabWidget,
     QProgressBar, QTextEdit, QKeySequenceEdit, QGroupBox, QScrollArea,
     QColorDialog, QMessageBox, QFrame, QFileDialog, QInputDialog,
-    QPlainTextEdit, QStackedWidget, QSpinBox, QApplication,
+    QPlainTextEdit, QStackedWidget, QSpinBox, QApplication, QSizePolicy,
 )
 from PySide6.QtCore import Qt, Signal, QUrl, QTimer, QSize, QThread
 from PySide6.QtGui import (
     QKeySequence, QColor, QPixmap, QIcon, QDesktopServices, QPainter,
 )
 
-from . import ai as ai_mod
-from . import config as cfgmod
-from . import diary as diary_mod
-from . import winapi
+from anhutoolbox.desktop_pet import ai as ai_mod
+from anhutoolbox.desktop_pet import config as cfgmod
+from anhutoolbox.desktop_pet import diary as diary_mod
+from anhutoolbox.desktop_pet import winapi
 from .link import PAWLIVEWALL_MUTEX
 from .assets import (
     ACTIONS, AssetIndex, cursor_dir, sounds_dir, user_pets_dir,
 )
 from .drops import DROP_LIBRARY
+from anhutoolbox.ui.ui_tokens import (
+    COLOR_BORDER,
+    COLOR_PRIMARY,
+    COLOR_SURFACE,
+    COLOR_SURFACE_HOVER,
+    COLOR_SURFACE_SUBTLE,
+    COLOR_TEXT,
+    COLOR_TEXT_SECONDARY,
+)
 
 # PawLiveWall（动态壁纸）发布页地址：发布后把链接填到这里，
 # 「联动视效」的下载提示与「下载 PawLiveWall」按钮会自动打开它。
@@ -38,8 +47,16 @@ class ToggleSwitch(QCheckBox):
     def __init__(self, text=""):
         super().__init__("")
         self._w, self._h = 56, 28
+        self._accent = QColor(cfgmod.DEFAULT_THEME_COLOR)
         self.setFixedSize(self._w, self._h)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_accent_color(self, color):
+        """Set the enabled track color; standalone pet panels keep pink by default."""
+        accent = QColor(color)
+        if accent.isValid():
+            self._accent = accent
+            self.update()
 
     def hitButton(self, pos):
         return self.contentsRect().contains(pos)
@@ -50,7 +67,7 @@ class ToggleSwitch(QCheckBox):
         r = self._h / 2
         on = self.isChecked()
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#ff96bb") if on else QColor("#c8c8c8"))
+        p.setBrush(self._accent if on else QColor("#c8c8c8"))
         p.drawRoundedRect(0, 0, self._w, self._h, r, r)
         x = (self._w - self._h) if on else 0
         p.setBrush(QColor("white"))
@@ -69,7 +86,7 @@ def _color_family(base, dark=False):
     """
     c = QColor(base)
     if not c.isValid():
-        c = QColor("#ff96bb")
+        c = QColor(cfgmod.DEFAULT_THEME_COLOR)
     h, s, v = c.getHsv()[:3]
 
     def hsv(hh, ss, vv):
@@ -160,7 +177,12 @@ def _arrow_png(color):
         return ""
 
 
-def generate_style(theme_color="#ff96bb", radius=8, opacity=1.0, dark=False):
+def generate_style(
+        theme_color=cfgmod.DEFAULT_THEME_COLOR,
+        radius=8,
+        opacity=1.0,
+        dark=False,
+):
     """根据主题色/圆角/透明度/深浅色动态生成 QSS。"""
     c = _color_family(theme_color, dark=dark)
     r = int(radius)
@@ -246,7 +268,7 @@ QLabel#collHint {{ color:{c['hint']}; font:8.5pt 'Microsoft YaHei'; }}
 def apply_theme(widget, cfg):
     """给对话框/菜单应用主题样式 + 透明度。"""
     s = generate_style(
-        cfg.get("theme_color", "#ff96bb"),
+        cfg.get("theme_color", cfgmod.DEFAULT_THEME_COLOR),
         cfg.get("theme_radius", 8),
         cfg.get("panel_opacity", 1.0),
         dark=bool(cfg.get("dark_mode", False)))
@@ -265,9 +287,72 @@ PINK_SYS_MSG = "#b08a9c"
 
 
 def hint_color(cfg=None):
-    """提示文字颜色：浅色模式＝淡粉，深色模式＝亮粉（浅底/深底都可读）。"""
-    dark = bool((cfg or {}).get("dark_mode", False))
-    return _color_family("#ff96bb", dark=dark)["hint"]
+    """提示文字颜色：跟随当前主题色，并保持浅底/深底可读。"""
+    source = cfg or {}
+    dark = bool(source.get("dark_mode", False))
+    theme = source.get("theme_color", cfgmod.DEFAULT_THEME_COLOR)
+    return _color_family(theme, dark=dark)["hint"]
+
+
+_EMBEDDED_PANEL_PALETTE = {
+    "main": COLOR_PRIMARY,
+    "text": COLOR_TEXT,
+    "text2": COLOR_TEXT_SECONDARY,
+    "hint": COLOR_TEXT_SECONDARY,
+    "flat": COLOR_SURFACE_SUBTLE,
+    "flat_h": COLOR_SURFACE_HOVER,
+    "border": COLOR_BORDER,
+    "border2": COLOR_BORDER,
+}
+
+_EMBEDDED_PANEL_STYLE = f"""
+QDialog, QWidget#root {{
+    background: transparent;
+}}
+QTabWidget::pane {{
+    border: 0;
+    background: transparent;
+}}
+QScrollArea {{
+    border: none;
+    background: transparent;
+}}
+QScrollArea > QWidget > QWidget {{
+    background: transparent;
+}}
+QFrame#collSection {{
+    background: {COLOR_SURFACE};
+    border: 1px solid {COLOR_BORDER};
+    border-radius: 10px;
+}}
+QPushButton#collHeader {{
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 11px 14px;
+    text-align: left;
+    font: bold 10pt 'Microsoft YaHei';
+    color: {COLOR_TEXT};
+}}
+QPushButton#collHeader:hover {{
+    background: {COLOR_SURFACE_HOVER};
+    color: {COLOR_TEXT};
+}}
+QWidget#collBody {{
+    background: transparent;
+}}
+QLabel#collRowLabel {{
+    color: {COLOR_TEXT};
+}}
+QLabel#collHint {{
+    color: {COLOR_TEXT_SECONDARY};
+}}
+QFrame#pluginCard, QFrame#linkCard {{
+    background: {COLOR_SURFACE_SUBTLE};
+    border: 1px solid {COLOR_BORDER};
+    border-radius: 12px;
+}}
+"""
 
 FPS_ITEMS = [("smooth", "流畅（最生动，耗电略高）"),
              ("balanced", "均衡（推荐）"),
@@ -377,13 +462,6 @@ class CollapsibleSection(QFrame):
         return lab
 
 
-class _SpinNoWheel(QSpinBox):
-    """忽略鼠标滚轮的 QSpinBox：避免在滚动区里滚页面时被误 increment 数值。"""
-
-    def wheelEvent(self, e):
-        e.ignore()   # 交给父级滚动区处理，而不是改数字
-
-
 class _PluginTask(QThread):
     """后台跑一个可调用（如从网址下载/安装插件），避免卡住设置界面。"""
     done = Signal(object)   # 成功：传回结果
@@ -414,14 +492,38 @@ class SettingsDialog(QDialog):
     bongo_enabled_changed = Signal(bool)     # Bongo 模式开关
     pet_count_changed = Signal(int)          # 小狗数量（1~15）
     launch_plugin_requested = Signal(str)    # 请求启动某插件（交回本体处理）
+    settings_saved = Signal(object)
     _coexist_warned = False   # 本次运行已弹过共存警告，不再重复打扰
     _count_warned = False     # 本次运行已弹过数量警告，不再重复打扰
 
-    def __init__(self, cfg, assets=None, parent=None, plugins=None, focus_tab=None):
+    def __init__(
+        self,
+        cfg,
+        assets=None,
+        parent=None,
+        plugins=None,
+        focus_tab=None,
+        *,
+        embedded=False,
+        auto_save=False,
+    ):
         super().__init__(parent)
+        self._embedded = bool(embedded)
+        self._auto_save = bool(auto_save)
+        self._header_widget = None
+        self._auto_save_ready = False
+        self._auto_save_suspended = False
+        self._auto_save_timer = QTimer(self)
+        self._auto_save_timer.setSingleShot(True)
+        self._auto_save_timer.setInterval(300)
+        self._auto_save_timer.timeout.connect(self._run_auto_save)
+        if self._embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+            self.setModal(False)
         self.setObjectName("root")
         self.setWindowTitle("桌面宠物设置")
-        apply_theme(self, cfg)
+        if not self._embedded:
+            apply_theme(self, cfg)
         # 不再设固定最小宽度：宽度跟随内容自然尺寸（原 500px 下限会在
         # 内容右侧留出空隙）；标签栏放不下时由 _build 末尾的动态逻辑兜底。
         self.cfg = cfg
@@ -439,9 +541,12 @@ class SettingsDialog(QDialog):
         self._orig_snapshot = {}
         self._persona_edits = {}   # 各形象在设置面板里编辑中的 AI 人设缓存
         self._build()
+        if self._embedded:
+            self._apply_embedded_style()
         # 角色下拉框按 pets/ 目录动态重建（内置 + 自定义）
         self._rebuild_char_combo(cfg.get("character", "xiaobai"))
         self._load()
+        self._install_auto_save()
         self._refit_soon()
         self._refresh_sound_status()
         self._refresh_cursor_gif_status()
@@ -450,34 +555,159 @@ class SettingsDialog(QDialog):
         self._last_about_click = 0.0
         self._milestone_emitted = False
 
+    def _panel_palette(self):
+        if self._embedded:
+            return dict(_EMBEDDED_PANEL_PALETTE)
+        return _color_family(
+            self.cfg.get("theme_color", cfgmod.DEFAULT_THEME_COLOR),
+            dark=bool(self.cfg.get("dark_mode", False)),
+        )
+
+    def _panel_hint_color(self):
+        return self._panel_palette()["hint"]
+
+    def _apply_embedded_style(self):
+        self.setStyleSheet(_EMBEDDED_PANEL_STYLE)
+        for switch in self.findChildren(ToggleSwitch):
+            switch.set_accent_color(COLOR_PRIMARY)
+
+    def _apply_toggle_accents(self, theme_color=None):
+        if self._embedded:
+            accent = COLOR_PRIMARY
+        else:
+            source = theme_color or self.cfg.get(
+                "theme_color", cfgmod.DEFAULT_THEME_COLOR)
+            accent = _color_family(
+                source,
+                dark=bool(self.cfg.get("dark_mode", False)),
+            )["main"]
+        for switch in self.findChildren(ToggleSwitch):
+            switch.set_accent_color(accent)
+
+    def _install_auto_save(self):
+        if not self._auto_save:
+            return
+        for widget in self.findChildren(QWidget):
+            if isinstance(widget, QCheckBox):
+                widget.toggled.connect(self._schedule_auto_save)
+            elif isinstance(widget, QComboBox):
+                widget.currentIndexChanged.connect(self._schedule_auto_save)
+            elif isinstance(widget, (QSlider, QSpinBox)):
+                widget.valueChanged.connect(self._schedule_auto_save)
+            elif isinstance(widget, QLineEdit):
+                widget.textChanged.connect(self._schedule_auto_save)
+            elif isinstance(widget, QKeySequenceEdit):
+                widget.keySequenceChanged.connect(self._schedule_auto_save)
+            elif isinstance(widget, (QPlainTextEdit, QTextEdit)):
+                widget.textChanged.connect(self._schedule_auto_save)
+        self._auto_save_ready = True
+
+    def _schedule_auto_save(self, *_args):
+        if (
+            not self._auto_save_ready
+            or not self._auto_save
+            or self._auto_save_suspended
+        ):
+            return
+        self._auto_save_timer.start()
+
+    def _run_auto_save(self):
+        if not self._auto_save or self._auto_save_suspended:
+            return
+        self._persist_values()
+
+    def flush_auto_save(self):
+        if self._auto_save_timer.isActive():
+            self._auto_save_timer.stop()
+            self._run_auto_save()
+
+    def section_specs(self):
+        sections = [
+            ("appearance", "形象与外观"),
+            ("interaction", "交互与移动"),
+            ("sense", "感知与陪伴"),
+            ("ai", "AI 对话"),
+            ("link_fx", "联动视效"),
+            ("plugins", "插件"),
+        ]
+        if not self._embedded:
+            sections.append(("about", "关于"))
+        return sections
+
+    def _section_widgets(self):
+        return {
+            "appearance": self.tabs.widget(0),
+            "interaction": self.tabs.widget(1),
+            "sense": self.tabs.widget(2),
+            "ai": self.tabs.widget(3),
+            "link_fx": self.tabs.widget(self._link_tab_idx),
+            "plugins": self.plugin_tab,
+            "about": self.about_tab,
+        }
+
+    def select_section(self, key):
+        aliases = {
+            "pet": "appearance",
+            "pet_appearance": "appearance",
+            "pet_interaction": "interaction",
+            "pet_sense": "sense",
+            "pet_ai": "ai",
+            "pet_link_fx": "link_fx",
+            "pet_plugins": "plugins",
+            "pet_about": "about",
+            "plugin": "plugins",
+        }
+        name = aliases.get(str(key or ""), str(key or ""))
+        if self._embedded and name == "about":
+            return False
+        widget = self._section_widgets().get(name)
+        if widget is None:
+            return False
+        if widget is self.plugin_tab:
+            self._refresh_plugin_list()
+        self.tabs.setCurrentWidget(widget)
+        return True
+
+    def current_section_key(self):
+        current = self.tabs.currentWidget()
+        for key, widget in self._section_widgets().items():
+            if widget is current:
+                return key
+        return "appearance"
+
     def _build(self):
         root = QVBoxLayout(self)
 
-        # 顶部：左边标题，右上角深色模式切换（太阳/月亮）
-        header = QHBoxLayout()
-        title_lbl = QLabel("<b style='color:#d6497a;'>桌面宠物</b> 设置")
-        title_lbl.setStyleSheet("font:bold 11pt 'Microsoft YaHei'; border:none;")
-        self.dark_btn = QPushButton()
-        self.dark_btn.setObjectName("flat")
-        # 全局 QPushButton 的 padding(7px 16px) 会把 30x30 按钮内容区挤没，
-        # 导致 🌙/☀️ 不显示；局部样式清零 padding 并改用 emoji 字体。
-        self.dark_btn.setStyleSheet(
-            "QPushButton#flat { padding:0px; border-radius:15px;\n"
-            "    font:13pt 'Segoe UI Emoji'; }", )
-        self.dark_btn.setFixedSize(30, 30)
-        self.dark_btn.setToolTip("切换软件深色模式")
-        self.dark_btn.clicked.connect(self._toggle_dark)
-        self._update_dark_btn()
-        header.addWidget(title_lbl)
-        header.addStretch(1)
-        header.addWidget(self.dark_btn)
-        root.addLayout(header)
+        if not self._embedded:
+            # 顶部：左边标题，右上角深色模式切换（太阳/月亮）
+            header_widget = QWidget()
+            header = QHBoxLayout(header_widget)
+            header.setContentsMargins(0, 0, 0, 0)
+            title_lbl = QLabel("<b style='color:#d6497a;'>桌面宠物</b> 设置")
+            title_lbl.setStyleSheet("font:bold 11pt 'Microsoft YaHei'; border:none;")
+            self.dark_btn = QPushButton()
+            self.dark_btn.setObjectName("flat")
+            # 全局 QPushButton 的 padding(7px 16px) 会把 30x30 按钮内容区挤没，
+            # 导致 🌙/☀️ 不显示；局部样式清零 padding 并改用 emoji 字体。
+            self.dark_btn.setStyleSheet(
+                "QPushButton#flat { padding:0px; border-radius:15px;\n"
+                "    font:13pt 'Segoe UI Emoji'; }", )
+            self.dark_btn.setFixedSize(30, 30)
+            self.dark_btn.setToolTip("切换软件深色模式")
+            self.dark_btn.clicked.connect(self._toggle_dark)
+            self._update_dark_btn()
+            header.addWidget(title_lbl)
+            header.addStretch(1)
+            header.addWidget(self.dark_btn)
+            self._header_widget = header_widget
+            root.addWidget(header_widget)
 
         tabs = QTabWidget()
         self.tabs = tabs
         self._hidden_tab_idx = set()   # 不在顶部标签栏占位的页签（关于/插件）
         # 标签摊开填满整行：窗口宽度由内容决定时，标签右侧不会留白
         tabs.tabBar().setExpanding(True)
+        tabs.tabBar().setVisible(not self._embedded)
         root.addWidget(tabs, 1)
 
         # ---------- Tab1 形象与外观 ----------
@@ -501,7 +731,7 @@ class SettingsDialog(QDialog):
         chr_ly.addWidget(self.btn_add_char)
         chr_ly.addWidget(self.btn_del_char)
         self.char_status = QLabel("")
-        self.char_status.setStyleSheet("color:%s; font-size:8pt;" % hint_color(self.cfg))
+        self.char_status.setStyleSheet("color:%s; font-size:8pt;" % self._panel_hint_color())
         self.char_status.setWordWrap(True)
         self.char.currentIndexChanged.connect(
             lambda _i: self._refresh_char_status())
@@ -520,7 +750,7 @@ class SettingsDialog(QDialog):
         up_ly.addWidget(self.btn_upload)
         # 自定义叫声：sounds/bark.wav 优先于内置合成叫声
         self.snd_status = QLabel("")
-        self.snd_status.setStyleSheet("color:%s; font-size:8pt;" % hint_color(self.cfg))
+        self.snd_status.setStyleSheet("color:%s; font-size:8pt;" % self._panel_hint_color())
         self.btn_snd_pick = QPushButton("选择音频…")
         self.btn_snd_pick.setObjectName("flat")
         self.btn_snd_pick.clicked.connect(self._pick_sound)
@@ -584,8 +814,8 @@ class SettingsDialog(QDialog):
         mode_tip = QLabel("桌宠模式与 Bongo 模式可同时开启（会加大 CPU 和内存占用）。"
                           "小狗数量：第 1 只为主小狗，其余为陪玩小狗。")
         mode_tip.setWordWrap(True)
-        mode_tip.setStyleSheet("color:%s; font-size:8pt;" % hint_color(self.cfg))
-        self.pet_count = _SpinNoWheel()
+        mode_tip.setStyleSheet("color:%s; font-size:8pt;" % self._panel_hint_color())
+        self.pet_count = QSpinBox()
         self.pet_count.setRange(1, 15)
         # 宽度需容纳「两位数字(10~15) + 右侧上下箭头」，写死 56 会把两位数挤成一位；
         # 以控件自身 sizeHint 兜底，避免不同字体/主题/DPI 下再次裁切。
@@ -663,7 +893,7 @@ class SettingsDialog(QDialog):
         s1d.add_field(self.hourly)
         v1.addWidget(s1d)
 
-        # 主题色 / 外观微调并入本页（顶部标签合并，减少页签数量）
+        # 圆角与透明度等外观微调并入本页（顶部标签合并，减少页签数量）
         self._build_theme_sections(v1)
 
         reset_btn = QPushButton("恢复默认设置")
@@ -682,27 +912,27 @@ class SettingsDialog(QDialog):
         self.mouse_on = QCheckBox("开启鼠标交互（摸头/抱起/手势/跟随）")
         self.mouse_through_tip = QLabel("关闭后为「鼠标穿透」")
         self.mouse_through_tip.setWordWrap(True)
-        self.mouse_through_tip.setStyleSheet("color:%s; font-size:8pt;" % hint_color(self.cfg))
+        self.mouse_through_tip.setStyleSheet("color:%s; font-size:8pt;" % self._panel_hint_color())
         self.click_squash = QCheckBox("开启点击 Q 弹动画（单击压扁回弹 / 双击弹跳）")
         click_squash_tip = QLabel("单击原地 Q 弹，双击向上弹跳落地回弹；关闭后仅保留对话。")
         click_squash_tip.setWordWrap(True)
-        click_squash_tip.setStyleSheet("color:%s; font-size:8pt;" % hint_color(self.cfg))
+        click_squash_tip.setStyleSheet("color:%s; font-size:8pt;" % self._panel_hint_color())
         self.follow = QComboBox()
         for val, label in FOLLOW_ITEMS:
             self.follow.addItem(label, val)
         tip2 = QLabel("左键轻点＝摸头　长按拖拽＝抱起　右键＝挠下巴　双击＝呼唤\n"
                       "按住拖一个小圆圈＝转圈撒娇　快速甩动＝小狗追\n"
                       "滚轮中键点击＝和它说话")
-        tip2.setStyleSheet("color:%s;" % hint_color(self.cfg))
+        tip2.setStyleSheet("color:%s;" % self._panel_hint_color())
         self.cursor_follow = QCheckBox(
             "鼠标指针皮肤（可自定义鼠标皮肤）")
         cursor_tip = QLabel("开启后会和光标一起移动，不影响点击操作。")
         cursor_tip.setWordWrap(True)
-        cursor_tip.setStyleSheet("color:%s; font-size:8pt;" % hint_color(self.cfg))
+        cursor_tip.setStyleSheet("color:%s; font-size:8pt;" % self._panel_hint_color())
 
         # 鼠标跟随宠自定义表情
         self.cursor_gif_status = QLabel("")
-        self.cursor_gif_status.setStyleSheet("color:%s; font-size:8pt;" % hint_color(self.cfg))
+        self.cursor_gif_status.setStyleSheet("color:%s; font-size:8pt;" % self._panel_hint_color())
         self.cursor_gif_status.setWordWrap(True)
         
         cursor_gif_row = QWidget()
@@ -854,10 +1084,10 @@ class SettingsDialog(QDialog):
             "留空则使用该形象的内置默认人设。")
         self.ai_persona_hint = QLabel("")
         self.ai_persona_hint.setWordWrap(True)
-        self.ai_persona_hint.setStyleSheet("color:%s; font-size:8pt;" % hint_color(self.cfg))
+        self.ai_persona_hint.setStyleSheet("color:%s; font-size:8pt;" % self._panel_hint_color())
         privacy = QLabel("隐私：请求从你的电脑直接发送到你填写的服务商，不经过任何中间服务器，\n"
                          "程序不保存聊天记录。Key 仅保存在本机 config.json。")
-        privacy.setStyleSheet("color:%s;" % hint_color(self.cfg))
+        privacy.setStyleSheet("color:%s;" % self._panel_hint_color())
         s4a = CollapsibleSection("接入与开关", "🤖", expanded=True)
         s4a.add_field(self.ai_on)
         s4a.add_row("服务商：", self.provider)
@@ -888,7 +1118,9 @@ class SettingsDialog(QDialog):
         self._build_link_tab(tabs)
 
         # ---------- 底部：关于 / 插件（左下） + 取消/保存（右下） ----------
-        bottom_row = QHBoxLayout()
+        footer = QWidget()
+        bottom_row = QHBoxLayout(footer)
+        bottom_row.setContentsMargins(0, 0, 0, 0)
         btn_about = QPushButton("关于")
         btn_about.setObjectName("flat")
         btn_about.clicked.connect(self._show_about)
@@ -910,7 +1142,9 @@ class SettingsDialog(QDialog):
         btn_box.addWidget(ok)
         bottom_row.addLayout(btn_box)
 
-        root.addLayout(bottom_row)
+        self._footer = footer
+        footer.setVisible(not self._embedded)
+        root.addWidget(footer)
 
         # 顶部标签一排放得下且不放大窗口：窗口保持自然自适应尺寸，
         # 仅当标签栏比内容更宽时，把最小宽度收到"刚好放下标签"——
@@ -940,6 +1174,8 @@ class SettingsDialog(QDialog):
     def _fit_width_to_tabs(self):
         """固定窗口宽/高：宽度按最宽页内容（横向不出滑动条），高度固定，
         内容超高时竖向滚动；并钳制到不超过可用屏幕。"""
+        if self._embedded:
+            return
         bar = self.tabs.tabBar()
         hidden = getattr(self, "_hidden_tab_idx", set())
         tab_w = sum(bar.tabSizeHint(i).width() for i in range(bar.count())
@@ -976,6 +1212,8 @@ class SettingsDialog(QDialog):
 
     def _refit_soon(self):
         # 延迟到事件循环末尾重算，确保布局已根据展开/收起完成重新排列
+        if self._embedded:
+            return
         if not getattr(self, "_refit_pending", False):
             self._refit_pending = True
             QTimer.singleShot(60, self._do_refit)
@@ -988,9 +1226,10 @@ class SettingsDialog(QDialog):
         c = QColor(self._bubble_color)
         if not c.isValid():
             c = QColor("#222222")
+        border = self._panel_palette()["border2"] if self._embedded else "#eea2bd"
         self.bubble_swatch.setStyleSheet(
-            "background:%s; border:1px solid #eea2bd; border-radius:3px;"
-            % c.name())
+            "background:%s; border:1px solid %s; border-radius:3px;"
+            % (c.name(), border))
         self.bubble_swatch.setToolTip("当前：%s" % c.name())
 
     def _pick_bubble_color(self):
@@ -1001,86 +1240,51 @@ class SettingsDialog(QDialog):
             self._update_swatch()
 
     def _build_theme_sections(self, v):
-        """主题与外观（主题色 + 圆角 + 透明度）合并为一个分组，加入给定布局。"""
-        sec = CollapsibleSection("主题与外观", "🎨", expanded=True)
-        self._theme_color = "#ff96bb"
-        self.theme_swatch = QLabel()
-        self.theme_swatch.setFixedSize(60, 24)
-        theme_btn = QPushButton("更改主题色…")
-        theme_btn.setObjectName("flat")
-        theme_btn.clicked.connect(self._pick_theme_color)
-        swatch_row = QWidget()
-        sr = QHBoxLayout(swatch_row)
-        sr.setContentsMargins(0, 0, 0, 0)
-        sr.addWidget(self.theme_swatch)
-        sr.addWidget(theme_btn)
-        sr.addStretch(1)
-        sec.add_row("主题颜色：", swatch_row)
-        preset_row = QWidget()
-        pr = QHBoxLayout(preset_row)
-        pr.setContentsMargins(0, 0, 0, 0)
-        pr.setSpacing(6)
-        for c, name in (("#ff96bb", "淡粉"), ("#7bc4ff", "天蓝"),
-                        ("#9be89b", "嫩绿"), ("#ffd97b", "暖黄"),
-                        ("#c89bff", "薰衣草"), ("#ff8b8b", "珊瑚红")):
-            b = QPushButton(name)
-            b.setObjectName("flat")
-            b.clicked.connect(lambda _=None, cc=c: self._set_theme_color(cc))
-            pr.addWidget(b)
-        pr.addStretch(1)
-        sec.add_row("快捷预设：", preset_row)
+        """外观（圆角 + 透明度）合并为一个分组，加入给定布局。"""
+        sec = CollapsibleSection("外观", "🎨", expanded=True)
+        self._theme_color = cfgmod.DEFAULT_THEME_COLOR
+
+        def slider_row(slider, label):
+            slider.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            label.setMinimumWidth(52)
+            label.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row = QWidget()
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(8)
+            layout.addWidget(slider, 1)
+            layout.addWidget(label, 0)
+            return row
 
         self.theme_radius = QSlider(Qt.Orientation.Horizontal)
         self.theme_radius.setRange(0, 20)
         self.theme_radius_label = QLabel()
         self.theme_radius.valueChanged.connect(
             lambda v: self.theme_radius_label.setText(f"{v}px"))
-        r_row = QWidget(); rl = QHBoxLayout(r_row)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.addWidget(self.theme_radius); rl.addWidget(self.theme_radius_label)
-        sec.add_row("控件圆角：", r_row)
+        sec.add_row(
+            "控件圆角：", slider_row(self.theme_radius, self.theme_radius_label))
 
         self.panel_opacity = QSlider(Qt.Orientation.Horizontal)
         self.panel_opacity.setRange(50, 100)
         self.panel_opacity_label = QLabel()
         self.panel_opacity.valueChanged.connect(
             lambda v: self.panel_opacity_label.setText(f"{v/100:.0%}"))
-        p_row = QWidget(); pl = QHBoxLayout(p_row)
-        pl.setContentsMargins(0, 0, 0, 0)
-        pl.addWidget(self.panel_opacity); pl.addWidget(self.panel_opacity_label)
-        sec.add_row("面板透明度：", p_row)
+        sec.add_row(
+            "面板透明度：",
+            slider_row(self.panel_opacity, self.panel_opacity_label))
 
         self.pet_opacity = QSlider(Qt.Orientation.Horizontal)
         self.pet_opacity.setRange(30, 100)
         self.pet_opacity_label = QLabel()
         self.pet_opacity.valueChanged.connect(
             lambda v: self.pet_opacity_label.setText(f"{v/100:.0%}"))
-        e_row = QWidget(); el = QHBoxLayout(e_row)
-        el.setContentsMargins(0, 0, 0, 0)
-        el.addWidget(self.pet_opacity); el.addWidget(self.pet_opacity_label)
-        sec.add_row("宠物透明度：", e_row)
-        sec.add_hint("主题色影响所有面板/菜单/按钮配色；透明度可让宠物和面板半透明~")
+        sec.add_row(
+            "宠物透明度：",
+            slider_row(self.pet_opacity, self.pet_opacity_label))
+        sec.add_hint("透明度可让宠物和面板半透明~")
         v.addWidget(sec)
-
-    def _update_theme_swatch(self):
-        c = QColor(self._theme_color)
-        if not c.isValid():
-            c = QColor("#ff96bb")
-        self.theme_swatch.setStyleSheet(
-            "background:%s; border:1px solid #ccc; border-radius:4px;" % c.name())
-
-    def _pick_theme_color(self):
-        c = QColorDialog.getColor(QColor(self._theme_color), self, "选择主题色")
-        if c.isValid():
-            self._set_theme_color(c.name())
-
-    def _set_theme_color(self, color):
-        self._theme_color = color
-        self._update_theme_swatch()
-        # 实时预览
-        apply_theme(self, {**self.cfg, "theme_color": color,
-                           "theme_radius": self.theme_radius.value(),
-                           "panel_opacity": self.panel_opacity.value() / 100.0})
 
     def _build_about_tab(self, tabs):
         scroll = QScrollArea()
@@ -1139,8 +1343,7 @@ class SettingsDialog(QDialog):
 
     # ---------------- 插件 / 小游戏页 ----------------
     def _build_plugin_tab(self, tabs):
-        pal = _color_family(self.cfg.get("theme_color", "#ff96bb"),
-                            dark=bool(self.cfg.get("dark_mode", False)))
+        pal = self._panel_palette()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         host = QWidget()
@@ -1222,8 +1425,7 @@ class SettingsDialog(QDialog):
                 w.deleteLater()
 
     def _make_plugin_card(self, ent):
-        pal = _color_family(self.cfg.get("theme_color", "#ff96bb"),
-                            dark=bool(self.cfg.get("dark_mode", False)))
+        pal = self._panel_palette()
         card = QFrame()
         card.setObjectName("pluginCard")
         card.setStyleSheet(
@@ -1419,7 +1621,8 @@ class SettingsDialog(QDialog):
     def _plugin_open(self, pid):
         # 关闭设置（解除模态）后由本体启动插件窗口
         self.launch_plugin_requested.emit(pid)
-        self.accept()
+        if not self._embedded:
+            self.accept()
 
     # ---------------- 在线仓库 / 发布 ----------------
     def _plugin_refresh_remote(self):
@@ -1447,7 +1650,7 @@ class SettingsDialog(QDialog):
         task.start()
 
     def _open_plugins_dir(self):
-        from . import pluginapi
+        from anhutoolbox.desktop_pet import pluginapi
         d = pluginapi.plugins_root()
         try:
             os.makedirs(d, exist_ok=True)
@@ -1493,7 +1696,7 @@ class SettingsDialog(QDialog):
     def _plugin_publish(self):
         """发布助手：选插件 → 打 zip → 给出上传步骤 + index.json 片段。"""
         import json
-        from . import pluginapi
+        from anhutoolbox.desktop_pet import pluginapi
         installed = self.plugins.installed() if getattr(self, "plugins", None) else []
         opts = [("已安装：%s（%s）" % (i.name, i.id), i.path) for i in installed]
         opts.append(("选择本地插件文件夹…", ""))
@@ -1553,7 +1756,8 @@ class SettingsDialog(QDialog):
         }, ensure_ascii=False, indent=2)
         dlg = QDialog(self)
         dlg.setWindowTitle("打包完成 · 提交到插件仓库")
-        apply_theme(dlg, self.cfg)
+        if not self._embedded:
+            apply_theme(dlg, self.cfg)
         dv = QVBoxLayout(dlg)
         if cfgmod.PLUGIN_REPO_URL:
             detail = (
@@ -1596,8 +1800,7 @@ class SettingsDialog(QDialog):
         在没装壁纸软件时既不突兀、也不抢眼。已联动：卡片隐藏，正常显示特效开关。
         与 LinkMonitor 同一机制（1s 轮询互斥体），面板开着时也会实时切换。
         """
-        pal = _color_family(self.cfg.get("theme_color", "#ff96bb"),
-                            dark=bool(self.cfg.get("dark_mode", False)))
+        pal = self._panel_palette()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         host = QWidget()
@@ -1654,7 +1857,7 @@ class SettingsDialog(QDialog):
             "只开桌宠时特效不渲染。")
         self._link_intro.setWordWrap(True)
         self._link_intro.setStyleSheet(
-            "color:%s; font-size:8pt;" % hint_color(self.cfg))
+            "color:%s; font-size:8pt;" % self._panel_hint_color())
         lb.addWidget(self._link_intro)
         self._fx_group = self._build_fx_group()
         lb.addWidget(self._fx_group)
@@ -1754,7 +1957,7 @@ class SettingsDialog(QDialog):
                      "被打开的窗口遮挡时自动不可见。花瓣 / 落叶 / 萤火虫 / 蝴蝶较耗资源，"
                      "建议按需开启。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:%s; font-size:8pt;" % hint_color(self.cfg))
+        tip.setStyleSheet("color:%s; font-size:8pt;" % self._panel_hint_color())
         grid.addWidget(tip, 6, 0, 1, 3)
 
         self.fx_on.toggled.connect(self._toggle_fx_children)
@@ -1811,9 +2014,16 @@ class SettingsDialog(QDialog):
     def _toggle_dark(self):
         """点一下切换软件深色模式，立即应用到整个设置窗口并广播。"""
         self.cfg["dark_mode"] = not bool(self.cfg.get("dark_mode", False))
-        apply_theme(self, self.cfg)
+        if not self._embedded:
+            apply_theme(self, {
+                **self.cfg,
+                "theme_color": self._theme_color,
+            })
+            self._apply_toggle_accents(self._theme_color)
         self._update_dark_btn()
         self.dark_mode_changed.emit(bool(self.cfg["dark_mode"]))
+        if self._auto_save:
+            self._persist_values()
 
     def _set_combo(self, combo, value):
         for i in range(combo.count()):
@@ -2252,8 +2462,8 @@ class SettingsDialog(QDialog):
         self.prank_mouse.setChecked(bool(c.get("prank_mouse", False)))
 
         # 外观主题
-        self._theme_color = c.get("theme_color", "#ff96bb")
-        self._update_theme_swatch()
+        self._theme_color = c.get("theme_color", cfgmod.DEFAULT_THEME_COLOR)
+        self._apply_toggle_accents(self._theme_color)
         self.theme_radius.setValue(int(c.get("theme_radius", 8)))
         self.panel_opacity.setValue(int(c.get("panel_opacity", 1.0) * 100))
         self.pet_opacity.setValue(int(c.get("pet_opacity", 1.0) * 100))
@@ -2274,16 +2484,23 @@ class SettingsDialog(QDialog):
             if k in ("pos", "mood", "energy"):
                 continue
             self.cfg[k] = v
-        self._load()
+        self._auto_save_suspended = True
+        try:
+            self._load()
+        finally:
+            self._auto_save_suspended = False
         # 触发实时预览回到默认大小/形象
         self.preview_size_changed.emit(int(self.cfg.get("size", 100)))
         self.preview_character_changed.emit(
             self.cfg.get("character", "xiaobai"))
         self.preview_cursor_size_changed.emit(int(self.cfg.get("cursor_size", 75)))
         # 深色模式重置为默认后，刷新本窗口主题 + 按钮 + 广播
-        apply_theme(self, self.cfg)
+        if not self._embedded:
+            apply_theme(self, self.cfg)
         self._update_dark_btn()
         self.dark_mode_changed.emit(bool(self.cfg.get("dark_mode", False)))
+        if self._auto_save:
+            self._persist_values()
 
     def _reject_restore(self):
         # 取消时：如果用户在预览期间改了 size/character，把 cfg 恢复到打开对话框前的快照
@@ -2292,6 +2509,10 @@ class SettingsDialog(QDialog):
         self.reject()
 
     def _save_and_accept(self):
+        self._persist_values()
+        self.accept()
+
+    def _persist_values(self):
         c = self.cfg
         c["character"] = self.char.currentData() or "xiaobai"
         c.pop("pet_kind", None)
@@ -2358,12 +2579,19 @@ class SettingsDialog(QDialog):
         c["prank_enabled"] = self.prank_on.isChecked()
         c["prank_mouse"] = self.prank_mouse.isChecked()
         c["theme_color"] = self._theme_color
+        c["theme_color_schema"] = cfgmod.DEFAULT_CONFIG.get(
+            "theme_color_schema", 2)
         c["theme_radius"] = int(self.theme_radius.value())
         c["panel_opacity"] = round(self.panel_opacity.value() / 100.0, 2)
         c["pet_opacity"] = round(self.pet_opacity.value() / 100.0, 2)
         # 立即保存配置到文件，避免用户关闭程序后丢失设置
         cfgmod.save_config(c)
-        self.accept()
+        self._orig_snapshot = {
+            "size": c.get("size", 100),
+            "character": c.get("character", "xiaobai"),
+            "cursor_size": c.get("cursor_size", 75),
+        }
+        self.settings_saved.emit(c)
 
 
 STATE_TEXT = {
@@ -2651,7 +2879,10 @@ class MilestoneDialog(QDialog):
 
         # 主题配色（浅/深色自适应），成就徽章与收藏册共用
         _dark = bool(self.cfg.get("dark_mode", False))
-        _c = _color_family(self.cfg.get("theme_color", "#ff96bb"), dark=_dark)
+        _c = _color_family(
+            self.cfg.get("theme_color", cfgmod.DEFAULT_THEME_COLOR),
+            dark=_dark,
+        )
         self._pal = {
             "accent":      _c["dark"] if not _dark else _c["hover"],
             "pill_text":   "#ffffff" if not _dark else _c["darker"],

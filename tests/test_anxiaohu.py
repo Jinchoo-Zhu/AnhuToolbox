@@ -73,13 +73,13 @@ from anhutoolbox.anxiaohu.page import (
     model_display_name,
 )
 from anhutoolbox.anxiaohu.store import AIChatStore
-from anhutoolbox.ai_profiles import (
+from anhutoolbox.app.ai_profiles import (
     activate_profile, active_profile, new_profile, normalize_profiles,
 )
 from anhutoolbox.desktop_pet import config as pet_config
-from anhutoolbox.main_window import MainWindow
-from anhutoolbox.sidebar import Sidebar
-from anhutoolbox.styles import GLOBAL_STYLE
+from anhutoolbox.app.main_window import MainWindow
+from anhutoolbox.app.sidebar import Sidebar
+from anhutoolbox.ui.styles import GLOBAL_STYLE
 
 
 APP = QApplication.instance() or QApplication([])
@@ -1993,14 +1993,14 @@ class BrowserRuntimeTests(unittest.TestCase):
             thread.join(timeout=2)
 
     def test_reveal_path_selects_the_exact_windows_file(self):
-        from anhutoolbox.path_actions import reveal_path
+        from anhutoolbox.core.path_actions import reveal_path
 
         with tempfile.TemporaryDirectory() as temp:
             target = os.path.join(temp, "下载 文件.zip")
             Path(target).write_bytes(b"data")
             with mock.patch(
-                    "anhutoolbox.path_actions.os.name", "nt"), mock.patch(
-                    "anhutoolbox.path_actions.QProcess.startDetached",
+                    "anhutoolbox.core.path_actions.os.name", "nt"), mock.patch(
+                    "anhutoolbox.core.path_actions.QProcess.startDetached",
                     return_value=(True, 1234),
                 ) as started:
                 self.assertTrue(reveal_path(target))
@@ -2010,14 +2010,14 @@ class BrowserRuntimeTests(unittest.TestCase):
             )
 
     def test_reveal_path_selects_the_exact_windows_folder(self):
-        from anhutoolbox.path_actions import reveal_path
+        from anhutoolbox.core.path_actions import reveal_path
 
         with tempfile.TemporaryDirectory() as temp:
             target = os.path.join(temp, "附件 文件夹")
             os.makedirs(target)
             with mock.patch(
-                    "anhutoolbox.path_actions.os.name", "nt"), mock.patch(
-                    "anhutoolbox.path_actions.QProcess.startDetached",
+                    "anhutoolbox.core.path_actions.os.name", "nt"), mock.patch(
+                    "anhutoolbox.core.path_actions.QProcess.startDetached",
                     return_value=(True, 1234),
                 ) as started:
                 self.assertTrue(reveal_path(target))
@@ -2582,7 +2582,7 @@ class AttachmentTests(unittest.TestCase):
 
 class LibraryToolInputTests(unittest.TestCase):
     def test_base_tool_fills_value_and_returns_conversion(self):
-        from anhutoolbox.tools import BaseTool
+        from anhutoolbox.toolbox.pages import BaseTool
 
         tool = BaseTool()
         try:
@@ -6675,7 +6675,7 @@ class AIChatPageTests(unittest.TestCase):
     def test_main_tab_is_last_and_keeps_global_sidebar_stable(self):
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -6737,7 +6737,7 @@ class AIChatPageTests(unittest.TestCase):
     def test_communication_projects_do_not_change_ai_projects(self):
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -8502,7 +8502,7 @@ class AIProfileTests(unittest.TestCase):
                 APP.processEvents()
 
     def test_running_pet_receives_profile_list_when_settings_change(self):
-        from anhutoolbox.desktop_pet_controller import (
+        from anhutoolbox.desktop_pet.controller import (
             DesktopPetController,
         )
 
@@ -8540,7 +8540,7 @@ class AIActionIntegrationTests(unittest.TestCase):
         probe.close()
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -8665,7 +8665,7 @@ class AIActionIntegrationTests(unittest.TestCase):
                     "path": "综合工具/demo.exe",
                 }]
                 with mock.patch(
-                        "anhutoolbox.main_window.toolbox.launch_tool",
+                        "anhutoolbox.app.main_window.toolbox.launch_tool",
                         return_value=True) as launch:
                     window._on_ai_action_requested(
                         "open_toolbox_tool", {
@@ -8674,7 +8674,7 @@ class AIActionIntegrationTests(unittest.TestCase):
                 launch.assert_called_once()
 
                 with mock.patch(
-                        "anhutoolbox.main_window.toolbox.launch_tool",
+                        "anhutoolbox.app.main_window.toolbox.launch_tool",
                         return_value=True) as launch:
                     window._on_ai_action_requested(
                         "open_toolbox_tool", {
@@ -8687,7 +8687,7 @@ class AIActionIntegrationTests(unittest.TestCase):
                     "path": "综合工具/demo2.exe",
                 })
                 with mock.patch(
-                        "anhutoolbox.main_window.toolbox.launch_tool"
+                        "anhutoolbox.app.main_window.toolbox.launch_tool"
                 ) as launch, mock.patch.object(
                     window._ai_chat, "handle_action_result") as result:
                     window._on_ai_action_requested(

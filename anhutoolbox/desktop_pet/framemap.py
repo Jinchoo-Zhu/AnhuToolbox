@@ -14,8 +14,8 @@
 import json
 import os
 
-from . import config as cfgmod
-from . import winapi
+from anhutoolbox.desktop_pet import config as cfgmod
+from anhutoolbox.desktop_pet import winapi
 
 DIR = os.path.join(cfgmod.APP_DIR, "pets", "bongo")
 MAP_PATH = os.path.join(DIR, "bongo_frames.json")

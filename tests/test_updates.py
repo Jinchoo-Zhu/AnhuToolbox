@@ -18,20 +18,20 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
-from anhutoolbox.about_dialog import AboutDialog
-from anhutoolbox.main_window import (
+from anhutoolbox.ui.about_dialog import AboutDialog
+from anhutoolbox.app.main_window import (
     MainWindow, UPDATE_PENDING_RECHECK_INTERVAL_MS,
     UPDATE_RECHECK_INTERVAL_MS,
 )
-from anhutoolbox.update_ui import (
+from anhutoolbox.ui.update_ui import (
     UpdateAvailableDialog, UpdateDownloadDialog,
 )
-from anhutoolbox.updates import (
+from anhutoolbox.app.updates import (
     ReleaseInfo, UpdateCheckWorker, UpdateDownloadWorker,
     is_newer_version, parse_manifest, version_tuple,
 )
-import anhutoolbox.updates as updates
-from anhutoolbox.version import (
+import anhutoolbox.app.updates as updates
+from anhutoolbox.core.version import (
     UPDATE_MANIFEST_URL, UPDATE_MANIFEST_URLS, __version__,
 )
 from create_update_manifest import build_manifest
@@ -107,7 +107,7 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -237,7 +237,7 @@ class UpdateTests(unittest.TestCase):
         context = mock.MagicMock()
         context.__enter__.return_value = response
         with mock.patch(
-                "anhutoolbox.updates.httpx.stream",
+                "anhutoolbox.app.updates.httpx.stream",
                 return_value=context) as stream:
             payload = updates._read_manifest(
                 "https://example.com/latest.json?channel=stable")
@@ -292,7 +292,7 @@ class UpdateTests(unittest.TestCase):
         worker = mock.MagicMock()
         worker.isRunning.return_value = False
         with mock.patch(
-                "anhutoolbox.update_ui.UpdateDownloadWorker",
+                "anhutoolbox.ui.update_ui.UpdateDownloadWorker",
                 return_value=worker):
             dialog = UpdateDownloadDialog(release)
         backgrounded = []
@@ -322,7 +322,7 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -335,9 +335,9 @@ class UpdateTests(unittest.TestCase):
                 Path(installer_path).write_bytes(b"installer")
                 download.download_path = installer_path
                 with mock.patch(
-                        "anhutoolbox.main_window.UpdateAvailableDialog",
+                        "anhutoolbox.app.main_window.UpdateAvailableDialog",
                         return_value=prompt), mock.patch(
-                        "anhutoolbox.main_window.UpdateDownloadDialog",
+                        "anhutoolbox.app.main_window.UpdateDownloadDialog",
                         return_value=download):
                     window._prompt_for_update()
                 self.assertIs(window._update_download_dialog, download)
@@ -351,7 +351,7 @@ class UpdateTests(unittest.TestCase):
                 with mock.patch.object(
                         window, "_install_downloaded_update") as install:
                     with mock.patch(
-                            "anhutoolbox.main_window.ask_yes_no",
+                            "anhutoolbox.app.main_window.ask_yes_no",
                             return_value=True):
                         window._on_update_download_ready(download)
                 install.assert_called_once_with(
@@ -374,7 +374,7 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -385,7 +385,7 @@ class UpdateTests(unittest.TestCase):
                         window, "_start_update_download",
                         side_effect=lambda item: started.append(item)), \
                         mock.patch(
-                            "anhutoolbox.main_window.QTimer.singleShot",
+                            "anhutoolbox.app.main_window.QTimer.singleShot",
                             side_effect=lambda _delay, callback: callback()):
                     window._start_update_from_about(release)
                 about.accept.assert_called_once()
@@ -409,13 +409,13 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
                 window._pending_update = release
                 with mock.patch(
-                        "anhutoolbox.main_window.AboutDialog") as dialog_cls, \
+                        "anhutoolbox.app.main_window.AboutDialog") as dialog_cls, \
                         mock.patch.object(
                             window, "_start_update_check",
                             return_value=True) as start_check:
@@ -451,7 +451,7 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -459,7 +459,7 @@ class UpdateTests(unittest.TestCase):
                 with mock.patch.object(
                         window, "_start_update_check",
                         return_value=True) as start_check, mock.patch(
-                            "anhutoolbox.main_window.UpdateAvailableDialog"
+                            "anhutoolbox.app.main_window.UpdateAvailableDialog"
                         ) as prompt_cls:
                     window._prompt_for_update()
                 start_check.assert_called_once_with(manual=False)
@@ -473,7 +473,7 @@ class UpdateTests(unittest.TestCase):
                 with mock.patch.object(
                         window, "_show_update_prompt") as show_prompt, \
                         mock.patch(
-                            "anhutoolbox.main_window.QTimer.singleShot",
+                            "anhutoolbox.app.main_window.QTimer.singleShot",
                             side_effect=lambda _delay, callback: callback()):
                     window._clear_update_check_worker()
                 show_prompt.assert_called_once_with()
@@ -500,7 +500,7 @@ class UpdateTests(unittest.TestCase):
             installer_path = str(Path(temp) / "update.exe")
             Path(installer_path).write_bytes(b"installer")
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -512,7 +512,7 @@ class UpdateTests(unittest.TestCase):
                 with mock.patch.object(
                         window, "_install_downloaded_update") as install, \
                         mock.patch(
-                            "anhutoolbox.main_window.ask_yes_no",
+                            "anhutoolbox.app.main_window.ask_yes_no",
                             return_value=False):
                     window._on_update_download_ready(download)
                 install.assert_not_called()
@@ -525,7 +525,7 @@ class UpdateTests(unittest.TestCase):
                 with mock.patch.object(
                         window, "_install_downloaded_update") as install, \
                         mock.patch(
-                            "anhutoolbox.main_window.ask_yes_no",
+                            "anhutoolbox.app.main_window.ask_yes_no",
                             return_value=True):
                     window._prompt_for_update()
                 install.assert_called_once_with(release, installer_path)
@@ -633,7 +633,7 @@ class UpdateTests(unittest.TestCase):
         found = []
         worker.available.connect(found.append)
         with mock.patch(
-                "anhutoolbox.updates._read_manifest", return_value=payload):
+                "anhutoolbox.app.updates._read_manifest", return_value=payload):
             worker.run()
         self.assertEqual(found[0].version, "1.0.1")
 
@@ -660,7 +660,7 @@ class UpdateTests(unittest.TestCase):
         found = []
         worker.available.connect(found.append)
         with mock.patch(
-                "anhutoolbox.updates._read_manifest",
+                "anhutoolbox.app.updates._read_manifest",
                 side_effect=read_manifest):
             worker.run()
         self.assertEqual(found[0].version, "1.0.4")
@@ -956,12 +956,12 @@ class UpdateTests(unittest.TestCase):
             installer_path = str(Path(temp) / "setup.exe")
             Path(installer_path).write_bytes(b"installer")
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
                 with mock.patch(
-                        "anhutoolbox.main_window.launch_updater") as launch, \
+                        "anhutoolbox.app.main_window.launch_updater") as launch, \
                         mock.patch.object(
                             window, "_save_current_project"), \
                         mock.patch.object(window, "_save_global"), \
@@ -1053,7 +1053,7 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -1066,7 +1066,7 @@ class UpdateTests(unittest.TestCase):
                 dialog = mock.MagicMock()
                 dialog.decision = "skip"
                 with mock.patch(
-                        "anhutoolbox.main_window.UpdateAvailableDialog",
+                        "anhutoolbox.app.main_window.UpdateAvailableDialog",
                         return_value=dialog):
                     window._btn_update_available.click()
                 settings = json.loads(
@@ -1083,7 +1083,7 @@ class UpdateTests(unittest.TestCase):
     def test_update_runs_after_launch_and_periodically_while_open(self):
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -1110,7 +1110,7 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -1151,7 +1151,7 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -1195,13 +1195,13 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
                 window._pending_update = old_release
                 with mock.patch(
-                        "anhutoolbox.main_window.UpdateAvailableDialog"
+                        "anhutoolbox.app.main_window.UpdateAvailableDialog"
                 ) as prompt_cls, mock.patch.object(
                         window, "_start_update_download") as start_download:
                     dialog = prompt_cls.return_value
@@ -1239,7 +1239,7 @@ class UpdateTests(unittest.TestCase):
             installer_path = Path(temp) / "AnhuToolbox_Setup_9.9.8.exe"
             installer_path.write_bytes(b"installer")
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -1273,7 +1273,7 @@ class UpdateTests(unittest.TestCase):
             installer_path = Path(temp) / "AnhuToolbox_Setup_9.9.9.exe"
             installer_path.write_bytes(b"installer")
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
@@ -1304,12 +1304,12 @@ class UpdateTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:
                 with mock.patch(
-                        "anhutoolbox.main_window.cfg.get",
+                        "anhutoolbox.app.main_window.cfg.get",
                         return_value="9.9.9"):
                     window._on_update_available(release)
                 self.assertTrue(window._btn_update_available.isHidden())
@@ -1330,7 +1330,7 @@ class UpdateTests(unittest.TestCase):
     def test_manual_check_reports_latest_and_failed_states(self):
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch(
-                    "anhutoolbox.hardware.collect_hardware_info",
+                    "anhutoolbox.toolbox.hardware.collect_hardware_info",
                     return_value={}):
                 window = MainWindow(temp)
             try:

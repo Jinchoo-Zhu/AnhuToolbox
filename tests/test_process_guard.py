@@ -7,7 +7,7 @@ import sys
 import time
 import unittest
 
-from anhutoolbox.process_guard import WindowsJob
+from anhutoolbox.core.process_guard import WindowsJob
 
 
 class ProcessGuardTests(unittest.TestCase):

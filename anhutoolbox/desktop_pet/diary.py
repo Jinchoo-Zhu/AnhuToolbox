@@ -15,7 +15,7 @@ import time
 import traceback
 from datetime import date, datetime, timedelta
 
-from . import config as cfgmod
+from anhutoolbox.desktop_pet import config as cfgmod
 
 DB_FILE = "diary.db"
 

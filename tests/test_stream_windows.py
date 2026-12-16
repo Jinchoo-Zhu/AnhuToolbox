@@ -14,8 +14,8 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt
 
-from anhutoolbox.main_window import MainWindow
-from anhutoolbox.stream_views import StreamModeWorkspace
+from anhutoolbox.app.main_window import MainWindow
+from anhutoolbox.ui.stream_views import StreamModeWorkspace
 
 
 APP = QApplication.instance() or QApplication([])
@@ -529,7 +529,7 @@ class StreamWindowTests(unittest.TestCase):
                 self.assertTrue(_wait(lambda: workers[1].isRunning()))
 
                 with mock.patch(
-                        "anhutoolbox.main_window.ask_yes_no",
+                        "anhutoolbox.app.main_window.ask_yes_no",
                         return_value=True,
                 ):
                     layout.setCurrentIndex(layout.findData("single"))
@@ -567,7 +567,7 @@ class StreamWindowTests(unittest.TestCase):
         first = FakeSerial("COM11")
         second = FakeSerial("COM22")
         with tempfile.TemporaryDirectory() as temp, mock.patch(
-                "anhutoolbox.main_window.serial.Serial",
+                "anhutoolbox.app.main_window.serial.Serial",
                 side_effect=[first, second]):
             window = self._window(temp)
             try:

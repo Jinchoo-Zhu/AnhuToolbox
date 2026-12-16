@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from anhutoolbox.projects import ProjectManager
-from anhutoolbox.secret_store import decrypt_secrets, encrypt_secrets
+from anhutoolbox.app.projects import ProjectManager
+from anhutoolbox.core.secret_store import decrypt_secrets, encrypt_secrets
 
 
 @unittest.skipUnless(os.name == "nt", "Windows DPAPI only")

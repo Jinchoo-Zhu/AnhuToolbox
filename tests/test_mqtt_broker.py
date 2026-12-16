@@ -18,17 +18,17 @@ from PySide6.QtWidgets import (
 )
 import paho.mqtt.client as mqtt
 
-from anhutoolbox.main_window import MainWindow
-from anhutoolbox.mqtt_broker import (
+from anhutoolbox.app.main_window import MainWindow
+from anhutoolbox.communication.mqtt_broker import (
     MQTTBrokerError, MQTTBrokerRuntime, install_mqtt_broker_runtime,
     mqtt_broker_archive, mqtt_broker_available, mqtt_broker_dir,
     prepare_broker_config,
 )
-from anhutoolbox.mqtt_server_dialogs import (
+from anhutoolbox.communication.mqtt_server_dialogs import (
     MQTTTlsDialog, MQTTUserEditDialog, MQTTUsersDialog,
 )
-from anhutoolbox.protocol_pages import MQTTPage
-from anhutoolbox.sidebar import Sidebar
+from anhutoolbox.communication.protocol_pages import MQTTPage
+from anhutoolbox.app.sidebar import Sidebar
 
 
 APP = QApplication.instance() or QApplication([])
@@ -397,11 +397,11 @@ class MQTTBrokerPageTests(unittest.TestCase):
             path = str(Path(temp) / "mqtt-server.log")
             try:
                 with mock.patch(
-                    "anhutoolbox.protocol_pages.QFileDialog."
+                    "anhutoolbox.communication.protocol_pages.QFileDialog."
                     "getSaveFileName",
                     return_value=(path, "日志文件 (*.log)"),
                 ), mock.patch(
-                    "anhutoolbox.protocol_pages.AUTO_CLEAR_RECORDS", 2,
+                    "anhutoolbox.communication.protocol_pages.AUTO_CLEAR_RECORDS", 2,
                 ):
                     page._chk_server_log_save.setChecked(True)
                     page.append_server_log("line one")
@@ -445,7 +445,7 @@ class MQTTBrokerPageTests(unittest.TestCase):
     def test_main_window_starts_and_stops_server_mode(self):
         port = _free_port()
         with tempfile.TemporaryDirectory() as temp, mock.patch(
-                "anhutoolbox.hardware.collect_hardware_info",
+                "anhutoolbox.toolbox.hardware.collect_hardware_info",
                 return_value={}):
             window = MainWindow(temp)
             page = window._mqtt_page
@@ -485,7 +485,7 @@ class MQTTBrokerPageTests(unittest.TestCase):
 
     def test_server_configuration_is_saved_in_snapshot(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch(
-                "anhutoolbox.hardware.collect_hardware_info",
+                "anhutoolbox.toolbox.hardware.collect_hardware_info",
                 return_value={}):
             window = MainWindow(temp)
             try:
@@ -659,7 +659,7 @@ class MQTTBrokerPageTests(unittest.TestCase):
         fake_dialog.exec.return_value = QDialog.DialogCode.Rejected
         try:
             with mock.patch(
-                    "anhutoolbox.sidebar.MQTTUsersDialog",
+                    "anhutoolbox.app.sidebar.MQTTUsersDialog",
                     return_value=fake_dialog):
                 sidebar._edit_mqtt_server_users()
             self.assertEqual(
@@ -673,7 +673,7 @@ class MQTTBrokerPageTests(unittest.TestCase):
     def test_local_client_inherits_server_tls_and_requires_client_cert(self):
         tls_dir = ROOT / "tests" / "fixtures" / "mqtt_tls"
         with tempfile.TemporaryDirectory() as temp, mock.patch(
-                "anhutoolbox.hardware.collect_hardware_info",
+                "anhutoolbox.toolbox.hardware.collect_hardware_info",
                 return_value={}):
             window = MainWindow(temp)
             try:
@@ -691,7 +691,7 @@ class MQTTBrokerPageTests(unittest.TestCase):
                 })
                 with mock.patch.object(
                         window, "_connect_mqtt") as connect, mock.patch(
-                        "anhutoolbox.main_window.show_warning"
+                        "anhutoolbox.app.main_window.show_warning"
                 ) as warning:
                     window._on_mqtt_connect_local()
                     connect.assert_not_called()
@@ -773,7 +773,7 @@ class MQTTBrokerPageTests(unittest.TestCase):
             )
             self.assertEqual(delete_dialog.table.rowCount(), 1)
             with mock.patch(
-                    "anhutoolbox.mqtt_server_dialogs.show_warning"
+                    "anhutoolbox.communication.mqtt_server_dialogs.show_warning"
             ) as warning:
                 delete_dialog._remove_user()
                 warning.assert_called_once()
@@ -793,7 +793,7 @@ class MQTTBrokerPageTests(unittest.TestCase):
         fake_add.exec.return_value = QDialog.DialogCode.Accepted
         fake_add.user_data.return_value = added_user
         with mock.patch(
-                "anhutoolbox.mqtt_server_dialogs.MQTTUserEditDialog",
+                "anhutoolbox.communication.mqtt_server_dialogs.MQTTUserEditDialog",
                 return_value=fake_add):
             immediate_dialog._add_user()
         self.assertEqual(
@@ -807,7 +807,7 @@ class MQTTBrokerPageTests(unittest.TestCase):
         fake_edit.user_data.return_value = dict(
             added_user, username="编辑后的用户")
         with mock.patch(
-                "anhutoolbox.mqtt_server_dialogs.MQTTUserEditDialog",
+                "anhutoolbox.communication.mqtt_server_dialogs.MQTTUserEditDialog",
                 return_value=fake_edit):
             immediate_dialog._on_cell_double_clicked(1, 1)
         self.assertEqual(

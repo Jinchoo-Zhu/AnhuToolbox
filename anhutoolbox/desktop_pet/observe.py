@@ -13,7 +13,7 @@ import re
 
 from PySide6.QtCore import QTimer, QObject
 
-from . import winapi
+from anhutoolbox.desktop_pet import winapi
 
 # ---- 观察你：窗口标题/类名关键词 -> 台词池 ----
 OBSERVE_RULES = [

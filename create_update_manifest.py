@@ -8,7 +8,7 @@ import re
 import urllib.parse
 from pathlib import Path
 
-from anhutoolbox.version import (
+from anhutoolbox.core.version import (
     GITHUB_OWNER, GITHUB_REPO, UPDATE_RELEASE_BASE_URL, __version__,
 )
 
@@ -24,7 +24,7 @@ def _sha256(path):
 def _check_versions(root, version):
     if version != __version__:
         raise ValueError(
-            "版本与 anhutoolbox/version.py 不一致：{} != {}".format(
+            "版本与 anhutoolbox/core/version.py 不一致：{} != {}".format(
                 version, __version__))
     info = (Path(root) / "version_info.txt").read_text(encoding="utf-8")
     expected = r"\s*,\s*".join(

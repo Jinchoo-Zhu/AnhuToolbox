@@ -42,7 +42,7 @@ class CursorPet(QWidget):
     def showEvent(self, ev):
         super().showEvent(ev)
         # 系统级穿透：鼠标皮肤不能挡住光标下的点击
-        from . import winapi
+        from anhutoolbox.desktop_pet import winapi
         winapi.set_click_through(int(self.winId()), True)
 
     # ---------------- 动画 ----------------

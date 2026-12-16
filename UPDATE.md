@@ -9,7 +9,7 @@ https://github.com/Jinchoo-Zhu/AnhuToolbox/releases/latest/download/latest.json
 
 ## 发布新版本
 
-1. 修改 `anhutoolbox/version.py`、`version_info.txt` 和 `installer.iss`，
+1. 修改 `anhutoolbox/core/version.py`、`version_info.txt` 和 `installer.iss`，
    三处版本必须一致。
 2. 修改 `release_notes.txt`，写入本次版本号和更新内容。文件中的实际换行
    会原样显示在程序更新窗口。

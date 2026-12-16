@@ -2442,3 +2442,239 @@ class RemoteOperationsPageTests(unittest.TestCase):
             finally:
                 browser.deleteLater()
                 APP.processEvents()
+
+    def test_selected_files_download_together_to_chosen_directory(self):
+        page = RemoteOperationsPage(
+            self.temp.name,
+            store=self.store,
+            worker_factory=_FakeWorker,
+            sftp_worker_factory=_FakeSFTPWorker,
+            monitor_worker_factory=_FakeMonitorWorker,
+        )
+        try:
+            view = page.connect_host(self.host.id)
+            APP.processEvents()
+            browser = view.file_browser
+            worker = _FakeSFTPWorker.instances[0]
+            browser._loading_directory = False
+            browser._navigation_request_id = None
+            browser._populate([
+                RemoteFileEntry(
+                    name="alpha.txt",
+                    path="/alpha.txt",
+                    size=1,
+                    mode=0o100644,
+                    mtime=1,
+                    is_dir=False,
+                    is_symlink=False,
+                ),
+                RemoteFileEntry(
+                    name="beta.txt",
+                    path="/beta.txt",
+                    size=2,
+                    mode=0o100644,
+                    mtime=1,
+                    is_dir=False,
+                    is_symlink=False,
+                ),
+            ])
+            browser.table.setRangeSelected(
+                QTableWidgetSelectionRange(0, 0, 1, 5), True)
+            browser._sync_actions()
+            APP.processEvents()
+
+            self.assertTrue(browser.download_button.isEnabled())
+            menu = browser._build_context_menu()
+            try:
+                action = next(
+                    item for item in menu.actions()
+                    if item.text() == "下载所选 2 项…"
+                )
+                self.assertTrue(action.isEnabled())
+            finally:
+                menu.deleteLater()
+
+            with tempfile.TemporaryDirectory() as directory:
+                existing = os.path.join(directory, "alpha.txt")
+                with open(existing, "wb") as stream:
+                    stream.write(b"existing")
+                with (
+                    patch(
+                        "anhutoolbox.remote.sftp_panel."
+                        "QFileDialog.getExistingDirectory",
+                        return_value=directory,
+                    ) as choose_directory,
+                    patch.object(QMessageBox, "warning") as warning,
+                ):
+                    browser._download()
+                    self.assertEqual(choose_directory.call_count, 1)
+                    downloads = [
+                        request for request in worker.requests
+                        if request[0] == "download"
+                    ]
+                    self.assertEqual(len(downloads), 2)
+                    local_names = {
+                        os.path.basename(request[1][1])
+                        for request in downloads
+                    }
+                    self.assertEqual(
+                        local_names,
+                        {"alpha (1).txt", "beta.txt"},
+                    )
+                    for _operation, _args, request_id in downloads:
+                        worker.request_finished.emit(
+                            request_id, {"size": 1})
+                        APP.processEvents()
+
+                self.assertFalse(warning.called)
+                self.assertIn("2", browser.status_label.text())
+                self.assertIsNone(browser._download_batch)
+                self.assertTrue(browser.download_button.isEnabled())
+                with open(existing, "rb") as stream:
+                    self.assertEqual(stream.read(), b"existing")
+        finally:
+            page.cleanup()
+            page.deleteLater()
+            APP.processEvents()
+
+    def test_batch_download_requires_files_only(self):
+        page = RemoteOperationsPage(
+            self.temp.name,
+            store=self.store,
+            worker_factory=_FakeWorker,
+            sftp_worker_factory=_FakeSFTPWorker,
+            monitor_worker_factory=_FakeMonitorWorker,
+        )
+        try:
+            view = page.connect_host(self.host.id)
+            APP.processEvents()
+            browser = view.file_browser
+            worker = _FakeSFTPWorker.instances[0]
+            browser._loading_directory = False
+            browser._navigation_request_id = None
+            browser._populate([
+                RemoteFileEntry(
+                    name="logs",
+                    path="/logs",
+                    size=0,
+                    mode=0o040755,
+                    mtime=1,
+                    is_dir=True,
+                    is_symlink=False,
+                ),
+                RemoteFileEntry(
+                    name="readme.txt",
+                    path="/readme.txt",
+                    size=2,
+                    mode=0o100644,
+                    mtime=1,
+                    is_dir=False,
+                    is_symlink=False,
+                ),
+            ])
+            browser.table.setRangeSelected(
+                QTableWidgetSelectionRange(0, 0, 1, 5), True)
+            browser._sync_actions()
+            APP.processEvents()
+
+            self.assertFalse(browser.download_button.isEnabled())
+            menu = browser._build_context_menu()
+            try:
+                action = next(
+                    item for item in menu.actions()
+                    if item.text() == "下载所选 2 项…"
+                )
+                self.assertFalse(action.isEnabled())
+                self.assertIn("仅支持文件", action.toolTip())
+            finally:
+                menu.deleteLater()
+
+            with patch(
+                "anhutoolbox.remote.sftp_panel."
+                "QFileDialog.getExistingDirectory",
+            ) as choose_directory:
+                browser._download()
+            choose_directory.assert_not_called()
+            self.assertIn("仅支持文件", browser.status_label.text())
+            self.assertFalse([
+                request for request in worker.requests
+                if request[0] == "download"
+            ])
+        finally:
+            page.cleanup()
+            page.deleteLater()
+            APP.processEvents()
+
+    def test_batch_download_reports_one_summary_when_a_file_fails(self):
+        page = RemoteOperationsPage(
+            self.temp.name,
+            store=self.store,
+            worker_factory=_FakeWorker,
+            sftp_worker_factory=_FakeSFTPWorker,
+            monitor_worker_factory=_FakeMonitorWorker,
+        )
+        try:
+            view = page.connect_host(self.host.id)
+            APP.processEvents()
+            browser = view.file_browser
+            worker = _FakeSFTPWorker.instances[0]
+            browser._loading_directory = False
+            browser._navigation_request_id = None
+            browser._populate([
+                RemoteFileEntry(
+                    name="alpha.txt",
+                    path="/alpha.txt",
+                    size=1,
+                    mode=0o100644,
+                    mtime=1,
+                    is_dir=False,
+                    is_symlink=False,
+                ),
+                RemoteFileEntry(
+                    name="beta.txt",
+                    path="/beta.txt",
+                    size=2,
+                    mode=0o100644,
+                    mtime=1,
+                    is_dir=False,
+                    is_symlink=False,
+                ),
+            ])
+            browser.table.setRangeSelected(
+                QTableWidgetSelectionRange(0, 0, 1, 5), True)
+            browser._sync_actions()
+            APP.processEvents()
+
+            with tempfile.TemporaryDirectory() as directory:
+                with (
+                    patch(
+                        "anhutoolbox.remote.sftp_panel."
+                        "QFileDialog.getExistingDirectory",
+                        return_value=directory,
+                    ),
+                    patch.object(QMessageBox, "warning") as warning,
+                ):
+                    browser._download()
+                    downloads = [
+                        request for request in worker.requests
+                        if request[0] == "download"
+                    ]
+                    self.assertEqual(len(downloads), 2)
+                    worker.request_finished.emit(
+                        downloads[0][2], {"size": 1})
+                    worker.request_failed.emit(
+                        downloads[1][2], "权限不足")
+                    APP.processEvents()
+
+                warning.assert_called_once()
+                message = warning.call_args.args[2]
+                self.assertIn("成功 1", message)
+                self.assertIn("失败 1", message)
+                self.assertIn("beta.txt", message)
+                self.assertIn("权限不足", message)
+                self.assertIsNone(browser._download_batch)
+                self.assertTrue(browser.download_button.isEnabled())
+        finally:
+            page.cleanup()
+            page.deleteLater()
+            APP.processEvents()

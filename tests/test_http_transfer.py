@@ -14,11 +14,11 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 
-from anhutoolbox.http_page import HTTPPage
-from anhutoolbox.http_transfer_dialogs import (
+from anhutoolbox.communication.http_page import HTTPPage
+from anhutoolbox.communication.http_transfer_dialogs import (
     ExportTransferDialog, ImportTransferDialog,
 )
-from anhutoolbox.http_transfer import (
+from anhutoolbox.communication.http_transfer import (
     FORMAT_APIPOST, FORMAT_POSTMAN, FORMAT_SWAGGER,
     build_transfer, detect_format, parse_transfer,
 )
@@ -159,7 +159,7 @@ class HttpTransferTests(unittest.TestCase):
                     dialog._radio_new_project.text(), "作为新项目")
                 self.assertFalse(dialog._radio_new_project.isChecked())
                 with mock.patch(
-                        "anhutoolbox.http_transfer_dialogs."
+                        "anhutoolbox.communication.http_transfer_dialogs."
                         "QFileDialog.getOpenFileName",
                         return_value=(str(path), "")):
                     dialog._choose_file()

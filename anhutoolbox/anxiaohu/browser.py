@@ -42,10 +42,10 @@ from .browser_policy import (
     is_public_ip_address, normalize_agent_url, normalize_element_ref,
     normalize_fill_text,
 )
-from ..styles import _find_assets_dir
-from ..version import __version__
-from ..path_actions import reveal_path
-from ..ui_tokens import AGENT_BROWSER_STYLE
+from ..ui.styles import _find_assets_dir
+from ..core.version import __version__
+from ..core.path_actions import reveal_path
+from ..ui.ui_tokens import AGENT_BROWSER_STYLE
 
 
 _MAX_PAGE_TEXT = 12_000

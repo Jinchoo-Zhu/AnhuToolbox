@@ -32,8 +32,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..ui_tokens import FONT_UI, HTTP_TABLE_STYLE
-from ..styles import _find_assets_dir
+from ..ui.ui_tokens import FONT_UI, HTTP_TABLE_STYLE
+from ..ui.styles import _find_assets_dir
 from .file_editor import RemoteFileEditorDialog
 from .sftp import SFTPWorker
 from .worker_utils import stop_worker
@@ -83,6 +83,7 @@ class RemoteFileBrowser(QWidget):
         self._connected = False
         self._pending = {}
         self._active_transfers = {}
+        self._download_batch = None
         self._closing_workers = []
         self._current_path = "."
         self._home_path = "."
@@ -745,6 +746,9 @@ class RemoteFileBrowser(QWidget):
         self.transfer_event.emit(event)
 
     def _interrupt_active_transfers(self, message):
+        if self._download_batch is not None:
+            self._download_batch["cancelled"] = True
+            self._download_batch = None
         if not self._active_transfers:
             return
         transfers = list(self._active_transfers.values())
@@ -1058,13 +1062,27 @@ class RemoteFileBrowser(QWidget):
         entries = self._selected_entries() if self.table.rowCount() else []
         selected = entries[0] if len(entries) == 1 else None
         can_browse = self._connected and not self._loading_directory
+        can_download = (
+            can_browse
+            and bool(entries)
+            and self._download_batch is None
+            and all(not entry["is_dir"] for entry in entries)
+        )
         self.refresh_button.setEnabled(can_browse)
         self.upload_button.setEnabled(can_browse)
         self.new_folder_button.setEnabled(can_browse)
         self.back_button.setEnabled(can_browse)
-        self.download_button.setEnabled(
-            can_browse and selected is not None
-            and not selected["is_dir"])
+        self.download_button.setEnabled(can_download)
+        if len(entries) > 1 and not all(
+            not entry["is_dir"] for entry in entries
+        ):
+            self.download_button.setToolTip(
+                "批量下载仅支持文件，请取消选择文件夹。")
+        elif len(entries) > 1:
+            self.download_button.setToolTip(
+                "选择目标文件夹并下载所选全部文件。")
+        else:
+            self.download_button.setToolTip("下载当前文件。")
         self.edit_button.setEnabled(
             can_browse and selected is not None
             and not selected["is_dir"])
@@ -1164,6 +1182,12 @@ class RemoteFileBrowser(QWidget):
             open_action = add("打开", self._open_selected)
             edit_action = add("编辑", self._edit_selected)
             download_action = add("下载…", self._download)
+        elif len(entries) > 1:
+            menu.addSeparator()
+            download_action = add(
+                "下载所选 {} 项…".format(len(entries)),
+                self._download,
+            )
         upload_action = add("上传…", self._upload)
         copy_action = add("复制路径", self._copy_selected_path)
         menu.addSeparator()
@@ -1181,6 +1205,12 @@ class RemoteFileBrowser(QWidget):
         has_entry = entry is not None
         has_single_entry = len(entries) == 1
         is_file = has_single_entry and not entry["is_dir"]
+        can_download = (
+            can_browse
+            and bool(entries)
+            and self._download_batch is None
+            and all(not item["is_dir"] for item in entries)
+        )
         refresh_action.setEnabled(can_browse)
         upload_action.setEnabled(can_browse)
         folder_action.setEnabled(can_browse)
@@ -1191,7 +1221,13 @@ class RemoteFileBrowser(QWidget):
         if open_action is not None:
             open_action.setEnabled(can_browse)
             edit_action.setEnabled(can_browse and is_file)
-            download_action.setEnabled(can_browse and is_file)
+        if download_action is not None:
+            download_action.setEnabled(can_download)
+            if len(entries) > 1 and any(
+                item["is_dir"] for item in entries
+            ):
+                download_action.setToolTip(
+                    "批量下载仅支持文件，请取消选择文件夹。")
         return menu
 
     def _copy_selected_path(self):
@@ -1374,9 +1410,21 @@ class RemoteFileBrowser(QWidget):
         self.refresh()
 
     def _download(self):
-        entry = self._selected_entry()
-        if entry is None or entry["is_dir"]:
+        entries = self._selected_entries()
+        if not entries or self._download_batch is not None:
             return
+        if not self._connected or self._worker is None:
+            self.status_label.setText("SFTP 尚未连接。")
+            return
+        if any(entry["is_dir"] for entry in entries):
+            if len(entries) > 1:
+                self.status_label.setText(
+                    "批量下载仅支持文件，请取消选择文件夹。")
+            return
+        if len(entries) > 1:
+            self._download_selected_files(entries)
+            return
+        entry = entries[0]
         local_path, _filter = QFileDialog.getSaveFileName(
             self,
             "保存远程文件",
@@ -1399,6 +1447,131 @@ class RemoteFileBrowser(QWidget):
             local_path=local_path,
             remote_path=entry["path"],
         )
+
+    def _download_selected_files(self, entries):
+        directory = QFileDialog.getExistingDirectory(
+            self,
+            "选择下载文件夹",
+        )
+        if not directory:
+            return
+        directory = os.path.abspath(directory)
+        targets = self._batch_download_targets(entries, directory)
+        state = {
+            "total": len(targets),
+            "finished": 0,
+            "succeeded": 0,
+            "failures": [],
+            "completed": set(),
+            "cancelled": False,
+        }
+        self._download_batch = state
+        self._sync_actions()
+        self.status_label.setText(
+            "正在下载所选 {} 个文件…".format(len(targets)))
+        for index, (entry, local_path) in enumerate(targets):
+            if self._download_batch is not state:
+                break
+
+            def succeeded(
+                _result=None,
+                index=index,
+                name=entry["name"],
+            ):
+                self._complete_download_batch_item(state, index, name)
+
+            def failed(
+                message,
+                index=index,
+                name=entry["name"],
+            ):
+                self._complete_download_batch_item(
+                    state, index, name, str(message))
+
+            request_id = self._request(
+                self._worker.download,
+                succeeded,
+                entry["path"],
+                local_path,
+                notify_error=False,
+                on_error=failed,
+            )
+            if request_id is None:
+                failed("无法提交下载请求。")
+                continue
+            self._start_transfer(
+                request_id,
+                "download",
+                entry["name"],
+                local_path=local_path,
+                remote_path=entry["path"],
+            )
+
+    def _complete_download_batch_item(
+        self,
+        state,
+        index,
+        name,
+        error="",
+    ):
+        if state.get("cancelled") or index in state["completed"]:
+            return
+        state["completed"].add(index)
+        state["finished"] += 1
+        if error:
+            state["failures"].append((name, error))
+        else:
+            state["succeeded"] += 1
+        if state["finished"] < state["total"]:
+            return
+        if self._download_batch is state:
+            self._download_batch = None
+        self._sync_actions()
+        if not state["failures"]:
+            self.status_label.setText(
+                "已下载所选 {} 个文件".format(state["succeeded"]))
+            return
+        summary = "批量下载完成：成功 {} 个，失败 {} 个".format(
+            state["succeeded"],
+            len(state["failures"]),
+        )
+        self.status_label.setText(summary)
+        lines = [
+            "{}：{}".format(name, message)
+            for name, message in state["failures"][:5]
+        ]
+        remaining = len(state["failures"]) - len(lines)
+        if remaining > 0:
+            lines.append("另有 {} 个文件下载失败。".format(remaining))
+        QMessageBox.warning(
+            self,
+            "部分文件下载失败",
+            "{}\n\n{}".format(summary, "\n".join(lines)),
+        )
+
+    @classmethod
+    def _batch_download_targets(cls, entries, directory):
+        targets = []
+        reserved = set()
+        for entry in entries:
+            name = cls._safe_download_file_name(entry["name"])
+            target = os.path.abspath(os.path.join(directory, name))
+            if os.path.exists(target) or (
+                os.path.normcase(target) in reserved
+            ):
+                target = cls._next_copy_path(target, reserved)
+            reserved.add(os.path.normcase(target))
+            targets.append((entry, target))
+        return targets
+
+    @staticmethod
+    def _safe_download_file_name(name):
+        value = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+        value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value)
+        value = value.strip().rstrip(" .")
+        if not value or value in (".", ".."):
+            return "未命名文件"
+        return value
 
     def _download_finished(self, result):
         local_path = str((result or {}).get("local_path") or "")
@@ -1437,9 +1610,13 @@ class RemoteFileBrowser(QWidget):
             return False
 
     @staticmethod
-    def _next_copy_path(path):
+    def _next_copy_path(path, reserved=None):
         directory, filename = os.path.split(path)
         stem, extension = os.path.splitext(filename)
+        reserved_paths = {
+            os.path.normcase(os.path.abspath(candidate))
+            for candidate in (reserved or ())
+        }
         match = re.match(r"^(.*) \((\d+)\)$", stem)
         if match is not None:
             base = match.group(1)
@@ -1450,7 +1627,11 @@ class RemoteFileBrowser(QWidget):
         while True:
             candidate = os.path.join(
                 directory, "{} ({}){}".format(base, number, extension))
-            if not os.path.exists(candidate):
+            normalized = os.path.normcase(os.path.abspath(candidate))
+            if (
+                not os.path.exists(candidate)
+                and normalized not in reserved_paths
+            ):
                 return candidate
             number += 1
 

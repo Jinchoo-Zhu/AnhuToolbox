@@ -34,9 +34,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import settings as app_settings
-from ..dialogs import ask_yes_no, get_text
-from ..styles import _find_assets_dir
+from anhutoolbox.app import settings as app_settings
+from ..ui.dialogs import ask_yes_no, get_text
+from ..ui.styles import _find_assets_dir
 from .command_panel import CommandLibraryPanel
 from .host_dialog import RemoteHostDialog
 from .monitor_panel import LinuxMonitorPanel

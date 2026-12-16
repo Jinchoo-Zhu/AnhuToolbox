@@ -15,10 +15,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 import paho.mqtt.client as mqtt
 
-from anhutoolbox.mqtt_broker import (
+from anhutoolbox.communication.mqtt_broker import (
     MQTTBrokerRuntime, mqtt_broker_available,
 )
-from anhutoolbox.protocol_workers import MQTTWorker
+from anhutoolbox.communication.protocol_workers import MQTTWorker
 
 
 APP = QApplication.instance() or QApplication([])

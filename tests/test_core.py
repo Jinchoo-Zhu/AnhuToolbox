@@ -25,31 +25,32 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from anhutoolbox.main_window import MainWindow, _profile_bool, _profile_int
-from anhutoolbox.app_paths import (
+from anhutoolbox.app.main_window import MainWindow, _profile_bool, _profile_int
+from anhutoolbox.core.app_paths import (
     choose_data_root, ensure_default_agent_workspace,
 )
-from anhutoolbox import dialogs, toolbox
-from anhutoolbox.dialogs import AnhuInputDialog
-from anhutoolbox.live_file import LiveFileTool
-from anhutoolbox.panels import LogPanel, PresetPanel, SendBar, parse_hex_bytes
-from anhutoolbox.log_writer import AsyncLogWriter
-from anhutoolbox.projects import ProjectManager
-from anhutoolbox.secrets_guard import contains_sensitive_values
-from anhutoolbox.process_metrics import ProcessMetrics, ProcessUsage
-from anhutoolbox.tools import (
+from anhutoolbox.ui import dialogs
+from anhutoolbox.toolbox import manager as toolbox
+from anhutoolbox.ui.dialogs import AnhuInputDialog
+from anhutoolbox.toolbox.live_file import LiveFileTool
+from anhutoolbox.ui.panels import LogPanel, PresetPanel, SendBar, parse_hex_bytes
+from anhutoolbox.communication.log_writer import AsyncLogWriter
+from anhutoolbox.app.projects import ProjectManager
+from anhutoolbox.core.secrets_guard import contains_sensitive_values
+from anhutoolbox.core.process_metrics import ProcessMetrics, ProcessUsage
+from anhutoolbox.toolbox.pages import (
     AmountTool, BarcodeTool, BaseTool, ChecksumTool, DiffTool, EncodeTool,
     HardwareInfoPage, JsonTool, NetworkTool, PacketCaptureTool, QRTool,
     RegexTool, SortTool, TimestampTool,
 )
-from anhutoolbox.workers import (
+from anhutoolbox.communication.workers import (
     SerialReadWorker, TCPClientWorker, TCPServerWorker,
 )
 
 # GUI 回归测试不启动真实 PowerShell/CIM 硬件探测，避免测试结束时
 # 仍有后台子进程与 Qt 事件循环交错。
 _HARDWARE_TEST_PATCH = mock.patch(
-    "anhutoolbox.hardware.collect_hardware_info",
+    "anhutoolbox.toolbox.hardware.collect_hardware_info",
     return_value={},
 )
 _HARDWARE_TEST_PATCH.start()
@@ -141,14 +142,14 @@ class ToolTests(unittest.TestCase):
 
     def test_native_style_message_icons(self):
         with mock.patch(
-                "anhutoolbox.dialogs._native_message",
+                "anhutoolbox.ui.dialogs._native_message",
                 return_value=dialogs.IDYES) as message_box:
             self.assertTrue(dialogs.ask_yes_no(None, "确认", "继续吗？"))
         message_box.assert_called_once_with(
             None, "确认", "继续吗？", dialogs.MB_ICONQUESTION, dialogs.MB_YESNO)
 
         with mock.patch(
-                "anhutoolbox.dialogs._native_message",
+                "anhutoolbox.ui.dialogs._native_message",
                 return_value=dialogs.IDOK) as message_box:
             dialogs.show_error(None, "错误", "发生错误")
         message_box.assert_called_once_with(
@@ -180,9 +181,9 @@ class ToolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = os.path.join(temp, "qr.zip")
             with mock.patch(
-                    "anhutoolbox.tools.QFileDialog.getSaveFileName",
+                    "anhutoolbox.toolbox.pages.QFileDialog.getSaveFileName",
                     return_value=(path, "")) as save_dialog, \
-                    mock.patch("anhutoolbox.tools.show_success"):
+                    mock.patch("anhutoolbox.toolbox.pages.show_success"):
                 tool._batch_save()
             self.assertEqual(save_dialog.call_args.args[2], "二维码.zip")
             with zipfile.ZipFile(path) as archive:
@@ -283,9 +284,9 @@ class ToolTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temp:
                 path = os.path.join(temp, "barcode.zip")
                 with mock.patch(
-                        "anhutoolbox.tools.QFileDialog.getSaveFileName",
+                        "anhutoolbox.toolbox.pages.QFileDialog.getSaveFileName",
                         return_value=(path, "")) as save_dialog, \
-                        mock.patch("anhutoolbox.tools.show_success"):
+                        mock.patch("anhutoolbox.toolbox.pages.show_success"):
                     tool._batch_save()
                 self.assertEqual(
                     save_dialog.call_args.args[2], "条形码.zip")
@@ -335,7 +336,7 @@ class ToolTests(unittest.TestCase):
         tool = NetworkTool()
         tool._scan_running = True
         tool._port_host.setText("127.0.0.1")
-        with mock.patch("anhutoolbox.tools.show_warning") as warning:
+        with mock.patch("anhutoolbox.toolbox.pages.show_warning") as warning:
             tool._start_port_scan()
         warning.assert_called_once()
         tool.stop_tasks()
@@ -488,11 +489,11 @@ class ToolTests(unittest.TestCase):
                 top_levels_before = {
                     id(widget) for widget in APP.topLevelWidgets()}
                 with mock.patch(
-                        "anhutoolbox.tools.show_information") as information, \
+                        "anhutoolbox.toolbox.pages.show_information") as information, \
                         mock.patch(
-                            "anhutoolbox.tools.show_success") as success, \
+                            "anhutoolbox.toolbox.pages.show_success") as success, \
                         mock.patch(
-                            "anhutoolbox.tools.show_error") as error:
+                            "anhutoolbox.toolbox.pages.show_error") as error:
                     page._btn_gen.click()
                     APP.processEvents()
                 information.assert_not_called()
@@ -930,7 +931,7 @@ class CommunicationTests(unittest.TestCase):
                 window.sidebar.cb_port.addItem("COM4")
                 window.sidebar.cb_port.setCurrentText("COM4")
                 with mock.patch(
-                        "anhutoolbox.main_window.serial.Serial",
+                        "anhutoolbox.app.main_window.serial.Serial",
                         return_value=fake_serial) as serial_class, \
                         mock.patch.object(
                             window._serial_worker, "start"), \
@@ -1341,7 +1342,7 @@ class PersistenceTests(unittest.TestCase):
                 raise OSError("disk full")
 
             with mock.patch(
-                    "anhutoolbox.projects.json.dump",
+                    "anhutoolbox.app.projects.json.dump",
                     side_effect=fail_after_partial_write):
                 renamed = manager.rename("原项目", "新项目")
 
@@ -1357,14 +1358,14 @@ class PersistenceTests(unittest.TestCase):
                 old = window._current_project
                 self.assertTrue(old)
                 with mock.patch(
-                        "anhutoolbox.main_window.get_text",
+                        "anhutoolbox.app.main_window.get_text",
                         return_value=("新项目", True)), \
                         mock.patch.object(
                             window._pm,
                             "rename",
                             return_value=old,
                         ), mock.patch(
-                            "anhutoolbox.main_window.show_error"
+                            "anhutoolbox.app.main_window.show_error"
                         ) as show_error:
                     window._project_rename()
                 self.assertEqual(window._current_project, old)
@@ -1406,10 +1407,10 @@ class PersistenceTests(unittest.TestCase):
                 window.sidebar.le_mqtt_password.setText("secret")
                 window._save_current_project()
                 with mock.patch(
-                        "anhutoolbox.main_window.ask_yes_no",
+                        "anhutoolbox.app.main_window.ask_yes_no",
                         return_value=False) as confirm, \
                         mock.patch(
-                            "anhutoolbox.main_window.QFileDialog."
+                            "anhutoolbox.app.main_window.QFileDialog."
                             "getSaveFileName") as save_dialog:
                     window._project_export()
                 confirm.assert_called_once()
@@ -1521,7 +1522,7 @@ raise SystemExit(0 if not icon.isNull() else 1)
                     new_callable=mock.PropertyMock,
                     return_value=True,
                 ), mock.patch(
-                    "anhutoolbox.main_window.ask_yes_no",
+                    "anhutoolbox.app.main_window.ask_yes_no",
                     return_value=False,
                 ) as ask:
                     self.assertEqual(
@@ -1590,7 +1591,7 @@ raise SystemExit(0 if not icon.isNull() else 1)
 
             with mock.patch.dict(os.environ, {"LOCALAPPDATA": local}), \
                     mock.patch(
-                        "anhutoolbox.app_paths._is_writable_dir",
+                        "anhutoolbox.core.app_paths._is_writable_dir",
                         side_effect=writable):
                 root = choose_data_root(app_dir)
             self.assertEqual(
@@ -1641,10 +1642,10 @@ raise SystemExit(0 if not icon.isNull() else 1)
                 encoding="utf-8")
             errors = []
             with mock.patch(
-                    "anhutoolbox.panels.QFileDialog.getOpenFileName",
+                    "anhutoolbox.ui.panels.QFileDialog.getOpenFileName",
                     return_value=(bad_path, "")), \
                     mock.patch(
-                        "anhutoolbox.panels.show_error",
+                        "anhutoolbox.ui.panels.show_error",
                         side_effect=lambda *args: errors.append(args[-1])):
                 panel._import()
             self.assertTrue(errors)
@@ -1655,18 +1656,18 @@ raise SystemExit(0 if not icon.isNull() else 1)
                 '[{"name": "loop", "data": "31", "enabled": true}]',
                 encoding="utf-8")
             with mock.patch(
-                    "anhutoolbox.panels.QFileDialog.getOpenFileName",
+                    "anhutoolbox.ui.panels.QFileDialog.getOpenFileName",
                     return_value=(good_path, "")), \
-                    mock.patch("anhutoolbox.panels.show_success"):
+                    mock.patch("anhutoolbox.ui.panels.show_success"):
                 panel._import()
             self.assertFalse(panel._presets[0]["enabled"])
 
             out_path = os.path.join(temp, "out.json")
             panel._presets[0]["enabled"] = True
             with mock.patch(
-                    "anhutoolbox.panels.QFileDialog.getSaveFileName",
+                    "anhutoolbox.ui.panels.QFileDialog.getSaveFileName",
                     return_value=(out_path, "")), \
-                    mock.patch("anhutoolbox.panels.show_success"):
+                    mock.patch("anhutoolbox.ui.panels.show_success"):
                 panel._export()
             exported = __import__("json").loads(
                 Path(out_path).read_text(encoding="utf-8"))
@@ -1752,7 +1753,7 @@ raise SystemExit(0 if not icon.isNull() else 1)
                     return path, ""
 
                 with mock.patch(
-                        "anhutoolbox.panels.QFileDialog.getSaveFileName",
+                        "anhutoolbox.ui.panels.QFileDialog.getSaveFileName",
                         side_effect=choose_path):
                     panel.chk_save_file.setChecked(True)
                 self.assertEqual(
@@ -1792,12 +1793,12 @@ raise SystemExit(0 if not icon.isNull() else 1)
             try:
                 panel.set_log_directory(temp, "serial")
                 with mock.patch(
-                        "anhutoolbox.panels.AUTO_CLEAR_RECORDS", 2), \
+                        "anhutoolbox.ui.panels.AUTO_CLEAR_RECORDS", 2), \
                         mock.patch(
-                            "anhutoolbox.panels.AUTO_CLEAR_BYTES",
+                            "anhutoolbox.ui.panels.AUTO_CLEAR_BYTES",
                             1024 * 1024), \
                         mock.patch(
-                            "anhutoolbox.panels.QFileDialog."
+                            "anhutoolbox.ui.panels.QFileDialog."
                             "getSaveFileName",
                             return_value=(path, "")):
                     panel.chk_save_file.setChecked(True)

@@ -3,7 +3,7 @@
 
 import unittest
 
-from anhutoolbox.mqtt_connections import MQTTConnectionRegistry
+from anhutoolbox.communication.mqtt_connections import MQTTConnectionRegistry
 
 
 class MQTTConnectionRegistryTests(unittest.TestCase):

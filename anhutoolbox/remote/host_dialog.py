@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..styles import _find_assets_dir
+from ..ui.styles import _find_assets_dir
 from .store import (
     RemoteCredentials,
     RemoteHostInput,

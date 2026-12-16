@@ -15,10 +15,10 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
-from anhutoolbox.live_file import (
+from anhutoolbox.toolbox.live_file import (
     LiveFileError, LiveFileReader, LiveFileTool,
 )
-from anhutoolbox.main_window import MainWindow
+from anhutoolbox.app.main_window import MainWindow
 
 
 APP = QApplication.instance() or QApplication([])
@@ -418,7 +418,7 @@ class LiveFileToolTests(unittest.TestCase):
                 )
 
                 with patch(
-                    "anhutoolbox.live_file.QFileDialog.getOpenFileName",
+                    "anhutoolbox.toolbox.live_file.QFileDialog.getOpenFileName",
                     return_value=(str(replacement), ""),
                 ):
                     tool.open_button.click()
@@ -433,7 +433,7 @@ class LiveFileToolTests(unittest.TestCase):
                 self.assertEqual(tool.panes[1].text(), "")
                 self.assertIn("first-content", tool.panes[0].text())
 
-                with patch("anhutoolbox.live_file.reveal_path") as reveal:
+                with patch("anhutoolbox.toolbox.live_file.reveal_path") as reveal:
                     tool.reveal_button.click()
                 reveal.assert_called_once_with(str(replacement))
 

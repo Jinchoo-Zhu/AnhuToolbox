@@ -16,18 +16,18 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QAction, QIcon, QCursor, QPixmapCache
 from PySide6.QtCore import QTimer, QObject, QAbstractNativeEventFilter
 
-from . import config as cfgmod
-from . import winapi
+from anhutoolbox.desktop_pet import config as cfgmod
+from anhutoolbox.desktop_pet import winapi
 from .assets import AssetIndex, SoundManager
 from .pet import (
     PetWidget, IDLE, WALK, FLEE, HAPPY, CHASE, PAPER,
     RELAX, GROOM, STARE, available_screen_rects, nearest_screen_geometry,
 )
-from . import ai as ai_mod
-from . import chatdb
+from anhutoolbox.desktop_pet import ai as ai_mod
+from anhutoolbox.desktop_pet import chatdb
 from .panels import (SettingsDialog, StatusDialog, ChatDialog, DiaryDialog,
                      MilestoneDialog, generate_style)
-from . import diary as diary_mod
+from anhutoolbox.desktop_pet import diary as diary_mod
 from .pawprint import PawCanvas, StepCounter, Prank, ShotBubble
 from .effects import EffectEngine, EffectLayer, CursorLightLayer
 from .link import LinkMonitor, PAWLIVEWALL_MUTEX
@@ -439,7 +439,7 @@ class PetApp(QObject):
     def _apply_menu_theme(self, menu):
         """给托盘右键菜单应用主题样式。"""
         menu.setStyleSheet(generate_style(
-            self.cfg.get("theme_color", "#ff96bb"),
+            self.cfg.get("theme_color", cfgmod.DEFAULT_THEME_COLOR),
             self.cfg.get("theme_radius", 8),
             1.0,
             dark=bool(self.cfg.get("dark_mode", False))))
@@ -1221,7 +1221,7 @@ class PetApp(QObject):
         box = QMessageBox(self.host_window or self.pet)
         box.setWindowTitle("今日步数")
         box.setStyleSheet(generate_style(
-            self.cfg.get("theme_color", "#ff96bb"),
+            self.cfg.get("theme_color", cfgmod.DEFAULT_THEME_COLOR),
             self.cfg.get("theme_radius", 8), 1.0,
             dark=bool(self.cfg.get("dark_mode", False))))
         box.setIcon(QMessageBox.Icon.Information)
@@ -1239,6 +1239,15 @@ class PetApp(QObject):
 
     # ---------------- 面板 ----------------
     def open_settings(self, focus_tab=None):
+        center = getattr(self.host_window, "open_settings_center", None)
+        if callable(center):
+            key = str(focus_tab or "appearance").strip().lower()
+            key = key.removeprefix("pet_")
+            if key == "plugin":
+                key = "plugins"
+            if center(f"pet_{key}"):
+                return
+
         dlg = SettingsDialog(self.cfg, assets=self.assets,
                              parent=self.host_window,
                              plugins=self.plugins, focus_tab=focus_tab)

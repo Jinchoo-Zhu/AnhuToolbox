@@ -41,7 +41,7 @@ class PawCanvas(QWidget):
     def showEvent(self, ev):
         super().showEvent(ev)
         # 系统级穿透：脚印层不能挡住桌面点击
-        from . import winapi
+        from anhutoolbox.desktop_pet import winapi
         winapi.set_click_through(int(self.winId()), True)
 
     def set_fade(self, sec):
@@ -161,7 +161,7 @@ class Prank(QObject):
             self._tiny_paws()
 
     def _nudge_cursor(self):
-        from . import winapi
+        from anhutoolbox.desktop_pet import winapi
         x, y = winapi.cursor_pos()
         if x is None:
             return
@@ -203,7 +203,7 @@ class ShotBubble(QWidget):
 
     def showEvent(self, ev):
         super().showEvent(ev)
-        from . import winapi
+        from anhutoolbox.desktop_pet import winapi
         winapi.set_click_through(int(self.winId()), True)
 
     def show_shot(self, pixmap, anchor=None):

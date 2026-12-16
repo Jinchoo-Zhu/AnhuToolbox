@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QVBoxLayout,
 )
 
-from ..ui_tokens import (
+from ..ui.ui_tokens import (
     COLOR_BORDER,
     COLOR_PRIMARY,
     COLOR_SURFACE,
