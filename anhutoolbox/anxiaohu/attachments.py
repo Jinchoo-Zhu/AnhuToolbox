@@ -446,8 +446,50 @@ def _extract_pptx_text(archive, name):
 
 
 def _extract_odt_text(archive, name):
-    return _office_xml_text(
-        _read_zip_xml(archive, "content.xml", name))
+    return _odt_xml_text(_read_zip_xml(archive, "content.xml", name))
+
+
+def _odt_xml_text(raw):
+    """提取 ODF content.xml 文本；ODF 文本直接位于 text:p/text:span 等节点中。"""
+    root = ET.fromstring(raw)
+    output = []
+    length = 0
+
+    def append(text):
+        nonlocal length
+        if not text or length >= MAX_TEXT_CHARS + 10_000:
+            return
+        output.append(text)
+        length += len(text)
+
+    def walk(element):
+        local_name = element.tag.rsplit("}", 1)[-1]
+        if local_name == "annotation":
+            return
+        if local_name in {"p", "h"}:
+            if output and not output[-1].endswith(("\n", "\t")):
+                append("\n")
+            append(element.text or "")
+        elif local_name == "tab":
+            append("\t")
+        elif local_name == "line-break":
+            append("\n")
+        elif local_name == "s":
+            try:
+                spaces = max(1, int(element.get(
+                    "{http://www.w3.org/XML/1998/namespace}space")
+                    or element.get("c") or 1))
+            except (TypeError, ValueError):
+                spaces = 1
+            append(" " * min(spaces, 20))
+        else:
+            append(element.text or "")
+        for child in element:
+            walk(child)
+            append(child.tail or "")
+
+    walk(root)
+    return "".join(output)
 
 
 def _office_xml_text(raw):

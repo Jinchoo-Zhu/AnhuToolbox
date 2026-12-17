@@ -85,6 +85,7 @@ class RemoteTerminalTests(unittest.TestCase):
             (Qt.Key.Key_Up, Qt.KeyboardModifier.NoModifier, "", b"\x1b[A"),
             (Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier, "", b"\x1b[1;2D"),
             (Qt.Key.Key_Tab, Qt.KeyboardModifier.ShiftModifier, "", b"\x1b[Z"),
+            (Qt.Key.Key_Backtab, Qt.KeyboardModifier.ShiftModifier, "\t", b"\x1b[Z"),
             (Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier, "\x03", b"\x03"),
             (Qt.Key.Key_F5, Qt.KeyboardModifier.NoModifier, "", b"\x1b[15~"),
             (Qt.Key.Key_X, Qt.KeyboardModifier.AltModifier, "x", b"\x1bx"),

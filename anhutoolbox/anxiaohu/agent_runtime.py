@@ -935,16 +935,21 @@ class AgentWorkspaceController(QObject):
                 process.waitForFinished(1000)
             except RuntimeError:
                 pass
-            close_sandbox = getattr(process, "close_sandbox", None)
-            if callable(close_sandbox):
-                try:
-                    close_sandbox()
-                except Exception:
-                    pass
-            self._release_sandbox_process(
-                str(entry.get("workspace") or ""), process)
-            self._dispose_process(process)
-            entry["process"] = None
+            # waitForFinished 可能同步派发 finished 信号，
+            # _on_background_process_finished 已完成沙箱释放与计数扣减。
+            # 只有进程仍登记在条目中时才由这里清理，避免重复释放。
+            if entry.get("process") is process:
+                if not self._sandbox_metadata(process):
+                    close_sandbox = getattr(process, "close_sandbox", None)
+                    if callable(close_sandbox):
+                        try:
+                            close_sandbox()
+                        except Exception:
+                            pass
+                self._release_sandbox_process(
+                    str(entry.get("workspace") or ""), process)
+                self._dispose_process(process)
+                entry["process"] = None
             removed.append(str(entry.get("id") or ""))
         for process_id in removed:
             self._background_processes.pop(process_id, None)

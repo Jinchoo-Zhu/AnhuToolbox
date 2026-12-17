@@ -1519,6 +1519,19 @@ class OverlayRegressionTests(unittest.TestCase):
         dialog._height.setValue(1)
         self.assertEqual(dialog.selected_size(), QSize(320, 8))
 
+    def test_rotated_selection_color_sampling_accepts_rotated_interior(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(80, 70, 160, 100))
+        overlay._apply_selection_rotation(45.0)
+        point = QPoint(160, 190)
+        self.assertTrue(overlay._selection_contains(QPointF(point)))
+        self.assertFalse(overlay._selection.contains(point))
+        self.assertTrue(overlay._sample_color_at(point))
+        self.assertEqual(
+            overlay._color,
+            overlay._image.pixelColor(point).name().upper())
+        self.assertFalse(overlay._sampling_color)
+
     def test_color_shortcut_samples_pixel_for_current_annotation(self):
         overlay = self.make_overlay()
         overlay._set_selection(QRect(20, 20, 180, 120))

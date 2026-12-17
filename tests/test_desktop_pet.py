@@ -27,6 +27,7 @@ from anhutoolbox.desktop_pet import diary as pet_diary
 from anhutoolbox.desktop_pet import drops as pet_drops
 from anhutoolbox.desktop_pet import pet as pet_runtime
 from anhutoolbox.desktop_pet.app import PetApp
+from anhutoolbox.desktop_pet.effects import EffectEngine
 from anhutoolbox.desktop_pet.panels import SettingsDialog
 from anhutoolbox.desktop_pet.pluginapi import KNOWN_PLUGINS, PluginManager
 from anhutoolbox.desktop_pet.controller import ToolboxSettingsDialog
@@ -785,6 +786,89 @@ class EmbeddedPetRuntimeTests(unittest.TestCase):
             icon.pixmap(QSize(80, 80), 2.0).width(),
             160,
         )
+
+
+class DesktopPetBehaviorTests(unittest.TestCase):
+    def _pet(self):
+        assets = SimpleNamespace(resolve=lambda *_args: "")
+        pet = pet_runtime.PetWidget(
+            assets, mock.Mock(), copy.deepcopy(pet_config.DEFAULT_CONFIG))
+        self.addCleanup(self._cleanup_pet, pet)
+        return pet
+
+    @staticmethod
+    def _cleanup_pet(pet):
+        pet.shutdown()
+        pet.deleteLater()
+        APP.processEvents()
+
+    def test_cursor_size_preview_does_not_prewrite_shared_config(self):
+        cfg = {"cursor_size": 75}
+        seen = []
+        fake = SimpleNamespace(
+            cfg=cfg,
+            cursor_pet=SimpleNamespace(
+                set_size=lambda value: seen.append(
+                    (value, cfg["cursor_size"]))),
+        )
+        PetApp._preview_cursor_size(fake, 120)
+        self.assertEqual(seen, [(120, 75)])
+        self.assertEqual(cfg["cursor_size"], 75)
+
+    def test_settings_size_slider_matches_config_range(self):
+        dialog = SettingsDialog(
+            copy.deepcopy(pet_config.DEFAULT_CONFIG))
+        try:
+            self.assertEqual(dialog.size.minimum(), 80)
+            self.assertEqual(dialog.size.maximum(), 260)
+        finally:
+            dialog.deleteLater()
+            APP.processEvents()
+
+    def test_link_reconnect_recreates_environment_particles(self):
+        layer = mock.Mock()
+        layer.screen.return_value = APP.primaryScreen()
+        cfg = copy.deepcopy(pet_config.DEFAULT_CONFIG)
+        cfg.update({
+            "fx_enabled": True,
+            "fx_petals": True,
+            "fx_leaves": True,
+            "fx_fireflies": True,
+            "fx_butterfly": True,
+        })
+        engine = EffectEngine(cfg, layer)
+        engine.set_link_active(True)
+        engine._ensure_env()
+        self.assertTrue(engine._env)
+        self.assertTrue(engine._flies)
+        engine.set_link_active(False)
+        self.assertEqual(engine._env, [])
+        self.assertEqual(engine._flies, [])
+        engine.set_link_active(True)
+        engine._ensure_env()
+        self.assertTrue(engine._env)
+        self.assertTrue(engine._flies)
+
+    def test_corner_hide_cancels_active_walk(self):
+        pet = self._pet()
+        pet.move(300, 300)
+        pet.roam_target = QPoint(10, 10)
+        pet.arrive_action = "fetch"
+        pet.set_state(pet_runtime.WALK)
+        pet.corner_hide(True, (0, 0, 800, 600))
+        self.assertEqual(pet.state, pet_runtime.IDLE)
+        self.assertIsNone(pet.roam_target)
+        self.assertEqual(pet.arrive_action, "base")
+        self.assertEqual(pet._extra_scale, 0.4)
+
+    def test_pop_hide_walks_back_to_visible_area(self):
+        pet = self._pet()
+        pet.move(300, 300)
+        pet.set_state(pet_runtime.HIDE)
+        pet._pop_hide()
+        self.assertEqual(pet.state, pet_runtime.WALK)
+        self.assertEqual(pet.arrive_action, "base")
+        self.assertIsNotNone(pet.roam_target)
 
 
 if __name__ == "__main__":

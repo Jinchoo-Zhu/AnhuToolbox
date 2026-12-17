@@ -14,7 +14,8 @@ _CONNECT_RE = re.compile(
     r"(?:, u'(?P<username>.*)')?\)\.?$",
 )
 _DISCONNECT_RE = re.compile(
-    r"Client (?P<client>.+?) \[(?P<remote>[^\]]+)\] disconnected\.?$")
+    r"Client (?P<client>.+?)(?: \[(?P<remote>[^\]]+)\])? "
+    r"disconnected\b.*$")
 
 
 @dataclass

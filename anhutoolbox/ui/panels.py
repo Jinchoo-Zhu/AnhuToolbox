@@ -29,7 +29,6 @@ CHECKSUM_TYPES = ["None","ModbusCRC16","CCITT-CRC16","CRC32","OADD8","ADD8","XOR
 
 
 _HEX_SEPARATORS = re.compile(r"[\s,;:_-]+")
-_HEX_PREFIX = re.compile(r"(?i)0x")
 SCROLLBAR_SLOT_HEIGHT = 8
 SAVE_RULE_TEXT = (
     "未开启保存不清屏，"
@@ -73,12 +72,24 @@ def parse_hex_bytes(text: str) -> bytes:
     raw = str(text or "").strip()
     if not raw:
         return b""
-    cleaned = _HEX_SEPARATORS.sub("", _HEX_PREFIX.sub("", raw))
-    invalid = sorted({ch for ch in cleaned if ch not in "0123456789abcdefABCDEF"})
-    if invalid:
-        raise ValueError(
-            "HEX 模式下包含非法字符：{}".format(" ".join(invalid))
-        )
+    parts = []
+    for token in _HEX_SEPARATORS.split(raw):
+        if not token:
+            continue
+        if token[:2].lower() == "0x":
+            token = token[2:]
+            if not token:
+                raise ValueError("HEX 模式下 0x 后缺少十六进制字符")
+        invalid = sorted({
+            ch for ch in token
+            if ch not in "0123456789abcdefABCDEF"
+        })
+        if invalid:
+            raise ValueError(
+                "HEX 模式下包含非法字符：{}".format(" ".join(invalid))
+            )
+        parts.append(token)
+    cleaned = "".join(parts)
     if len(cleaned) % 2:
         raise ValueError("HEX 模式下十六进制字符数必须为偶数")
     return bytes.fromhex(cleaned)

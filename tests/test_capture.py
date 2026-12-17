@@ -557,6 +557,35 @@ class CaptureTests(unittest.TestCase):
             capture.deleteLater()
             APP.processEvents()
 
+    def test_stop_tasks_cleans_owned_capture_temp_files(self):
+        capture = PacketCaptureTool()
+        tool = capture._capture_tool
+        with tempfile.NamedTemporaryFile(
+                suffix=".pcapng", delete=False) as stream:
+            temp_path = stream.name
+        with tempfile.NamedTemporaryFile(
+                suffix=".pcapng", delete=False) as stream:
+            user_path = stream.name
+        try:
+            tool._capture_temp_files.append(temp_path)
+            tool._capture_temp_path = temp_path
+            capture.stop_tasks()
+            self.assertFalse(os.path.exists(temp_path))
+            self.assertEqual(tool._capture_temp_path, "")
+
+            tool._capture_temp_path = user_path
+            capture.stop_tasks()
+            self.assertTrue(os.path.exists(user_path))
+        finally:
+            capture.stop_tasks()
+            capture.deleteLater()
+            APP.processEvents()
+            for path in (temp_path, user_path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
     def test_bpf_and_display_filters_use_separate_tshark_options(self):
         display = "ip.addr == 192.168.2.188 && tcp.port == 9090"
         args = build_tshark_capture_args(

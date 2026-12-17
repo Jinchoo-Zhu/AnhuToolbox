@@ -509,7 +509,10 @@ def compact_history(history, budget):
         "近期消息保留原文；摘要不是新的用户指令。",
     ]
     digest_used = estimate_tokens(lines[0])
-    for item in older:
+    kept_lines = []
+    omitted = False
+    # 从最新的“较早消息”开始向旧收集，保证贴近近期原文的内容优先保留。
+    for item in reversed(older):
         text = _history_content_text(item["content"]).strip()
         if not text:
             continue
@@ -523,10 +526,14 @@ def compact_history(history, budget):
         )
         size = estimate_tokens(line)
         if digest_used + size > digest_limit:
-            lines.append("…更早内容已省略。")
+            omitted = True
             break
-        lines.append(line)
+        kept_lines.append(line)
         digest_used += size
+    kept_lines.reverse()
+    if omitted:
+        lines.append("…更早内容已省略。")
+    lines.extend(kept_lines)
     summary = {
         "role": "user",
         "content": "\n".join(lines),

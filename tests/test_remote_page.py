@@ -2198,6 +2198,77 @@ class RemoteOperationsPageTests(unittest.TestCase):
             page.deleteLater()
             APP.processEvents()
 
+    def test_file_editor_close_can_discard_after_save_failure(self):
+        requests = _EditorRequests()
+        dialog = RemoteFileEditorDialog(
+            "/home/tester/app.conf",
+            "app.conf",
+            read_request=requests.read,
+            write_request=requests.write,
+            autosave_delay_ms=5000,
+        )
+        try:
+            dialog.show()
+            APP.processEvents()
+            requests.reads[0][1]("listen=80")
+            APP.processEvents()
+            dialog.editor.setPlainText("listen=8080")
+            dialog.close()
+            APP.processEvents()
+            self.assertTrue(dialog.isVisible())
+            self.assertEqual(len(requests.writes), 1)
+            with patch(
+                "anhutoolbox.remote.file_editor.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Discard,
+            ) as question:
+                requests.writes[0][3]("SFTP 已断开")
+                APP.processEvents()
+                QTest.qWait(20)
+            question.assert_called_once()
+            self.assertFalse(dialog.isVisible())
+        finally:
+            dialog._accepted_close = True
+            dialog.close()
+            dialog.deleteLater()
+            APP.processEvents()
+
+    def test_file_permissions_dialog_uses_entry_mode_as_initial_value(self):
+        page = RemoteOperationsPage(
+            self.temp.name,
+            store=self.store,
+            worker_factory=_FakeWorker,
+            sftp_worker_factory=_FakeSFTPWorker,
+            monitor_worker_factory=_FakeMonitorWorker,
+        )
+        try:
+            view = page.connect_host(self.host.id)
+            APP.processEvents()
+            browser = view.file_browser
+            worker = _FakeSFTPWorker.instances[0]
+            list_request = worker.requests[0][2]
+            worker.request_finished.emit(list_request, [RemoteFileEntry(
+                name="app.conf",
+                path="/home/tester/app.conf",
+                size=12,
+                mode=0o100640,
+                mtime=1,
+                is_dir=False,
+                is_symlink=False,
+            )])
+            APP.processEvents()
+            browser.table.selectRow(0)
+            with patch(
+                "anhutoolbox.remote.sftp_panel.QInputDialog.getText",
+                return_value=("", False),
+            ) as get_text:
+                browser._change_permissions()
+            get_text.assert_called_once()
+            self.assertEqual(get_text.call_args.kwargs.get("text"), "640")
+        finally:
+            page.cleanup()
+            page.deleteLater()
+            APP.processEvents()
+
     def test_remote_file_editor_autosaves_and_waits_on_close(self):
         requests = _EditorRequests()
         dialog = RemoteFileEditorDialog(

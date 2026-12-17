@@ -3176,7 +3176,7 @@ class CaptureOverlay(QWidget):
     def _sample_color_at(self, point: QPoint) -> bool:
         if (
             not self._selection.isValid()
-            or not self._selection.contains(point)
+            or not self._selection_contains(QPointF(point))
         ):
             return False
         color = self._image.pixelColor(point).name().upper()

@@ -195,6 +195,22 @@ class ScreenshotControllerTests(unittest.TestCase):
         self.controller.cancel_long_capture()
         self.assertEqual(messages, [])
 
+    def test_canceling_active_long_capture_restores_capture_windows(self):
+        controller = MagicMock()
+        self.controller._long_controller = controller
+        try:
+            with patch.object(
+                self.controller, "_clear_long_capture",
+            ) as clear, patch.object(
+                self.controller, "_restore_capture_windows",
+            ) as restore:
+                self.controller.cancel_long_capture()
+            controller.cancel.assert_called_once_with()
+            clear.assert_called_once_with()
+            restore.assert_called_once_with()
+        finally:
+            self.controller._long_controller = None
+
     def test_capture_hides_host_until_cancel_and_restores_it(self) -> None:
         settings.set("screenshot.hide_toolbox_on_capture", True)
         with patch(

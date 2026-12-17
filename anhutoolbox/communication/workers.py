@@ -23,6 +23,29 @@ FRAME_MAX_BYTES = 512
 FRAME_MAX_HOLD_S = 0.05
 
 
+def _send_all(sock, data, timeout=5.0):
+    """在非阻塞 socket 上发送完整数据，避免 sendall 抛 BlockingIOError
+    被误判成断线（导致数据截断、连接被断开）。"""
+    view = memoryview(data)
+    sent_total = 0
+    deadline = time.monotonic() + float(timeout)
+    while sent_total < len(view):
+        try:
+            sent = sock.send(view[sent_total:])
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("send timed out")
+            select.select([], [sock], [], min(remaining, 0.05))
+            continue
+        if sent <= 0:
+            raise ConnectionError("socket connection broken")
+        sent_total += sent
+    return sent_total
+
+
 class SerialReadWorker(QThread):
     """串口读取 -- 事件驱动 + 帧间隙分帧, 低延迟且能拆开驱动合并的多帧"""
     data_received = Signal(bytes)
@@ -197,7 +220,7 @@ class TCPServerWorker(QThread):
         sent = 0
         for c in self._clients:
             try:
-                c.sendall(data)
+                _send_all(c, data)
                 sent += 1
             except Exception:
                 dead.append(c)
@@ -444,7 +467,7 @@ class TCPClientWorker(QThread):
                 self.log_message.emit("尚未连接, 发送已忽略")
             return False
         try:
-            self._sock.sendall(data)
+            _send_all(self._sock, data)
             return True
         except Exception as e:
             # 发送失败意味着连接不可继续使用；关闭 socket 并通知 UI，

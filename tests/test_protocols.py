@@ -1035,7 +1035,106 @@ class ProtocolPageTests(unittest.TestCase):
         close_page(restored)
         close_page(page)
 
-    def test_http_response_formats_default_to_auto_and_highlight_json(self):
+    def test_http_credentials_survive_tab_switch_snapshot_and_restore(self):
+        page = HTTPPage()
+        try:
+            page.new_document()
+            page._url.setText("https://example.com/api")
+            page._auth_type.setCurrentText("Bearer")
+            page._auth_token.setText("secret-token")
+            page._auth_type.setCurrentText("Basic")
+            page._auth_user.setText("alice")
+            page._auth_password.setText("s3cret!")
+            page.new_document()
+            page._document_tabs.setCurrentIndex(0)
+            APP.processEvents()
+            self.assertEqual(page._auth_user.text(), "alice")
+            self.assertEqual(page._auth_password.text(), "s3cret!")
+            self.assertEqual(page._auth_token.text(), "secret-token")
+
+            snapshot = page.snapshot()
+            self.assertNotIn("auth_token", snapshot)
+            request = snapshot["documents"][0]["request"]
+            self.assertEqual(request["auth_password"], "s3cret!")
+            self.assertEqual(request["auth_token"], "secret-token")
+
+            restored = HTTPPage()
+            try:
+                restored.apply(snapshot)
+                restored._document_tabs.setCurrentIndex(0)
+                APP.processEvents()
+                self.assertEqual(restored._auth_user.text(), "alice")
+                self.assertEqual(
+                    restored._auth_password.text(), "s3cret!")
+                self.assertEqual(
+                    restored._auth_token.text(), "secret-token")
+            finally:
+                close_page(restored)
+        finally:
+            close_page(page)
+
+    def test_http_document_folder_survives_current_folder_changes(self):
+        page = HTTPPage()
+        try:
+            page.new_document()
+            page._url.setText("https://example.com/root")
+            page._save_current_document()
+            self.assertIsNone(page.interfaces()[0]["folder_id"])
+            folder = page.create_folder("目录")
+            page.set_current_folder(folder)
+            # 展开/切换当前目录后再次保存，已有文档不应被移入新目录。
+            page._save_current_document()
+            self.assertIsNone(page.interfaces()[0]["folder_id"])
+            self.assertIsNone(page._active_doc()["folder_id"])
+            # 明确指定根目录（folder_id=None）的新文档不能被当前目录覆盖。
+            root_document = page._new_document_data(
+                name="根目录文档", folder_id=None)
+            self.assertIsNone(root_document["folder_id"])
+            page.new_document()
+            self.assertEqual(
+                page._active_doc()["folder_id"], folder)
+        finally:
+            close_page(page)
+
+    def test_http_send_uses_selected_http_version(self):
+        page = HTTPPage()
+        try:
+            page.new_document()
+            page._url.setText("https://example.com/api")
+            page._http_version.setCurrentIndex(
+                page._http_version.findData("http/2"))
+            worker = mock.MagicMock()
+            worker.isRunning.return_value = False
+            with mock.patch(
+                "anhutoolbox.communication.http_page.HTTPRequestWorker",
+                return_value=worker,
+            ):
+                page._send()
+            request = worker.configure.call_args.args[0]
+            self.assertEqual(request["http_version"], "http/2")
+            page._poll_timer.stop()
+        finally:
+            close_page(page)
+
+    def test_http_closed_origin_document_restores_send_button(self):
+        page = HTTPPage()
+        try:
+            page.new_document()
+            page._btn_send.setEnabled(False)
+            page._status.setText("请求中...")
+            page._apply_request_result(
+                "ok",
+                {"status": 200, "reason": "OK",
+                 "content": b"", "headers": [],
+                 "cookies": [], "history": [],
+                 "elapsed_ms": 1},
+                999999,
+                {"method": "GET", "url": "https://example.com"},
+            )
+            self.assertTrue(page._btn_send.isEnabled())
+            self.assertEqual(page._status.text(), "请求已结束")
+        finally:
+            close_page(page)
         page = HTTPPage()
         self.assertEqual(
             [page._response_format.itemText(index)
@@ -3272,6 +3371,26 @@ class ProtocolProjectTests(unittest.TestCase):
                     page._document_tabs.width(),
                 )
             finally:
+                window.close()
+                window.deleteLater()
+                APP.processEvents()
+
+    def test_default_profile_does_not_disconnect_running_worker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = MainWindow(temp)
+            try:
+                window.sidebar._mode_group.button(3).click()
+                APP.processEvents()
+                worker = mock.Mock()
+                worker.isRunning.return_value = True
+                window._active_worker = worker
+                with mock.patch.object(
+                    window, "_on_disconnect", return_value=True,
+                ) as disconnect:
+                    window._default_profile()
+                disconnect.assert_not_called()
+            finally:
+                window._active_worker = None
                 window.close()
                 window.deleteLater()
                 APP.processEvents()

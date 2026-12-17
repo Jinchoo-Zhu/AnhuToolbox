@@ -97,6 +97,23 @@ class HttpTransferTests(unittest.TestCase):
         self.assertEqual(
             result["environments"][0]["variables"][0]["name"], "host")
 
+    def test_postman_round_trip_preserves_binary_and_msgpack_body(self):
+        for body_type, body in (
+            ("binary", "raw-binary-payload"),
+            ("msgpack", "msgpack # payload"),
+        ):
+            library = _library()
+            library["interfaces"][0]["request"].update({
+                "body_type": body_type,
+                "body": body,
+            })
+            data = build_transfer(
+                library, FORMAT_POSTMAN, "测试项目")
+            result = parse_transfer(data)
+            request = result["interfaces"][0]["request"]
+            self.assertEqual(request["body_type"], body_type)
+            self.assertEqual(request["body"], body)
+
     def test_swagger_round_trip_preserves_request_body(self):
         data = build_transfer(
             _library(), FORMAT_SWAGGER, "测试项目")

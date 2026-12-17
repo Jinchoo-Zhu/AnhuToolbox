@@ -993,6 +993,7 @@ class ScreenshotController(QObject):
             return
         self._long_controller.cancel()
         self._clear_long_capture()
+        self._restore_capture_windows()
         self.status.emit("已取消长截图", False)
 
     def _on_long_finished(self, image: QImage) -> None:

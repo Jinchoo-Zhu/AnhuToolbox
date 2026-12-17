@@ -40,6 +40,16 @@ class MQTTConnectionRegistryTests(unittest.TestCase):
         registry.mark_all_offline()
         self.assertEqual(registry.records(), [])
 
+    def test_disconnect_line_with_reason_is_parsed(self):
+        registry = MQTTConnectionRegistry()
+        registry.ingest_line(
+            "New client connected from 127.0.0.1:1000 as device "
+            "(p4, c1, k60).")
+        self.assertTrue(registry.ingest_line(
+            "Client device [127.0.0.1:1000] disconnected due to "
+            "protocol error."))
+        self.assertEqual(registry.online_count(), 0)
+
     def test_reconnect_replaces_old_session(self):
         registry = MQTTConnectionRegistry()
         registry.ingest_line(

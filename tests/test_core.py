@@ -42,10 +42,10 @@ from anhutoolbox.core.process_metrics import ProcessMetrics, ProcessUsage
 from anhutoolbox.toolbox.pages import (
     AmountTool, BarcodeTool, BaseTool, ChecksumTool, DiffTool, EncodeTool,
     HardwareInfoPage, JsonTool, NetworkTool, PacketCaptureTool, QRTool,
-    RegexTool, SortTool, TimestampTool,
+    RegexTool, SortTool, TimestampTool, chinese_to_amount,
 )
 from anhutoolbox.communication.workers import (
-    SerialReadWorker, TCPClientWorker, TCPServerWorker,
+    SerialReadWorker, TCPClientWorker, TCPServerWorker, _send_all,
 )
 
 # GUI 回归测试不启动真实 PowerShell/CIM 硬件探测，避免测试结束时
@@ -65,6 +65,39 @@ def close_window(window):
     window.close()
     window.deleteLater()
     APP.processEvents()
+
+
+class NonBlockingSendTests(unittest.TestCase):
+    def test_send_all_retries_partial_and_blocking_sends(self):
+        class FakeSocket:
+            def __init__(self):
+                self.output = bytearray()
+                self.calls = 0
+
+            def send(self, data):
+                self.calls += 1
+                if self.calls == 1:
+                    raise InterruptedError()
+                if self.calls == 2:
+                    raise BlockingIOError()
+                chunk = bytes(data[:2])
+                self.output.extend(chunk)
+                return len(chunk)
+
+        sock = FakeSocket()
+        with mock.patch(
+            "anhutoolbox.communication.workers.select.select",
+            return_value=([], [sock], []),
+        ):
+            sent = _send_all(sock, b"abcdef", timeout=1.0)
+        self.assertEqual(sent, 6)
+        self.assertEqual(bytes(sock.output), b"abcdef")
+
+    def test_send_all_reports_broken_connection(self):
+        sock = mock.Mock()
+        sock.send.return_value = 0
+        with self.assertRaises(ConnectionError):
+            _send_all(sock, b"abc", timeout=0.1)
 
 
 class ToolTests(unittest.TestCase):
@@ -673,6 +706,19 @@ class HexTests(unittest.TestCase):
             parse_hex_bytes("GG12")
         with self.assertRaises(ValueError):
             parse_hex_bytes("123")
+        with self.assertRaises(ValueError):
+            parse_hex_bytes("100x22")
+        self.assertEqual(parse_hex_bytes("0x01 0x02"), b"\x01\x02")
+
+    def test_chinese_amount_accepts_zero_placeholders(self):
+        from decimal import Decimal
+        self.assertEqual(chinese_to_amount("壹元零角伍分"), Decimal("1.05"))
+        self.assertEqual(chinese_to_amount("零元零角伍分"), Decimal("0.05"))
+        self.assertEqual(chinese_to_amount("壹元零角整"), Decimal("1"))
+        self.assertEqual(chinese_to_amount("壹元零分"), Decimal("1"))
+        self.assertEqual(chinese_to_amount("壹元伍角零分"), Decimal("1.5"))
+        with self.assertRaises(ValueError):
+            chinese_to_amount("壹元角伍分")
 
     def test_send_bar_rejects_invalid_hex(self):
         bar = SendBar()
@@ -827,7 +873,7 @@ class CommunicationTests(unittest.TestCase):
 
     def test_tcp_client_send_failure_disconnects(self):
         sock = mock.Mock()
-        sock.sendall.side_effect = OSError("send failed")
+        sock.send.side_effect = OSError("send failed")
         worker = TCPClientWorker()
         worker._connected = True
         worker._sock = sock
@@ -882,7 +928,7 @@ class CommunicationTests(unittest.TestCase):
 
     def test_failed_send_is_not_recorded_as_tx(self):
         sock = mock.Mock()
-        sock.sendall.side_effect = OSError("send failed")
+        sock.send.side_effect = OSError("send failed")
         sock.getsockname.return_value = ("127.0.0.1", 1234)
         with tempfile.TemporaryDirectory() as temp:
             window = MainWindow(temp)

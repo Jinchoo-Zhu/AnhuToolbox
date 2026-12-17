@@ -339,6 +339,8 @@ class EffectEngine(QObject):
             self._flies.clear()
             self._bfly.clear()
             self._hist.clear()
+            # 环境粒子已清空，重连后需要允许 _ensure_env 重新生成
+            self._env_ready = False
         self._sync_running()
 
     def play_link_burst(self):

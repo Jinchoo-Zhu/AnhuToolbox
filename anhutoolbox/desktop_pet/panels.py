@@ -764,7 +764,7 @@ class SettingsDialog(QDialog):
         snd_ly.addWidget(self.btn_snd_reset)
         snd_ly.addStretch(1)
         self.size = QSlider(Qt.Orientation.Horizontal)
-        self.size.setRange(80, 500)
+        self.size.setRange(80, 260)
         self.size_label = QLabel()
         szrow = QWidget()
         szl = QHBoxLayout(szrow)

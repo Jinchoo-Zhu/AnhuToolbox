@@ -4456,8 +4456,6 @@ class AIChatPage(QWidget):
         self._store = AIChatStore(
             os.path.join(self._data_dir, "ai_chat.db"))
         self._project_name = self._store.bootstrap_project("默认项目")
-        if self._project_name:
-            self._store.assign_unassigned_project(self._project_name)
         self._store.interrupt_running_agent_runs()
         self._worker = None
         self._closing = False
@@ -7304,36 +7302,47 @@ class AIChatPage(QWidget):
         self._busy = bool(busy)
         self._background_action = bool(
             self._busy and background_action)
-        view_busy = self._view_has_active_task()
-        # 下载等宿主后台动作不占用模型会话，允许用户继续调整当前会话设置。
-        session_interactive = not (
-            view_busy and not self._background_action)
-        global_interactive = not self._busy
-        # 生成任务属于具体会话。侧栏和当前未执行任务的会话保持可操作，
-        # 避免一个后台任务把整个安小护锁死。
-        self.busy_changed.emit(self._attachment_loading)
-        # 输入框始终可编辑，方便用户在生成、OCR 或下载期间先写下一条消息。
-        self._input.setEnabled(True)
-        self._input.setAcceptDrops(True)
-        self._attach_button.setEnabled(
-            session_interactive and not self._attachment_loading)
-        self._model_selector.setEnabled(global_interactive)
-        for widget in (
-                self._session_mode, self._session_permission,
-                self._session_project, self._session_folder_button):
-            widget.setEnabled(session_interactive)
-        config = AIChatConfig.from_settings(self._settings)
-        self._effort_button.setEnabled(
-            global_interactive and config.reasoning_enabled)
-        self._stop_button.setText(
-            "停止下载" if self._background_action else "停止生成")
-        self._stop_button.setEnabled(True)
-        self._stop_button.setVisible(view_busy)
-        self._send_button.setVisible(not view_busy)
-        self._sync_send_enabled()
-        self._refresh_agent_controls()
-        if not self._busy:
-            self._input.setFocus()
+        # 后台会话的异步回调里也会调用 _set_busy，此时运行时上下文指向
+        # 后台会话；但界面控件展示的是当前可见会话，必须在可见会话的
+        # 运行时上下文中计算按钮/输入框状态，避免后台回调覆盖可见会话状态。
+        previous_runtime_session = self._runtime_session_id
+        self._runtime_session_id = str(self._current_session_id or "")
+        try:
+            view_busy = self._view_has_active_task()
+            visible = self._visible_session_runtime()
+            visible_background = bool(
+                visible.busy and visible.background_action)
+            # 下载等宿主后台动作不占用模型会话，允许用户继续调整当前会话设置。
+            session_interactive = not (
+                view_busy and not visible_background)
+            global_interactive = not visible.busy
+            # 生成任务属于具体会话。侧栏和当前未执行任务的会话保持可操作，
+            # 避免一个后台任务把整个安小护锁死。
+            self.busy_changed.emit(self._attachment_loading)
+            # 输入框始终可编辑，方便用户在生成、OCR 或下载期间先写下一条消息。
+            self._input.setEnabled(True)
+            self._input.setAcceptDrops(True)
+            self._attach_button.setEnabled(
+                session_interactive and not self._attachment_loading)
+            self._model_selector.setEnabled(global_interactive)
+            for widget in (
+                    self._session_mode, self._session_permission,
+                    self._session_project, self._session_folder_button):
+                widget.setEnabled(session_interactive)
+            config = AIChatConfig.from_settings(self._settings)
+            self._effort_button.setEnabled(
+                global_interactive and config.reasoning_enabled)
+            self._stop_button.setText(
+                "停止下载" if visible_background else "停止生成")
+            self._stop_button.setEnabled(True)
+            self._stop_button.setVisible(view_busy)
+            self._send_button.setVisible(not view_busy)
+            self._sync_send_enabled()
+            self._refresh_agent_controls()
+            if not visible.busy:
+                self._input.setFocus()
+        finally:
+            self._runtime_session_id = previous_runtime_session
 
     @staticmethod
     def _run_status_value(run):
@@ -9205,26 +9214,33 @@ class AIChatPage(QWidget):
         else:
             self._set_busy(False)
 
-    def _current_task_session_id(self):
-        if self._active_agent_run_session_id:
-            return self._active_agent_run_session_id
-        if self._pending_action_session_id:
-            return self._pending_action_session_id
-        context = self._post_send_attachment_context
+    def _runtime_task_session_id(self, runtime):
+        if runtime.active_run_session_id:
+            return runtime.active_run_session_id
+        if runtime.agent.current_session_id:
+            return runtime.agent.current_session_id
+        context = runtime.post_send_attachment_context
         if isinstance(context, dict):
             return str(context.get("session_id") or "") or None
-        if self._busy and self._agent.session_id:
-            return self._agent.session_id
+        if runtime.busy and runtime.agent.session_id:
+            return runtime.agent.session_id
         return None
 
-    def _view_has_active_task(self):
-        if not self._busy:
+    def _runtime_has_active_task(self, runtime):
+        if not runtime.busy:
             return False
-        task_session = self._current_task_session_id()
+        task_session = self._runtime_task_session_id(runtime)
         return bool(
             task_session is None
             or task_session == self._current_session_id
         )
+
+    def _current_task_session_id(self):
+        return self._runtime_task_session_id(self._session_runtime())
+
+    def _view_has_active_task(self):
+        return self._runtime_has_active_task(
+            self._visible_session_runtime())
 
     def _session_controls_locked(self):
         return self._view_has_active_task()
@@ -9497,11 +9513,15 @@ class AIChatPage(QWidget):
         error = "请求失败：{}".format(message_text)
         if run_here and self._assistant_bubble is not None:
             partial = self._assistant_bubble.content.strip()
-            self._assistant_bubble.set_content(
-                partial + ("\n\n" if partial else "") + error)
+            content = partial + ("\n\n" if partial else "") + error
+            self._assistant_bubble.set_content(content)
             self._assistant_bubble.set_streaming(False)
             self._assistant_bubble.text_label.setStyleSheet(
                 "color:#C42B1C;")
+            if origin_session_id:
+                self._store.add_message(
+                    origin_session_id, "assistant", content)
+                self._reload_sessions(self._current_session_id)
         elif origin_session_id:
             self._store.add_message(
                 origin_session_id, "assistant", error)

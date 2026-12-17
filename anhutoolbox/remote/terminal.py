@@ -204,6 +204,8 @@ def encode_key_event(event: QKeyEvent):
         Qt.Key.Key_Backspace: b"\x7f",
         Qt.Key.Key_Escape: b"\x1b",
         Qt.Key.Key_Tab: b"\x1b[Z" if shift else b"\t",
+        # Windows/X11 的 Qt 会把 Shift+Tab 映射成 Key_Backtab。
+        Qt.Key.Key_Backtab: b"\x1b[Z",
         Qt.Key.Key_Up: b"\x1b[1;2A" if shift else b"\x1b[A",
         Qt.Key.Key_Down: b"\x1b[1;2B" if shift else b"\x1b[B",
         Qt.Key.Key_Right: b"\x1b[1;2C" if shift else b"\x1b[C",

@@ -1879,20 +1879,35 @@ def chinese_to_amount(text: str) -> Decimal:
             fraction_text = fraction_text[:-1]
         if "整" in fraction_text:
             raise ValueError("中文金额的“整”只能出现在末尾")
-        if fraction_text.startswith("零"):
-            fraction_text = fraction_text[1:]
-        if "角" in fraction_text:
-            jiao, fraction_text = fraction_text.split("角", 1)
-            if not jiao or jiao not in _CHINESE_DIGIT_VALUE:
+        rest = fraction_text
+        zero_placeholder = rest.startswith("零")
+        if zero_placeholder:
+            rest = rest[1:]
+        if zero_placeholder and rest.startswith("角"):
+            # “零角”占位：角位为 0，继续解析后面可能存在的分位。
+            rest = rest[1:]
+            zero_placeholder = rest.startswith("零")
+            if zero_placeholder:
+                rest = rest[1:]
+        elif "角" in rest:
+            jiao, rest = rest.split("角", 1)
+            if jiao not in _CHINESE_DIGIT_VALUE:
                 raise ValueError("角位必须是一位中文数字")
             fraction += Decimal(_CHINESE_DIGIT_VALUE[jiao]) / 10
-        if fraction_text:
-            if not fraction_text.endswith("分"):
+            zero_placeholder = rest.startswith("零")
+            if zero_placeholder:
+                rest = rest[1:]
+        if rest:
+            if rest == "分" and zero_placeholder:
+                rest = ""
+            elif rest.endswith("分"):
+                fen = rest[:-1]
+                if not fen or fen not in _CHINESE_DIGIT_VALUE:
+                    raise ValueError("分位必须是一位中文数字")
+                fraction += Decimal(_CHINESE_DIGIT_VALUE[fen]) / 100
+                rest = ""
+            else:
                 raise ValueError("分位格式错误")
-            fen = fraction_text[:-1]
-            if not fen or fen not in _CHINESE_DIGIT_VALUE:
-                raise ValueError("分位必须是一位中文数字")
-            fraction += Decimal(_CHINESE_DIGIT_VALUE[fen]) / 100
     return Decimal(yuan) + fraction
 
 
@@ -2823,6 +2838,7 @@ class NetworkTool(QWidget):
         self._capture_previous_interface = ""
         self._capture_interface_recheck_after_failure = False
         self._capture_temp_path = ""
+        self._capture_temp_files = []
         self._capture_save_path = ""
         self._capture_running = False
         self._capture_stopping = False
@@ -3360,6 +3376,7 @@ class NetworkTool(QWidget):
                 fd, path = tempfile.mkstemp(
                     prefix="anhutoolbox_capture_", suffix=".pcapng")
                 os.close(fd)
+                self._capture_temp_files.append(path)
             except OSError as exc:
                 show_error(self, "无法创建抓包文件", str(exc))
                 return
@@ -3998,6 +4015,17 @@ class NetworkTool(QWidget):
             self._recheck_capture_driver_after_failure()
         process.deleteLater()
 
+    def _cleanup_capture_temp_files(self):
+        """删除未勾选“保存到文件”时创建的临时抓包文件。"""
+        files, self._capture_temp_files = self._capture_temp_files, []
+        for path in files:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        if self._capture_temp_path in files:
+            self._capture_temp_path = ""
+
     # ---------- 端口扫描 ----------
     def _build_port_page(self):
         w = QWidget()
@@ -4385,6 +4413,7 @@ class NetworkTool(QWidget):
             self._capture_detail_proc = None
             self._capture_interface_proc = None
             self._capture_file_proc = None
+            self._cleanup_capture_temp_files()
         self._scan_cancel.set()
         self._scan_run += 1
         self._scan_running = False

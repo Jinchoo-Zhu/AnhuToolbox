@@ -798,6 +798,12 @@ class PetWidget(QWidget):
             self._corner_saved = (self.x(), self.y())
         self._corner = on
         if on:
+            # 进入全屏躲避前先终止仍在进行的移动/追光标等状态，
+            # 否则 _tick_move 会继续把宠物带离角落。
+            if self.state in (WALK, FLEE, CHASE, GO_SLEEP, HIDE):
+                self.roam_target = None
+                self.arrive_action = "base"
+                self.set_state(IDLE)
             self._extra_scale = 0.4
             self._last_path = ""
             self._play(STATE_GIF.get(self.state, "idle"))
@@ -860,7 +866,7 @@ class PetWidget(QWidget):
                  min(geo.bottom() - self.height() // 2 - 4, c.y()))
         self.roam_target = QPoint(int(tx - self.width() / 2), int(ty - self.height() / 2))
         self.arrive_action = "base"
-        self.set_state(HAPPY, 1700)
+        self.set_state(WALK)
         self.show_bubble(random.choice(FIND_WORDS))
         self._snd("chirp")
 

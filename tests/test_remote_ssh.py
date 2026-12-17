@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
 
 import asyncssh
 from PySide6.QtTest import QSignalSpy, QTest
@@ -18,7 +19,11 @@ from anhutoolbox.remote import (
     RemoteHostStore,
     SSHSessionWorker,
 )
-from anhutoolbox.remote.ssh import _known_host_target
+from anhutoolbox.remote.ssh import (
+    _disabled_agent_path,
+    _known_host_target,
+    open_strict_connection,
+)
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -233,7 +238,7 @@ class RemoteSSHRuntimeTests(unittest.TestCase):
             _known_host_target("example.com", 2222),
             "[example.com]:2222",
         )
-        self.assertEqual(_known_host_target("::1", 22), "[::1]")
+        self.assertEqual(_known_host_target("::1", 22), "::1")
         self.assertEqual(_known_host_target("::1", 2222), "[::1]:2222")
 
     def test_unknown_host_key_is_reported_before_authentication(self):
@@ -407,6 +412,67 @@ class RemoteSSHRuntimeTests(unittest.TestCase):
             worker.start()
             self.assertTrue(worker.wait(5000))
         connector.assert_not_awaited()
+
+
+class SSHConnectionOptionTests(unittest.TestCase):
+    class _Store:
+        def __init__(self, credentials):
+            self._credentials = credentials
+
+        def credentials(self, _host_id):
+            return self._credentials
+
+        def list_host_keys(self, _hostname, _port):
+            return []
+
+    def _connect_kwargs(self, credentials):
+        store = self._Store(credentials)
+        host = SimpleNamespace(
+            id="host-1", hostname="127.0.0.1", port=22, username="tester")
+
+        async def run():
+            stop_event = asyncio.Event()
+            return await open_strict_connection(store, host, stop_event)
+
+        connector = AsyncMock(return_value=object())
+        with patch(
+            "anhutoolbox.remote.ssh.asyncssh.connect", new=connector,
+        ):
+            asyncio.run(run())
+        connector.assert_awaited_once()
+        return connector.await_args.kwargs
+
+    def test_agent_auth_leaves_asyncssh_agent_enabled(self):
+        kwargs = self._connect_kwargs(SimpleNamespace(
+            auth_type="agent", password=None, private_key="",
+            private_key_path="", passphrase="",
+        ))
+        self.assertNotIn("client_keys", kwargs)
+        self.assertNotIn("agent_path", kwargs)
+        self.assertEqual(kwargs["preferred_auth"], ("publickey",))
+        self.assertTrue(isinstance(
+            kwargs["known_hosts"], asyncssh.SSHKnownHosts))
+        self.assertTrue(bool(kwargs["known_hosts"]))
+
+    def test_private_key_auth_disables_other_agent_keys(self):
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        kwargs = self._connect_kwargs(SimpleNamespace(
+            auth_type="private_key", password=None,
+            private_key=key.export_private_key("openssh").decode("utf-8"),
+            private_key_path="", passphrase="",
+        ))
+        self.assertEqual(len(kwargs["client_keys"]), 1)
+        self.assertEqual(kwargs["agent_path"], _disabled_agent_path())
+        self.assertFalse(os.path.exists(kwargs["agent_path"]))
+
+    def test_password_auth_does_not_create_agent_credentials(self):
+        kwargs = self._connect_kwargs(SimpleNamespace(
+            auth_type="password", password="secret",
+            private_key="", private_key_path="", passphrase="",
+        ))
+        self.assertEqual(kwargs["password"], "secret")
+        self.assertIsNone(kwargs["client_keys"])
+        self.assertEqual(kwargs["agent_identities"], [])
 
 
 if __name__ == "__main__":

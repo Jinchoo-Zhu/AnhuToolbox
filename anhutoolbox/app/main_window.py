@@ -2770,10 +2770,13 @@ class MainWindow(QMainWindow):
     def _on_mode_changed(self, mode: str):
         previous_mode = self._connection_mode
         if (
-            previous_mode in ("mqtt", "websocket")
+            not self._applying
+            and previous_mode in ("mqtt", "websocket")
             and self._active_worker is not None
             and self._active_worker.isRunning()
         ):
+            # _apply_profile 临时套用默认配置（如 _default_profile）时会触发
+            # 模式切换信号，此时不能断开正在运行的 MQTT/WebSocket 连接。
             self._on_disconnect(previous_mode)
         self._connection_mode = mode
         self.preset_panel.stop_loops()

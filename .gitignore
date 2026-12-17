@@ -40,3 +40,10 @@ AGENTS.md
 
 # 本地 Moltbook Agent 凭据
 .moltbook/
+
+# 测试与检查产生的临时文件和缓存
+/tmp????????/
+/git-safe-*/
+/git-sanitized-*/
+/.ruff_cache/
+data/.anhu_write_*

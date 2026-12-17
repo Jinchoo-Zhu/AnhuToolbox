@@ -1129,16 +1129,13 @@ class ImageAnnotationCanvas(QWidget):
         if annotation is None or self._drag_handle < 0:
             return
         point = self._clamped_image_point(widget_point)
-        delta = _rotate_point_about(
-            QPointF(
-                point.x() - self._drag_fixed.x(),
-                point.y() - self._drag_fixed.y(),
-            ),
-            QPointF(),
-            -annotation.rotation,
-        )
-        target_x = self._drag_fixed.x() + delta.x()
-        target_y = self._drag_fixed.y() + delta.y()
+        # 标注是绕其局部中心旋转的：先把光标换算回标注的局部坐标，
+        # 再在同一局部坐标系里按固定角点计算新矩形。
+        center = annotation.rotation_bounds().center()
+        local_point = _rotate_point_about(
+            point, center, -annotation.rotation)
+        target_x = local_point.x()
+        target_y = local_point.y()
         original = self._drag_bounds
         fixed = self._drag_fixed
         handle = self._drag_handle

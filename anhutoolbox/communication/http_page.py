@@ -922,6 +922,8 @@ class HTTPPage(QWidget):
             "body": "",
             "auth_type": "无",
             "auth_user": "",
+            "auth_password": "",
+            "auth_token": "",
             "response_example": "",
         }
 
@@ -955,7 +957,12 @@ class HTTPPage(QWidget):
                 self._mark_document_dirty)
 
     def _new_document_data(self, request=None, **values):
-        folder_id = values.get("folder_id") or self._current_folder_id
+        # 只有调用方未显式给出 folder_id 时（例如新建草稿）才沿用当前目录；
+        # 明确为 None 代表根目录，不能被当前展开的目录覆盖。
+        if "folder_id" in values:
+            folder_id = values.get("folder_id")
+        else:
+            folder_id = self._current_folder_id
         return {
             "api_id": values.get("api_id"),
             "folder_id": str(folder_id) if folder_id else None,
@@ -976,7 +983,8 @@ class HTTPPage(QWidget):
     def _sync_active_document(self):
         document = self._active_doc()
         if document is not None and not self._loading_document:
-            document["request"] = self._capture_request()
+            document["request"] = self._capture_request(
+                include_secrets=True)
             document["request_tab"] = self._request_tabs.currentIndex()
         return document
 
@@ -1088,9 +1096,9 @@ class HTTPPage(QWidget):
         document = self._active_doc()
         if document is None:
             return
-        document["request"] = self._capture_request()
         current_with_secrets = self._capture_request(
             include_secrets=True)
+        document["request"] = current_with_secrets
         api_id = str(document.get("api_id") or "")
         saved = next(
             (item for item in self._interfaces
@@ -1121,7 +1129,8 @@ class HTTPPage(QWidget):
         if old is not None:
             self._response_states[id(old)] = (
                 self._capture_response_state())
-            old["request"] = self._capture_request()
+            old["request"] = self._capture_request(
+                include_secrets=True)
             old["request_tab"] = self._request_tabs.currentIndex()
         self._active_document = index
         self._loading_document = True
@@ -1703,8 +1712,6 @@ class HTTPPage(QWidget):
         api_id = str(document.get("api_id") or secrets.token_hex(8))
         document["api_id"] = api_id
         document["dirty"] = False
-        document["folder_id"] = (
-            self._current_folder_id or document.get("folder_id"))
         record = {
             "id": api_id,
             "name": document["name"],
@@ -2633,6 +2640,7 @@ class HTTPPage(QWidget):
             "timeout": self._timeout.value(),
             "follow_redirects": self._follow.isChecked(),
             "verify_tls": self._verify.isChecked(),
+            "http_version": self._http_version.currentData(),
         }
         self._last_request = request
         self._request_document_key = id(document)
@@ -2699,6 +2707,17 @@ class HTTPPage(QWidget):
             None,
         )
         if origin_document is None:
+            # 请求所属接口已被关闭：结果不能写到其他接口，但必须解除
+            # 发送按钮的禁用状态并结束“请求中...”提示。
+            self._last_request = copy.deepcopy(origin_request or {})
+            self._btn_send.setEnabled(True)
+            self._status.setText("请求已结束")
+            self._status.setStyleSheet(
+                "QLabel#httpChip{color:#666666;background:#F0F0F0;"
+                "border-radius:10px;padding:3px 9px;font-size:12px;"
+                "font-weight:600;}")
+            self._console.appendPlainText("接口已关闭，请求结果已丢弃")
+            self.request_status.emit("HTTP 请求结束（接口已关闭）")
             return
         current_state = (
             self._capture_response_state()
@@ -3213,18 +3232,10 @@ class HTTPPage(QWidget):
     def snapshot(self):
         self._sync_active_document()
         current = self._capture_request()
+        # 凭据随文档/接口一起保存：ProjectManager 写盘时会用 DPAPI 加密
+        # auth_password / auth_token；顶层 current 仍不带凭据（旧字段兼容）。
         interfaces = copy.deepcopy(self._interfaces)
-        for item in interfaces:
-            request = item.get("request")
-            if isinstance(request, dict):
-                request.pop("auth_password", None)
-                request.pop("auth_token", None)
         documents = copy.deepcopy(self._documents)
-        for document in documents:
-            request = document.get("request")
-            if isinstance(request, dict):
-                request.pop("auth_password", None)
-                request.pop("auth_token", None)
         current["interfaces"] = interfaces
         current["folders"] = copy.deepcopy(self._folders)
         current["current_folder"] = self._current_folder_id

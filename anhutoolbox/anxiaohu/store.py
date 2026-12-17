@@ -422,6 +422,9 @@ class AIChatStore:
             return ""
         project_name = self.create_project(default_name)
         if project_name:
+            # 仅在首次初始化项目时把旧版未归属会话迁入默认项目；
+            # 之后用户明确选择的“默认工作区”(project_name='') 不再被覆盖。
+            self.assign_unassigned_project(project_name)
             self._set_meta_value(_PROJECTS_INITIALIZED_KEY, "1")
         return project_name
 

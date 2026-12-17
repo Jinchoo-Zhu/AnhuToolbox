@@ -9,7 +9,9 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPointF, QRect, QRectF  # noqa: E402
-from PySide6.QtGui import QColor, QImage  # noqa: E402
+from PySide6.QtGui import (
+    QColor, QImage, QPainter, QPainterPath, QPolygonF,
+)  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from anhutoolbox.screenshot.annotation import (  # noqa: E402
@@ -17,6 +19,7 @@ from anhutoolbox.screenshot.annotation import (  # noqa: E402
     _rotate_point,
     _star_polygon,
     compose_selection,
+    paint_annotations,
 )
 from anhutoolbox.screenshot.models import AnnotationTool  # noqa: E402
 
@@ -121,6 +124,65 @@ class AnnotationPropertyTests(unittest.TestCase):
         low_image = compose_selection(source, selection, [low])
         high_image = compose_selection(source, selection, [high])
         self.assertNotEqual(low_image, high_image)
+
+    def test_rotated_selection_preview_matches_export_clip(self) -> None:
+        size = 480
+        source = QImage(size, size, QImage.Format.Format_ARGB32)
+        for y in range(size):
+            for x in range(size):
+                source.setPixelColor(
+                    x, y,
+                    QColor((x * 3) % 256, (y * 5) % 256,
+                           ((x + y) * 7) % 256),
+                )
+        selection = QRect(140, 140, 200, 200)
+        rotation = 45.0
+        center = QRectF(selection).center()
+        polygon = QPolygonF([
+            _rotate_point(point, center, rotation)
+            for point in (
+                QRectF(selection).topLeft(),
+                QRectF(selection).topRight(),
+                QRectF(selection).bottomRight(),
+                QRectF(selection).bottomLeft(),
+            )
+        ])
+        clip = QPainterPath()
+        clip.addPolygon(polygon)
+        clip.closeSubpath()
+        point = QPointF(240, 360)
+        self.assertTrue(clip.contains(point))
+        self.assertFalse(selection.contains(point.toPoint()))
+
+        def preview(annotation):
+            image = source.copy()
+            painter = QPainter(image)
+            paint_annotations(
+                painter, [annotation], source, selection, clip)
+            painter.end()
+            return image
+
+        for annotation in (
+            Annotation(
+                AnnotationTool.SPOTLIGHT,
+                [QPointF(220, 220), QPointF(260, 260)],
+                width=4,
+            ),
+            Annotation(
+                AnnotationTool.MOSAIC,
+                [QPointF(228, 345), QPointF(252, 372)],
+                width=4,
+            ),
+        ):
+            exported = compose_selection(
+                source, QRect(0, 0, size, size), [annotation])
+            pixels = point.toPoint()
+            self.assertEqual(
+                preview(annotation).pixelColor(pixels),
+                exported.pixelColor(pixels),
+            )
+            self.assertNotEqual(
+                exported.pixelColor(pixels), source.pixelColor(pixels))
 
     def test_spotlight_outline_width_is_applied(self) -> None:
         source = _source()

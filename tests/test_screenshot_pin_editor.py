@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
 from anhutoolbox.screenshot.annotation import Annotation  # noqa: E402
 from anhutoolbox.screenshot.image_editor import (  # noqa: E402
     ImageAnnotationEditor,
+    _rotate_point_about,
 )
 from anhutoolbox.screenshot.models import AnnotationTool  # noqa: E402
 from anhutoolbox.screenshot.pin import (  # noqa: E402
@@ -469,6 +470,44 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         restored = canvas.annotations[0].geometry_bounds()
         self.assertAlmostEqual(restored.width(), 40.0)
         self.assertAlmostEqual(restored.height(), 30.0)
+
+    def test_rotated_annotation_resize_uses_rotation_local_coordinates(
+        self,
+    ) -> None:
+        dialog = self._new_dialog(_solid_image())
+        annotation = Annotation(
+            tool=AnnotationTool.RECTANGLE,
+            points=[QPointF(30, 30), QPointF(70, 50)],
+            color="#EF4444",
+            rotation=90,
+        )
+        dialog.add_annotation(annotation, select=True)
+        canvas = dialog.canvas
+        center = annotation.rotation_bounds().center()
+        start_point = canvas._selection_handle_points(annotation)[2]
+        target_local = QPointF(80, 55)
+        target_point = _rotate_point_about(
+            target_local, center, annotation.rotation)
+        start = canvas.image_to_widget(start_point).toPoint()
+        end = canvas.image_to_widget(target_point).toPoint()
+        QTest.mousePress(
+            canvas,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            start,
+        )
+        QTest.mouseMove(canvas, end)
+        QTest.mouseRelease(
+            canvas,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            end,
+        )
+        APP.processEvents()
+        bounds = canvas.annotations[0].geometry_bounds()
+        self.assertAlmostEqual(bounds.width(), 50.0, delta=1.5)
+        self.assertAlmostEqual(bounds.height(), 25.0, delta=1.5)
+        self.assertAlmostEqual(canvas.annotations[0].rotation, 90.0)
 
     def test_annotation_resize_tracks_each_mouse_move_without_accumulating(
         self,

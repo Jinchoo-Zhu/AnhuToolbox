@@ -711,8 +711,10 @@ def _postman_body(request):
                 for line in text.splitlines() if line
             ],
         }
-    if body_type in ("binary", "msgpack"):
-        return {"mode": body_type, "raw": text}
+    if body_type == "binary":
+        return {"mode": "binary", "binary": text}
+    if body_type == "msgpack":
+        return {"mode": "msgpack", "raw": text}
     language = str(request.get("raw_format") or "Text").lower()
     return {
         "mode": "raw",

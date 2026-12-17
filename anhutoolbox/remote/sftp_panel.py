@@ -846,6 +846,8 @@ class RemoteFileBrowser(QWidget):
                 type_item = QTableWidgetItem(type_text)
                 modified_item = QTableWidgetItem(_format_time(entry.mtime))
                 mode_item = QTableWidgetItem(str(entry.permissions))
+                mode_item.setData(
+                    Qt.ItemDataRole.UserRole, int(entry.mode))
                 owner_item = QTableWidgetItem(str(entry.owner))
                 for item in (
                     size_item,
@@ -1031,6 +1033,11 @@ class RemoteFileBrowser(QWidget):
         item = self.table.item(row, 0)
         if item is None:
             return None
+        mode_item = self.table.item(row, 4)
+        mode_value = (
+            mode_item.data(Qt.ItemDataRole.UserRole)
+            if mode_item is not None else None
+        )
         return {
             "path": str(item.data(Qt.ItemDataRole.UserRole)),
             "name": item.text().split("] ", 1)[-1],
@@ -1038,6 +1045,9 @@ class RemoteFileBrowser(QWidget):
                 item.data(Qt.ItemDataRole.UserRole + 1)),
             "is_symlink": bool(
                 item.data(Qt.ItemDataRole.UserRole + 2)),
+            "mode": (
+                int(mode_value) if isinstance(mode_value, int) else None
+            ),
         }
 
     def _selected_entries(self):
@@ -1240,8 +1250,11 @@ class RemoteFileBrowser(QWidget):
         entry = self._selected_entry()
         if entry is None:
             return
-        current = self.table.item(self.table.currentRow(), 4)
-        initial = current.text() if current is not None else "755"
+        mode_value = entry.get("mode")
+        initial = (
+            format(int(mode_value) & 0o7777, "o")
+            if isinstance(mode_value, int) else "755"
+        )
         value, accepted = QInputDialog.getText(
             self,
             "修改文件权限",

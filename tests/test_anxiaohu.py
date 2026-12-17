@@ -60,7 +60,7 @@ from anhutoolbox.anxiaohu.attachments import (
 )
 from anhutoolbox.anxiaohu.client import (
     AIChatConfig, AIChatWorker, ModelListWorker, build_messages,
-    build_system_prompt, endpoint_url, extract_model_ids,
+    build_system_prompt, compact_history, endpoint_url, extract_model_ids,
     estimate_tokens, extract_response_text, models_url,
     _open_stream_with_retry,
 )
@@ -1269,6 +1269,83 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertNotIn("OPENAI_API_KEY", environment)
         self.assertNotIn("must-not-leak", environment)
 
+    def test_stop_session_processes_releases_sandbox_once(self):
+        class FakeSandbox:
+            def __init__(self):
+                self.restored = []
+
+            def restore_workspace(self, root):
+                self.restored.append(root)
+
+        class FakeProcess:
+            sandbox_metadata = {"backend": "appcontainer"}
+
+            def __init__(self, controller, process_id):
+                self.controller = controller
+                self.process_id = process_id
+                self.closes = 0
+                self.deleted = False
+
+            def kill(self):
+                pass
+
+            def waitForFinished(self, _timeout):
+                # 模拟 QProcess.waitForFinished 同步派发 finished 信号。
+                self.controller._on_background_process_finished(
+                    self.process_id, 0)
+                return True
+
+            def readAllStandardOutput(self):
+                return b""
+
+            def close_sandbox(self):
+                self.closes += 1
+
+            def deleteLater(self):
+                self.deleted = True
+
+        with tempfile.TemporaryDirectory() as temp:
+            controller = AgentWorkspaceController()
+            try:
+                canonical = str(Path(temp).resolve())
+                sandbox = FakeSandbox()
+                controller._sandbox_by_root[canonical] = sandbox
+                controller._sandboxed_roots[canonical] = 2
+                first = FakeProcess(controller, "p1")
+                second = FakeProcess(controller, "p2")
+                controller._background_processes["p1"] = {
+                    "id": "p1",
+                    "session_id": "session-a",
+                    "workspace": temp,
+                    "process": first,
+                    "kill_timer": None,
+                    "output_bytes": bytearray(),
+                    "output_truncated": False,
+                }
+                controller._background_processes["p2"] = {
+                    "id": "p2",
+                    "session_id": "session-b",
+                    "workspace": temp,
+                    "process": second,
+                    "kill_timer": None,
+                    "output_bytes": bytearray(),
+                    "output_truncated": False,
+                }
+                controller._background_process_order = ["p1", "p2"]
+
+                controller.stop_session_processes("session-a")
+
+                self.assertEqual(first.closes, 1)
+                self.assertTrue(first.deleted)
+                self.assertEqual(
+                    controller._sandboxed_roots.get(canonical), 1)
+                self.assertEqual(sandbox.restored, [])
+                self.assertIn(
+                    "p2", controller._background_processes)
+            finally:
+                controller.deleteLater()
+                APP.processEvents()
+
     def test_background_processes_are_isolated_by_session(self):
         with tempfile.TemporaryDirectory() as temp:
             settings = {
@@ -2363,6 +2440,27 @@ class AttachmentTests(unittest.TestCase):
             self.assertIn("状态", word["text"])
             self.assertIn("在线", word["text"])
 
+            odt_path = os.path.join(temp, "设备手册.odt")
+            content_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<office:document-content '
+                'xmlns:office="urn:oasis:names:tc:opendocument:'
+                'xmlns:office:1.0" '
+                'xmlns:text="urn:oasis:names:tc:opendocument:'
+                'xmlns:text:1.0"><office:body><office:text>'
+                '<text:p>设备端口 <text:span>9527</text:span></text:p>'
+                '<text:p>状态 <text:s text:c="2"/>在线</text:p>'
+                '</office:text></office:body></office:document-content>'
+            )
+            with zipfile.ZipFile(odt_path, "w") as archive:
+                archive.writestr("content.xml", content_xml)
+            odt = load_attachment(odt_path)
+            self.assertEqual(odt["kind"], "document")
+            self.assertEqual(odt["document_type"], "OpenDocument 文档")
+            self.assertIn("设备端口 9527", odt["text"])
+            self.assertIn("状态", odt["text"])
+            self.assertIn("在线", odt["text"])
+
             pdf_path = os.path.join(temp, "接口说明.pdf")
             Path(pdf_path).write_bytes(b"%PDF-1.7\n")
 
@@ -2868,6 +2966,27 @@ class AIChatStoreTests(unittest.TestCase):
             finally:
                 reopened.close()
 
+    def test_bootstrap_migrates_legacy_sessions_only_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "ai_chat.db")
+            store = AIChatStore(path)
+            legacy = store.create_session("旧会话")
+            self.assertEqual(
+                store.bootstrap_project("默认项目"), "默认项目")
+            self.assertEqual(
+                store.session(legacy.id).project_name, "默认项目")
+            workspace = store.create_session("默认工作区会话")
+            store.close()
+
+            reopened = AIChatStore(path)
+            try:
+                self.assertEqual(
+                    reopened.bootstrap_project("默认项目"), "默认项目")
+                self.assertEqual(
+                    reopened.session(workspace.id).project_name, "")
+            finally:
+                reopened.close()
+
     def test_bootstrap_uses_existing_project_instead_of_recreating_default(self):
         with tempfile.TemporaryDirectory() as temp:
             store = AIChatStore(os.path.join(temp, "ai_chat.db"))
@@ -2908,6 +3027,26 @@ class AIChatClientTests(unittest.TestCase):
             [(item["role"], item["content"]) for item in messages[1:]],
             [("user", "问题"), ("assistant", "回答")],
         )
+
+    def test_compact_history_keeps_newest_older_messages(self):
+        history = [
+            {
+                "role": "user" if index % 2 == 0 else "assistant",
+                "content": "旧{}{}".format(index, "旧" * 28),
+            }
+            for index in range(5)
+        ]
+        history.append({"role": "user", "content": "最" * 300})
+        result = compact_history(history, 520)
+        summary_text = result[0]["content"]
+        self.assertIn("旧3", summary_text)
+        self.assertNotIn("旧0", summary_text)
+        self.assertNotIn("旧1", summary_text)
+        self.assertLess(
+            summary_text.index("更早内容已省略"),
+            summary_text.index("旧3"),
+        )
+        self.assertEqual(result[-1]["content"], "最" * 300)
 
     def test_extract_stream_and_non_stream_text(self):
         self.assertEqual(
@@ -3865,6 +4004,83 @@ class AIChatPageTests(unittest.TestCase):
                 self.assertEqual(
                     page._store.session(session_id).title,
                     "新的会话名",
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_default_workspace_session_survives_page_restart(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "默认工作区会话",
+                    project_name="",
+                    project_folder="",
+                )
+                session_id = session.id
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+            reopened = AIChatPage(temp)
+            try:
+                self.assertEqual(
+                    reopened._store.session(session_id).project_name, "")
+                self.assertIn(
+                    session_id,
+                    [item.id for item in reopened._store.sessions("")],
+                )
+            finally:
+                reopened.cleanup()
+                reopened.deleteLater()
+                APP.processEvents()
+
+    def test_background_session_finish_keeps_visible_busy_ui(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                first = page._store.create_session(
+                    "后台会话", project_name=page._project_name)
+                second = page._store.create_session(
+                    "前台会话", project_name=page._project_name)
+                page._current_session_id = second.id
+                page._set_busy(True)
+                page._run_in_session_runtime(
+                    first.id, page._set_busy, True)
+                page._run_in_session_runtime(
+                    first.id, page._set_busy, False)
+                self.assertFalse(page._stop_button.isHidden())
+                self.assertTrue(page._send_button.isHidden())
+                self.assertTrue(
+                    page._session_runtimes[second.id].busy)
+                self.assertFalse(
+                    page._session_runtimes[first.id].busy)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_visible_failure_persists_partial_output_and_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "失败会话", project_name=page._project_name)
+                page._current_session_id = session.id
+                page._load_current_session()
+                bubble = page._append_bubble("assistant", "部分输出")
+                bubble.set_streaming(True)
+                page._assistant_bubble = bubble
+                page._on_failed("连接中断")
+                messages = page._store.messages(session.id)
+                self.assertEqual(len(messages), 1)
+                self.assertEqual(messages[0].role, "assistant")
+                self.assertEqual(
+                    messages[0].content,
+                    "部分输出\n\n请求失败：连接中断",
                 )
             finally:
                 page.cleanup()

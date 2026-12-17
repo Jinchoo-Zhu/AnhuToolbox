@@ -1350,7 +1350,8 @@ class PetApp(QObject):
 
     def _preview_cursor_size(self, v):
         """设置面板拖动鼠标跟随宠大小滑块时实时预览。"""
-        self.cfg["cursor_size"] = int(v)
+        # 不能先写 cfg["cursor_size"]：set_size 会因值相同提前 return，
+        # 导致 _rescale 永远不执行。由 set_size 自身更新 cfg 并重缩放。
         try:
             self.cursor_pet.set_size(int(v))
         except Exception:

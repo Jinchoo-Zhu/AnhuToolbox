@@ -744,8 +744,15 @@ class Annotation:
             )
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
+        # 旋转选区预览时传入的 clip_path 是旋转后的选区多边形；边界必须
+        # 取 clip 的包围盒（非旋转选区时等于原 selection），否则旋转选区
+        # 超出原矩形的角落区域在预览里会漏画、与导出结果不一致。
+        boundary = (
+            clip_path.boundingRect() if clip_path is not None
+            else selection
+        )
         if self.tool is AnnotationTool.SPOTLIGHT:
-            self._paint_spotlight(painter, selection)
+            self._paint_spotlight(painter, boundary)
         elif self.tool is AnnotationTool.MOSAIC:
             center = self._local_bounds().center()
             if abs(self.rotation) >= 0.0001:
@@ -753,7 +760,7 @@ class Annotation:
                     _annotation_transform(center, self.rotation),
                     True,
                 )
-            self._paint_mosaic(painter, source_image, selection)
+            self._paint_mosaic(painter, source_image, boundary)
         elif self.tool is AnnotationTool.LENS:
             center = self._local_bounds().center()
             if abs(self.rotation) >= 0.0001:

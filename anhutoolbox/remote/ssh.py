@@ -4,6 +4,7 @@
 import asyncio
 from dataclasses import asdict, dataclass
 import os
+import tempfile
 import threading
 
 import asyncssh
@@ -92,10 +93,22 @@ def _candidate_from_key(hostname, port, key):
 def _known_host_target(hostname, port):
     host = str(hostname)
     if int(port) == 22:
-        return "[{}]".format(host) if ":" in host else host
+        # AsyncSSH 在默认端口时按不带端口形式匹配 known_hosts（IPv6 也不加
+        # 方括号），加了方括号会永远匹配不上。
+        return host
     # OpenSSH known_hosts requires brackets whenever a port is present,
     # including ordinary host names: [example.com]:2222.
     return "[{}]:{}".format(host, int(port))
+
+
+def _disabled_agent_path():
+    """返回一个不存在的 agent 路径，用于在私钥认证模式彻底禁用 SSH Agent。
+
+    AsyncSSH 2.24 没有“禁用 agent”的可选项：agent_path=None 会被归一成
+    空串，在 Windows 上仍会回退到系统默认 OpenSSH Agent。指向不存在的路径
+    后其内部连接失败会被当成“没有 agent 密钥”，不会混入 Agent 里的其它密钥。
+    """
+    return os.path.join(tempfile.gettempdir(), "anhutoolbox-no-ssh-agent")
 
 
 def known_host_lines(trusted_keys, hostname, port):
@@ -120,14 +133,14 @@ async def open_strict_connection(
     trusted_keys = store.list_host_keys(host.hostname, host.port)
     client = _StrictHostKeyClient(on_auth_banner)
     known_hosts_data = "\n".join(known_host_lines(
-        trusted_keys, host.hostname, host.port)).encode("utf-8")
+        trusted_keys, host.hostname, host.port))
     kwargs = {
         "host": host.hostname,
         "port": host.port,
         "username": host.username,
-        # A list[str] is interpreted by AsyncSSH as filenames. A bytes
-        # value keeps the trusted keys entirely in memory.
-        "known_hosts": known_hosts_data,
+        # 传 SSHKnownHosts 对象（即使为空也是真值），避免 AsyncSSH 在
+        # known_hosts 为空 bytes/list 时回退读取 ~/.ssh/known_hosts。
+        "known_hosts": asyncssh.SSHKnownHosts(known_hosts_data),
         # Manual validation below must still see a different algorithm so a
         # changed host key cannot masquerade as a first-seen key.
         "server_host_key_algs": "default",
@@ -165,12 +178,13 @@ async def open_strict_connection(
         kwargs.update({
             "client_keys": client_keys,
             "passphrase": credentials.passphrase or None,
-            "agent_identities": [],
+            "agent_path": _disabled_agent_path(),
             "preferred_auth": ("publickey",),
         })
     else:
         kwargs.update({
-            "client_keys": None,
+            # 不传 client_keys 时 AsyncSSH 才会启用 SSH Agent；传 None 会
+            # 关闭公钥认证并禁用 Agent，导致 Agent 认证必然失败。
             "preferred_auth": ("publickey",),
         })
 

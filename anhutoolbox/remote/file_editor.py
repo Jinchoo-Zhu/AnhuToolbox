@@ -344,7 +344,23 @@ class RemoteFileEditorDialog(QDialog):
         if self._saving_serial == serial:
             self._save_in_flight = False
         self._set_status("保存失败", "error")
-        self._pending_close = False
+        if self._pending_close:
+            # 关闭时保存失败（例如 SFTP 已断开）：不能把用户困在模态框里，
+            # 询问是否放弃修改后关闭。
+            self._pending_close = False
+            answer = QMessageBox.question(
+                self,
+                "远程文件保存失败",
+                "{}\n\n无法保存到远程文件。是否放弃未保存的修改并关闭？"
+                .format(message),
+                QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer == QMessageBox.StandardButton.Discard:
+                self._accepted_close = True
+                QTimer.singleShot(0, self.accept)
+            return
         QMessageBox.critical(
             self,
             "远程文件保存失败",
@@ -364,6 +380,9 @@ class RemoteFileEditorDialog(QDialog):
             self._pending_close = True
             self._save_timer.stop()
             self._flush_save()
+            if self._accepted_close:
+                event.accept()
+                return
             event.ignore()
             return
         self._accepted_close = True
