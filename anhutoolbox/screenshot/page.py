@@ -158,7 +158,7 @@ class ScreenshotPage(QWidget):
             ("copy", "选区复制", "框选后直接复制到剪贴板", False),
             ("save", "选区保存", "框选后按默认格式保存", False),
             ("pin", "选区贴图", "框选后置顶显示在桌面", False),
-            ("ocr", "截图识字", "框选后调用 Windows 离线 OCR", False),
+            ("ocr", "截图识字", "框选后使用内置高精度 OCR", False),
             ("ocr_copy", "识字并复制", "框选并识别文字，完成后直接复制结果", False),
             ("long", "滚动长截图", "框选滚动区域，自动拼接纵向内容", False),
             ("record", "区域录屏", "框选区域并调用系统录制后端", False),
@@ -443,7 +443,7 @@ class ScreenshotPage(QWidget):
         pin_ocr_layout = self._new_settings_tab("pin_ocr", "贴图与 OCR")
         pin_ocr_card, pin_ocr_form = _form_card(
             "贴图与 OCR",
-            "贴图可缩放、拖动和复制；OCR 使用系统离线语言包。",
+            "贴图可缩放、拖动和复制；OCR 默认使用内置离线识别引擎。",
         )
         self._add_check(
             pin_ocr_form, "pin_topmost", "贴图保持置顶")
@@ -461,7 +461,8 @@ class ScreenshotPage(QWidget):
             pin_ocr_form, "ocr_preserve_table",
             "识别到表格时保留列结构")
         note = _hint_label(
-            "OCR 仅支持 Windows 已安装的 OCR 语言包；"
+            "默认使用内置中英文离线 OCR；模型不可用时自动回退到 "
+            "Windows OCR 语言包。"
             "表格结果会以 Markdown 和 TSV 同时提供。")
         pin_ocr_form.addRow(note)
         pin_ocr_layout.addWidget(pin_ocr_card)

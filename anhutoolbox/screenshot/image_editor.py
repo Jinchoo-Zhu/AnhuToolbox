@@ -35,7 +35,7 @@ from .models import (
     AnnotationTool,
     normalize_annotation_tool,
 )
-from .overlay import CaptureToolbar
+from .overlay import CaptureTextEdit, CaptureToolbar
 from .hotkeys import HotkeyParseError
 from .shortcut_config import EDITOR_SHORTCUTS, normalize_shortcut
 
@@ -66,17 +66,6 @@ _RESIZE_HANDLE_CURSORS = (
     Qt.CursorShape.SizeVerCursor,
     Qt.CursorShape.SizeHorCursor,
 )
-_HIDDEN_TOOLBAR_ACTIONS = {
-    "旋转",
-    "长截图",
-    "录屏",
-    "OCR",
-    "贴图",
-    "保存",
-    "复制",
-    "×",
-    "✓",
-}
 _EDITOR_TOOL_ACTIONS = {
     "rect": AnnotationTool.RECTANGLE,
     "ellipse": AnnotationTool.ELLIPSE,
@@ -118,6 +107,7 @@ def _copy_annotation(annotation: Annotation) -> Annotation:
         tool=annotation.tool,
         points=[QPointF(point) for point in annotation.points],
         color=annotation.color,
+        background_color=annotation.background_color,
         width=annotation.width,
         filled=annotation.filled,
         line_style=annotation.line_style,
@@ -184,6 +174,8 @@ class ImageAnnotationCanvas(QWidget):
         self._selected_index: int | None = None
         self._tool = DEFAULT_ANNOTATION_TOOL
         self._color = color
+        self._text_color = "#FFFFFF"
+        self._text_background_color = color
         self._width = max(1, min(40, int(width)))
         self._font_size = 24
         self._text_bold = bool(text_bold)
@@ -200,11 +192,14 @@ class ImageAnnotationCanvas(QWidget):
         self._drag_changed = False
         self._drag_bounds = QRectF()
         self._drag_fixed = QPointF()
+        self._drag_original: Annotation | None = None
         self._drag_center = QPointF()
         self._drag_handle = -1
         self._drag_start_angle = 0.0
         self._drag_rotation = 0.0
-        self._text_point: QPointF | None = None
+        self._text_editor: CaptureTextEdit | None = None
+        self._active_text: Annotation | None = None
+        self._editing_text_index: int | None = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.CrossCursor)
@@ -231,6 +226,14 @@ class ImageAnnotationCanvas(QWidget):
         return [_copy_annotation(item) for item in self._annotations]
 
     @property
+    def text_color(self) -> str:
+        return self._text_color
+
+    @property
+    def text_background_color(self) -> str:
+        return self._text_background_color
+
+    @property
     def selected_annotation(self) -> Annotation | None:
         if self._selected_index is None:
             return None
@@ -239,10 +242,11 @@ class ImageAnnotationCanvas(QWidget):
         return _copy_annotation(self._annotations[self._selected_index])
 
     def set_tool(self, tool: AnnotationTool | str) -> None:
+        if self._text_editor is not None:
+            self._commit_text_editor()
         tool = normalize_annotation_tool(tool)
         self._tool = tool
         self._active = None
-        self._text_point = None
         self._clear_drag()
         self._set_selected_index(None)
         self.setCursor(Qt.CursorShape.CrossCursor)
@@ -256,6 +260,48 @@ class ImageAnnotationCanvas(QWidget):
             selected.color = color
             self._notify()
         self._color = color
+
+    def set_text_color(self, color: str) -> None:
+        color = QColor(color).name()
+        selected = self._selected()
+        if (
+            selected is not None
+            and selected.tool is AnnotationTool.TEXT
+            and selected.color != color
+        ):
+            self._record_undo()
+            selected.color = color
+            self._notify()
+        self._text_color = color
+        if self._active_text is not None and self._text_editor is not None:
+            self._active_text.color = color
+            self._text_editor.apply_annotation_style(
+                self._active_text,
+                scale=self._image_widget_scale(),
+            )
+            self._position_text_editor()
+            self.update()
+
+    def set_text_background_color(self, color: str) -> None:
+        color = QColor(color).name()
+        selected = self._selected()
+        if (
+            selected is not None
+            and selected.tool is AnnotationTool.TEXT
+            and selected.background_color != color
+        ):
+            self._record_undo()
+            selected.background_color = color
+            self._notify()
+        self._text_background_color = color
+        if self._active_text is not None and self._text_editor is not None:
+            self._active_text.background_color = color
+            self._text_editor.apply_annotation_style(
+                self._active_text,
+                scale=self._image_widget_scale(),
+            )
+            self._position_text_editor()
+            self.update()
 
     def set_width(self, width: int) -> None:
         width = max(1, min(40, int(width)))
@@ -274,6 +320,14 @@ class ImageAnnotationCanvas(QWidget):
             selected.font_size = size
             self._notify()
         self._font_size = size
+        if self._active_text is not None and self._text_editor is not None:
+            self._active_text.font_size = size
+            self._text_editor.apply_annotation_style(
+                self._active_text,
+                scale=self._image_widget_scale(),
+            )
+            self._position_text_editor()
+            self.update()
 
     def set_filled(self, filled: bool) -> None:
         filled = bool(filled)
@@ -327,28 +381,6 @@ class ImageAnnotationCanvas(QWidget):
             return False
         self._undo_stack.append(self._snapshot())
         self._restore(self._redo_stack.pop())
-        return True
-
-    def move_selected(self, action: str) -> bool:
-        if self._selected_index is None:
-            return False
-        if not 0 <= self._selected_index < len(self._annotations):
-            return False
-        if action == "front":
-            if self._selected_index == len(self._annotations) - 1:
-                return False
-            target = len(self._annotations) - 1
-        elif action == "back":
-            if self._selected_index == 0:
-                return False
-            target = 0
-        else:
-            return False
-        self._record_undo()
-        annotation = self._annotations.pop(self._selected_index)
-        self._annotations.insert(target, annotation)
-        self._set_selected_index(target)
-        self._notify()
         return True
 
     def export_image(self) -> QImage:
@@ -405,6 +437,11 @@ class ImageAnnotationCanvas(QWidget):
                          (point.y() - rect.top()) * scale_y)),
         )
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._text_editor is not None:
+            self._position_text_editor()
+
     def paintEvent(self, event) -> None:
         del event
         painter = QPainter(self)
@@ -427,9 +464,14 @@ class ImageAnnotationCanvas(QWidget):
         painter.setClipRect(rect)
         painter.translate(rect.topLeft())
         painter.scale(scale_x, scale_y)
+        visible_annotations = [
+            item
+            for index, item in enumerate(self._annotations)
+            if index != self._editing_text_index
+        ]
         paint_annotations(
             painter,
-            self._annotations,
+            visible_annotations,
             self._image,
             QRect(0, 0, self._image.width(), self._image.height()),
         )
@@ -536,6 +578,8 @@ class ImageAnnotationCanvas(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
+        if self._text_editor is not None:
+            self._commit_text_editor()
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         handle = self._selection_handle_at(event.position())
         if handle is not None and self._selected() is not None:
@@ -558,7 +602,7 @@ class ImageAnnotationCanvas(QWidget):
             return
         self._set_selected_index(None)
         if self._tool is AnnotationTool.TEXT:
-            self._text_point = QPointF(point)
+            self._open_text_editor(QPointF(point))
             event.accept()
             return
         if self._tool is AnnotationTool.NUMBER:
@@ -669,33 +713,6 @@ class ImageAnnotationCanvas(QWidget):
             self._update_hover_cursor(event.position())
             event.accept()
             return
-        if self._text_point is not None:
-            point = self._text_point
-            self._text_point = None
-            text, accepted = QInputDialog.getMultiLineText(
-                self,
-                "添加文字",
-                "文字内容：",
-                "",
-            )
-            if accepted and text.strip():
-                self.add_annotation(
-                    Annotation(
-                        tool=AnnotationTool.TEXT,
-                        points=[QPointF(point), QPointF(point)],
-                        color=self._color,
-                        width=self._width,
-                        text=text,
-                        font_size=self._font_size,
-                        shadow=self._text_shadow,
-                        outline=self._text_outline,
-                        bold=self._text_bold,
-                        italic=self._text_italic,
-                    ),
-                    select=True,
-                )
-            event.accept()
-            return
         if self._active is not None:
             annotation = self._active
             self._active = None
@@ -722,18 +739,12 @@ class ImageAnnotationCanvas(QWidget):
         annotation = self._annotations[index]
         self._set_selected_index(index)
         if annotation.tool is AnnotationTool.TEXT:
-            text, accepted = QInputDialog.getMultiLineText(
-                self,
-                "编辑文字",
-                "文字内容：",
-                annotation.text,
+            self._open_text_editor(
+                annotation=annotation,
+                index=index,
             )
-            if accepted and text.strip() and text != annotation.text:
-                self._record_undo()
-                annotation.text = text
-                self._notify()
-                event.accept()
-                return
+            event.accept()
+            return
         elif annotation.tool is AnnotationTool.NUMBER:
             value, accepted = QInputDialog.getInt(
                 self,
@@ -751,6 +762,148 @@ class ImageAnnotationCanvas(QWidget):
                 return
         self.update()
         event.accept()
+
+    def _image_widget_scale(self) -> float:
+        rect = self.image_rect()
+        return rect.width() / max(1, self._image.width())
+
+    def _open_text_editor(
+        self,
+        point: QPointF | None = None,
+        *,
+        annotation: Annotation | None = None,
+        index: int | None = None,
+    ) -> None:
+        if self._text_editor is not None:
+            self._commit_text_editor()
+        if annotation is not None:
+            active = _copy_annotation(annotation)
+            self._editing_text_index = index
+        else:
+            origin = QPointF(point or QPointF())
+            active = Annotation(
+                tool=AnnotationTool.TEXT,
+                points=[origin, origin],
+                color=self._text_color,
+                background_color=self._text_background_color,
+                width=self._width,
+                font_size=self._font_size,
+                shadow=self._text_shadow,
+                outline=self._text_outline,
+                bold=self._text_bold,
+                italic=self._text_italic,
+            )
+            active.anchor_text_top_left(origin)
+            self._editing_text_index = None
+        self._active_text = active
+        self._selected_index = None
+        editor = CaptureTextEdit(self)
+        editor.setObjectName("CaptureTextEditor")
+        editor.setPlaceholderText(
+            "输入文字；Ctrl+Enter 确认，Esc 取消")
+        editor.apply_annotation_style(
+            active,
+            scale=self._image_widget_scale(),
+        )
+        editor.setPlainText(active.text)
+        editor.commit_requested.connect(
+            lambda current=editor: self._commit_text_editor(current))
+        editor.cancel_requested.connect(
+            lambda current=editor: self._cancel_text_editor(current))
+        editor.textChanged.connect(self._on_text_editor_changed)
+        self._text_editor = editor
+        self._position_text_editor()
+        editor.show()
+        editor.setFocus(Qt.FocusReason.MouseFocusReason)
+        self.update()
+
+    def _position_text_editor(self) -> None:
+        editor = self._text_editor
+        active = self._active_text
+        if editor is None or active is None:
+            return
+        active.translate_text_within(
+            QRectF(
+                0.0,
+                0.0,
+                float(self._image.width()),
+                float(self._image.height()),
+            )
+        )
+        bounds = active.text_bubble_rect()
+        top_left = self.image_to_widget(bounds.topLeft())
+        bottom_right = self.image_to_widget(bounds.bottomRight())
+        editor.setGeometry(
+            max(0, int(round(top_left.x()))),
+            max(0, int(round(top_left.y()))),
+            max(18, int(round(bottom_right.x() - top_left.x()))),
+            max(16, int(round(bottom_right.y() - top_left.y()))),
+        )
+
+    def _on_text_editor_changed(self) -> None:
+        active = self._active_text
+        editor = self._text_editor
+        if active is None or editor is None:
+            return
+        active.text = editor.toPlainText()
+        active._path = None
+        self._position_text_editor()
+        self.update()
+
+    def commit_text_editor(self) -> bool:
+        return self._commit_text_editor()
+
+    def _commit_text_editor(
+        self,
+        editor: CaptureTextEdit | None = None,
+    ) -> bool:
+        if editor is not None and editor is not self._text_editor:
+            editor.deleteLater()
+            return False
+        editor = self._text_editor
+        active = self._active_text
+        index = self._editing_text_index
+        if editor is None or active is None:
+            return False
+        text = editor.toPlainText().strip()
+        self._text_editor = None
+        self._active_text = None
+        self._editing_text_index = None
+        editor.deleteLater()
+        if not text:
+            self._selected_index = index
+            self._notify()
+            return True
+        active.text = text
+        if index is not None and 0 <= index < len(self._annotations):
+            self._record_undo()
+            self._annotations[index] = _copy_annotation(active)
+            self._selected_index = index
+        else:
+            self._record_undo()
+            self._annotations.append(_copy_annotation(active))
+            self._selected_index = len(self._annotations) - 1
+        self._notify()
+        return True
+
+    def _cancel_text_editor(
+        self,
+        editor: CaptureTextEdit | None = None,
+    ) -> bool:
+        if editor is not None and editor is not self._text_editor:
+            editor.deleteLater()
+            return False
+        editor = self._text_editor
+        if editor is None:
+            return False
+        index = self._editing_text_index
+        self._text_editor = None
+        self._active_text = None
+        self._editing_text_index = None
+        editor.deleteLater()
+        self._selected_index = index
+        self._notify()
+        return True
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         action = self._shortcut_action(event)
@@ -828,6 +981,7 @@ class ImageAnnotationCanvas(QWidget):
         self._drag_changed = False
         self._drag_bounds = QRectF()
         self._drag_fixed = QPointF()
+        self._drag_original = None
         self._drag_center = QPointF()
         self._drag_handle = -1
         self._drag_start_angle = 0.0
@@ -927,6 +1081,7 @@ class ImageAnnotationCanvas(QWidget):
             return
         self._drag_index = self._selected_index
         self._drag_changed = False
+        self._drag_original = _copy_annotation(annotation)
         if handle == "rotate":
             bounds = annotation.rotation_bounds()
             self._drag_mode = "rotate"
@@ -1029,6 +1184,12 @@ class ImageAnnotationCanvas(QWidget):
         if not self._drag_changed:
             self._record_undo()
             self._drag_changed = True
+        if self._drag_original is not None:
+            annotation.points = [
+                QPointF(point)
+                for point in self._drag_original.points
+            ]
+            annotation._path = None
         annotation.resize_from(original, target)
         self.update()
         self.state_changed.emit()
@@ -1142,16 +1303,22 @@ class ImageAnnotationEditor(QDialog):
             default_width,
             self,
         )
-        for button in self._toolbar.findChildren(QPushButton):
-            if (
-                button is not self._toolbar.color_button
-                and button.text() in _HIDDEN_TOOLBAR_ACTIONS
-            ):
-                button.hide()
+        self._toolbar.set_default_text_colors(
+            self._canvas.text_color,
+            self._canvas.text_background_color,
+        )
+        for button, _tooltip in self._toolbar._image_action_buttons.values():
+            button.hide()
+        self._toolbar.close_button.hide()
+        self._toolbar.confirm_button.hide()
         self._toolbar.tool_changed.connect(self._canvas.set_tool)
         self._canvas.tool_requested.connect(self.select_tool)
         self._toolbar.annotation_action.connect(self._on_annotation_action)
         self._toolbar.color_changed.connect(self._canvas.set_color)
+        self._toolbar.background_color_changed.connect(
+            self._canvas.set_text_background_color)
+        self._toolbar.text_color_changed.connect(
+            self._canvas.set_text_color)
         self._toolbar.width_changed.connect(self._canvas.set_width)
         self._toolbar.font_changed.connect(self._canvas.set_font_size)
         self._toolbar.fill_changed.connect(self._canvas.set_filled)
@@ -1249,19 +1416,23 @@ class ImageAnnotationEditor(QDialog):
         return QImage(self._original)
 
     def accept(self) -> None:
+        self._canvas.commit_text_editor()
         self._result = self._canvas.export_image()
         self._result.setDevicePixelRatio(self._pixel_ratio)
         super().accept()
 
     def _on_annotation_action(self, action: str) -> None:
+        self._canvas.commit_text_editor()
         if action == "undo":
             self._canvas.undo()
         elif action == "redo":
             self._canvas.redo()
-        elif action in {"front", "back"}:
-            self._canvas.move_selected(action)
 
     def _sync_toolbar(self) -> None:
+        self._toolbar.set_default_text_colors(
+            self._canvas.text_color,
+            self._canvas.text_background_color,
+        )
         self._toolbar.set_annotation_selected(
             self._canvas.selected_annotation,
             has_undo=self._canvas.has_undo,

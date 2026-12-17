@@ -96,6 +96,19 @@ class _TrackingHotkeys(QObject):
         self.shutdown_called = True
 
 
+class _RetryingHotkeys(_TrackingHotkeys):
+    def __init__(self, _app=None, parent=None) -> None:
+        super().__init__(_app, parent)
+        self.results = [
+            {"capture": "F1 已被其他程序占用或系统拒绝"},
+            {},
+        ]
+
+    def sync(self, bindings):
+        self.sync_calls.append(tuple(item.action for item in bindings))
+        return self.results.pop(0) if self.results else {}
+
+
 class _FakeRecorder(QObject):
     finished = Signal(str, int)
     failed = Signal(str)
@@ -480,6 +493,27 @@ class ScreenshotControllerTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(hotkeys.sync_calls, [])
 
+    def test_occupied_hotkey_is_retried_until_registration_succeeds(self) -> None:
+        settings.set("screenshot.hotkey_capture", "F1")
+        with patch(
+            "anhutoolbox.screenshot.controller.ScreenshotHotkeys",
+            _RetryingHotkeys,
+        ):
+            controller = ScreenshotController(
+                self.temp.name, parent=self.host)
+        self.addCleanup(controller.shutdown)
+        hotkeys = controller._hotkeys
+        self.assertIsInstance(hotkeys, _RetryingHotkeys)
+        self.assertIn("capture", controller.hotkey_errors_state)
+        self.assertTrue(controller._hotkey_retry_timer.isActive())
+
+        errors = []
+        controller.hotkey_errors.connect(errors.append)
+        controller._retry_failed_hotkeys()
+        self.assertEqual(controller.hotkey_errors_state, {})
+        self.assertFalse(controller._hotkey_retry_timer.isActive())
+        self.assertEqual(errors[-1], {})
+
     def test_recording_start_failure_restores_host_window(self) -> None:
         messages = []
         self.controller.status.connect(
@@ -633,7 +667,9 @@ class ScreenshotControllerTests(unittest.TestCase):
         self.assertIsNone(self.controller._recorder)
         self.assertIsNone(self.controller._recording_hud)
 
-    def test_overlay_gets_editor_shortcuts_uia_and_remembered_tool(self) -> None:
+    def test_overlay_gets_editor_shortcuts_uia_without_remembered_tool(
+        self,
+    ) -> None:
         settings.set("screenshot.editor_copy", "F8")
         settings.set("screenshot.last_tool", "arrow")
         settings.set("screenshot.remember_tools", True)
@@ -663,8 +699,9 @@ class ScreenshotControllerTests(unittest.TestCase):
             self.controller._begin_capture(None)
         kwargs = overlay_class.call_args.kwargs
         self.assertIs(kwargs["uia_service"], fake_service)
-        self.assertTrue(kwargs["remember_tools"])
-        self.assertEqual(kwargs["initial_tool"], "arrow")
+        self.assertFalse(kwargs["remember_tools"])
+        self.assertTrue(kwargs["start_without_tool"])
+        self.assertNotIn("initial_tool", kwargs)
         self.assertEqual(kwargs["editor_shortcuts"]["copy"], "F8")
         self.assertFalse(kwargs["auto_copy_on_double_click"])
         self.assertFalse(kwargs["rotate_selection"])
@@ -677,9 +714,7 @@ class ScreenshotControllerTests(unittest.TestCase):
         self.assertEqual(kwargs["detect_mode"], "elements")
         self.assertEqual(kwargs["exit_ask_mode"], "right")
         self.assertEqual(kwargs["application_name"], "Demo_")
-        fake_overlay.tool_remembered.connect.assert_called_once_with(
-            self.controller._remember_tool,
-        )
+        fake_overlay.tool_remembered.connect.assert_not_called()
         self.controller._release_overlay()
         fake_overlay.shutdown.assert_called_once_with()
 
@@ -823,26 +858,46 @@ class ScreenshotControllerTests(unittest.TestCase):
         self.assertEqual(messages[-1][0], "文字贴图已在设置中关闭，请先在截图设置中启用。")
         self.assertTrue(messages[-1][1])
 
-    def test_controller_persists_last_tool_and_rolls_back_failed_save(self) -> None:
-        self.controller._remember_tool("arrow")
-        self.assertEqual(
-            settings.get("screenshot.last_tool"),
-            "arrow",
-        )
+    def test_reopening_capture_ignores_legacy_last_tool_and_saves_nothing(
+        self,
+    ) -> None:
+        settings.set("screenshot.last_tool", "arrow")
+        settings.set("screenshot.remember_tools", True)
         with patch(
+            "anhutoolbox.screenshot.controller.capture_virtual_desktop",
+            return_value=_frame(),
+        ), patch(
             "anhutoolbox.screenshot.controller.settings.save",
-            return_value=False,
-        ):
-            self.controller._remember_tool("pen")
-        self.assertEqual(
-            settings.get("screenshot.last_tool"),
-            "arrow",
-        )
-        self.controller._remember_tool("not-a-tool")
-        self.assertEqual(
-            settings.get("screenshot.last_tool"),
-            "arrow",
-        )
+        ) as save:
+            self.controller.capture_interactive()
+            overlay = self._wait_for_overlay()
+            self.assertIsNotNone(overlay)
+            self.assertIsNone(overlay.active_tool)
+            self.assertFalse(any(
+                button.isChecked()
+                for button in overlay._toolbar._tool_buttons.values()
+            ))
+
+            overlay._on_tool_changed("pen")
+            self.assertEqual(overlay.active_tool.value, "pen")
+            self.assertEqual(
+                settings.get("screenshot.last_tool"),
+                "arrow",
+            )
+            save.assert_not_called()
+            overlay.cancel()
+            self.app.processEvents()
+
+            self.controller.capture_interactive()
+            reopened = self._wait_for_overlay()
+            self.assertIsNot(reopened, overlay)
+            self.assertIsNone(reopened.active_tool)
+            self.assertFalse(any(
+                button.isChecked()
+                for button in reopened._toolbar._tool_buttons.values()
+            ))
+            reopened.cancel()
+            self.app.processEvents()
 
     def test_gif_recording_overrides_format_and_disables_audio(self) -> None:
         with patch(

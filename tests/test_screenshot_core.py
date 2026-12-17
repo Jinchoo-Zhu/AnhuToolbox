@@ -9,7 +9,7 @@ import unittest
 from ctypes import wintypes
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -50,13 +50,17 @@ from anhutoolbox.screenshot.monitors import (
 )
 from anhutoolbox.screenshot.overlay import CaptureOverlay
 from anhutoolbox.screenshot.ocr import (
+    OcrError,
     OcrLine,
     OcrResult,
     OcrWord,
+    _lines_from_rapidocr_output,
     _line_from_winrt,
     _ocr_scale,
     _OcrImageGeometry,
     _prepare_ocr_image,
+    _prepare_rapidocr_image,
+    _rapidocr_scale,
     clean_ocr_text,
     ocr_table,
     recognize_image,
@@ -163,6 +167,55 @@ class AnnotationTests(unittest.TestCase):
         self.assertEqual(translated.points[1], QPointF(30, 45))
         self.assertEqual(translated.width, 8)
         self.assertEqual(translated.line_style, "dash")
+
+    def test_text_bubble_paints_background_and_separate_text_color(self):
+        source = make_image(220, 120)
+        text = Annotation(
+            AnnotationTool.TEXT,
+            [QPointF(30, 60), QPointF(30, 60)],
+            color="#FFEE00",
+            background_color="#1D4ED8",
+            text="测试",
+            font_size=36,
+            bold=True,
+            shadow=False,
+            outline=False,
+        )
+        bubble = text.text_bubble_rect()
+        self.assertGreater(
+            bubble.width(),
+            text.text_bounds().width(),
+        )
+        self.assertGreater(
+            bubble.height(),
+            text.text_bounds().height(),
+        )
+        composed = compose_selection(
+            source, QRect(0, 0, 220, 120), [text])
+        background = composed.pixelColor(
+            int(bubble.left()) + 2,
+            int(bubble.center().y()),
+        )
+        self.assertEqual(
+            background.rgb(),
+            QColor("#1D4ED8").rgb(),
+        )
+        yellow = QColor("#FFEE00")
+        yellow_pixels = sum(
+            composed.pixelColor(x, y).rgb() == yellow.rgb()
+            for y in range(composed.height())
+            for x in range(composed.width())
+        )
+        self.assertGreater(yellow_pixels, 10)
+        self.assertEqual(
+            text.translated(QPointF(5, 7)).background_color,
+            "#1D4ED8",
+        )
+        self.assertEqual(
+            text.scaled_to_canvas(
+                QPointF(), 1.5, 1.5).background_color,
+            "#1D4ED8",
+        )
 
 
 class OverlayTests(unittest.TestCase):
@@ -379,6 +432,42 @@ class CoordinateAndHotkeyTests(unittest.TestCase):
         finally:
             hotkeys.shutdown()
 
+    def test_hotkey_sync_retries_only_failed_binding(self):
+        user32 = MagicMock()
+        user32.RegisterHotKey.side_effect = [True, False, True]
+        hotkeys = ScreenshotHotkeys(APP)
+        bindings = [
+            HotkeyBinding("capture", "F1"),
+            HotkeyBinding("pin", "F2"),
+        ]
+        try:
+            with (
+                patch(
+                    "anhutoolbox.screenshot.hotkeys.winapi.IS_WINDOWS",
+                    True,
+                ),
+                patch(
+                    "anhutoolbox.screenshot.hotkeys.ctypes.windll.user32",
+                    user32,
+                ),
+            ):
+                first = hotkeys.sync(bindings)
+                self.assertIn("pin", first)
+                self.assertNotIn("capture", first)
+                self.assertEqual(hotkeys.registered_actions, ("capture",))
+                user32.UnregisterHotKey.reset_mock()
+
+                second = hotkeys.sync(bindings)
+                self.assertEqual(second, {})
+                self.assertEqual(
+                    hotkeys.registered_actions,
+                    ("capture", "pin"),
+                )
+                user32.UnregisterHotKey.assert_not_called()
+                self.assertEqual(user32.RegisterHotKey.call_count, 3)
+        finally:
+            hotkeys.shutdown()
+
 
 class OcrAndLongCaptureTests(unittest.TestCase):
     def test_clean_ocr_text_removes_spaces_around_chinese_punctuation(self):
@@ -415,6 +504,14 @@ class OcrAndLongCaptureTests(unittest.TestCase):
         self.assertEqual(
             _ocr_scale(60, 30),
             4.0,
+        )
+        self.assertEqual(
+            _ocr_scale(399, 389),
+            1.5,
+        )
+        self.assertAlmostEqual(
+            _ocr_scale(229, 44),
+            400 / 229,
         )
         self.assertLessEqual(
             _ocr_scale(1920, 1080),
@@ -455,6 +552,128 @@ class OcrAndLongCaptureTests(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_rapidocr_preprocessing_keeps_rgb_and_upscales_small_crops(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source_path = Path(temporary) / "transparent.png"
+            Image.new(
+                "RGBA",
+                (60, 30),
+                (0, 0, 0, 0),
+            ).save(source_path)
+            prepared, geometry = _prepare_rapidocr_image(str(source_path))
+            self.assertEqual(prepared.mode, "RGB")
+            self.assertEqual(prepared.size, (120, 60))
+            self.assertEqual(prepared.getpixel((10, 10)), (255, 255, 255))
+            self.assertEqual(geometry.width, 60)
+            self.assertEqual(geometry.height, 30)
+            self.assertEqual(geometry.scale_x, 2.0)
+            self.assertEqual(geometry.scale_y, 2.0)
+            self.assertEqual(geometry.padding, 0)
+        self.assertEqual(_rapidocr_scale(312, 26), 2.0)
+        self.assertEqual(_rapidocr_scale(1920, 1080), 1.0)
+
+    def test_rapidocr_lines_preserve_mixed_text_and_table_columns(self):
+        geometry = _OcrImageGeometry(
+            width=320,
+            height=80,
+            scale_x=2.0,
+            scale_y=2.0,
+            padding=0,
+        )
+        mixed = SimpleNamespace(
+            boxes=[
+                [[2, 4], [18, 4], [18, 28], [2, 28]],
+                [[16, 4], [180, 4], [180, 28], [16, 28]],
+                [[174, 4], [300, 4], [300, 28], [174, 28]],
+            ],
+            txts=(
+                "2、",
+                "MySQL-更新文档及安装包",
+                "(mysql8和navicat17)",
+            ),
+            scores=(0.99, 0.99, 0.99),
+        )
+        lines = _lines_from_rapidocr_output(mixed, geometry)
+        self.assertEqual(
+            lines[0].text,
+            "2、MySQL-更新文档及安装包 (mysql8和navicat17)",
+        )
+
+        table = SimpleNamespace(
+            boxes=[
+                [[20, 10], [70, 10], [70, 30], [20, 30]],
+                [[120, 10], [160, 10], [160, 30], [120, 30]],
+                [[20, 50], [90, 50], [90, 70], [20, 70]],
+                [[120, 50], [150, 50], [150, 70], [120, 70]],
+            ],
+            txts=("名称", "数量", "交换机", "12"),
+            scores=(0.99, 0.99, 0.99, 0.99),
+        )
+        table_lines = _lines_from_rapidocr_output(table, geometry)
+        markdown, tsv = ocr_table(table_lines)
+        self.assertIn("| 名称 | 数量 |", markdown)
+        self.assertEqual(tsv.splitlines()[1], "交换机\t12")
+
+    def test_rapidocr_lines_remove_duplicate_overlapping_boundary_token(self):
+        geometry = _OcrImageGeometry(
+            width=230,
+            height=40,
+            scale_x=2.0,
+            scale_y=2.0,
+            padding=0,
+        )
+        output = SimpleNamespace(
+            boxes=[
+                [[5, 8], [80, 11], [78, 49], [3, 46]],
+                [[118, 6], [313, 6], [313, 53], [118, 53]],
+                [[290, 8], [421, 8], [421, 53], [290, 52]],
+                [[3, 46], [105, 45], [105, 79], [3, 79]],
+                [[123, 48], [211, 48], [211, 79], [123, 79]],
+            ],
+            txts=(
+                "作者：",
+                "Jinchoo Zhu | J",
+                "Jerry Lyu",
+                "版本号：",
+                "V1.2.2",
+            ),
+            scores=(0.99, 0.99, 0.99, 0.99, 0.99),
+            word_results=(
+                (
+                    ("作", 0.99, [[15, 8], [37, 9], [36, 47], [14, 46]]),
+                    ("者", 0.99, [[40, 9], [61, 10], [59, 48], [39, 47]]),
+                    ("：", 0.99, [[61, 10], [79, 11], [78, 49], [59, 48]]),
+                ),
+                (
+                    ("Jinchoo", 0.99, [[122, 6], [223, 6], [223, 53], [122, 53]]),
+                    ("Zhu", 0.99, [[231, 6], [278, 6], [278, 53], [231, 53]]),
+                    ("|", 0.99, [[286, 6], [301, 6], [301, 53], [286, 53]]),
+                    ("J", 0.99, [[302, 6], [313, 6], [313, 53], [302, 53]]),
+                ),
+                (
+                    ("Jerry", 0.99, [[301, 8], [359, 8], [359, 53], [301, 53]]),
+                    ("Lyu", 0.99, [[368, 8], [411, 8], [411, 53], [368, 53]]),
+                ),
+                (
+                    ("版", 0.99, [[9, 45], [34, 45], [34, 80], [9, 80]]),
+                    ("本", 0.99, [[37, 45], [61, 45], [61, 80], [37, 80]]),
+                    ("号", 0.99, [[61, 45], [84, 45], [84, 80], [61, 80]]),
+                    ("：", 0.99, [[84, 45], [105, 45], [105, 80], [84, 80]]),
+                ),
+                (
+                    ("V1.2.2", 0.99, [[135, 48], [203, 48], [203, 79], [135, 79]]),
+                ),
+            ),
+        )
+
+        lines = _lines_from_rapidocr_output(output, geometry)
+
+        self.assertEqual(
+            lines[0].text,
+            "作者：Jinchoo Zhu | Jerry Lyu",
+        )
+        self.assertEqual(lines[1].text, "版本号：V1.2.2")
+
     def test_line_from_winrt_uses_configured_coordinate_geometry(self):
         geometry = _OcrImageGeometry(
             width=100,
@@ -481,7 +700,49 @@ class OcrAndLongCaptureTests(unittest.TestCase):
         self.assertEqual(line.rect, QRect(10, 5, 20, 10))
         self.assertEqual(line.words[0].rect, QRect(10, 5, 20, 10))
 
-    def test_recognize_image_preprocesses_and_removes_its_temp_file(self):
+    def test_recognize_image_uses_rapidocr_primary(self):
+        image = QImage(120, 48, QImage.Format.Format_ARGB32)
+        image.fill(QColor(0, 0, 0, 0))
+        observed = {}
+
+        class FakeEngine:
+            def __call__(self, prepared, **kwargs):
+                observed["mode"] = prepared.mode
+                observed["size"] = prepared.size
+                observed["return_word_box"] = kwargs.get("return_word_box")
+                return SimpleNamespace(
+                    boxes=[
+                        [[20, 10], [70, 10], [70, 30], [20, 30]],
+                        [[120, 10], [160, 10], [160, 30], [120, 30]],
+                        [[20, 50], [90, 50], [90, 70], [20, 70]],
+                        [[120, 50], [150, 50], [150, 70], [120, 70]],
+                    ],
+                    txts=("名称", "数量", "交换机", "12"),
+                    scores=(0.99, 0.99, 0.99, 0.99),
+                )
+
+        with (
+            patch(
+                "anhutoolbox.screenshot.ocr._get_rapidocr_engine",
+                return_value=FakeEngine(),
+            ),
+            patch(
+                "anhutoolbox.screenshot.ocr._recognize_image_bytes",
+            ) as windows_recognize,
+        ):
+            result = recognize_image(image)
+
+        self.assertEqual(result.engine, "rapidocr")
+        self.assertEqual(result.text, "名称数量\n交换机 12")
+        self.assertEqual(result.language, "zh-Hans-CN")
+        self.assertIn("| 名称 | 数量 |", result.table_markdown)
+        self.assertEqual(result.table_tsv.splitlines()[1], "交换机\t12")
+        self.assertEqual(observed["mode"], "RGB")
+        self.assertEqual(observed["size"], (240, 96))
+        self.assertTrue(observed["return_word_box"])
+        windows_recognize.assert_not_called()
+
+    def test_recognize_image_falls_back_to_windows_on_rapidocr_error(self):
         image = QImage(120, 48, QImage.Format.Format_ARGB32)
         image.fill(QColor(0, 0, 0, 0))
         observed = {}
@@ -498,18 +759,45 @@ class OcrAndLongCaptureTests(unittest.TestCase):
                 "zh-Hans-CN"
             )
 
-        with patch(
-            "anhutoolbox.screenshot.ocr._recognize_image_bytes",
-            fake_recognize,
+        with (
+            patch(
+                "anhutoolbox.screenshot.ocr._recognize_with_rapidocr",
+                side_effect=RuntimeError("rapidocr model missing"),
+            ),
+            patch(
+                "anhutoolbox.screenshot.ocr._recognize_image_bytes",
+                fake_recognize,
+            ),
         ):
             result = recognize_image(image, "zh-Hans-CN")
 
         self.assertEqual(result.text, "识别结果")
+        self.assertEqual(result.engine, "windows")
+        self.assertIn("rapidocr model missing", result.warnings[-1])
         self.assertEqual(observed["language"], "zh-Hans-CN")
         self.assertEqual(observed["mode"], "L")
-        self.assertEqual(observed["size"], (120 * 4 + 32, 48 * 4 + 32))
+        self.assertEqual(observed["size"], (432, 192))
         self.assertEqual(observed["background"], 255)
         self.assertFalse(Path(observed["path"]).exists())
+
+    def test_recognize_image_reports_both_engine_failures(self):
+        image = QImage(40, 20, QImage.Format.Format_ARGB32)
+        image.fill(QColor("white"))
+        with (
+            patch(
+                "anhutoolbox.screenshot.ocr._recognize_with_rapidocr",
+                side_effect=RuntimeError("模型缺失"),
+            ),
+            patch(
+                "anhutoolbox.screenshot.ocr._recognize_image_bytes",
+                side_effect=OcrError("系统未安装语言包"),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                OcrError,
+                "内置 OCR 不可用",
+            ):
+                recognize_image(image)
 
     def test_ocr_table_requires_and_formats_aligned_columns(self):
         lines = (

@@ -88,6 +88,20 @@ class ImageAnnotationEditorTests(unittest.TestCase):
             ].isChecked()
         )
 
+    def test_image_editor_hides_recognize_text_action(self) -> None:
+        dialog = self._new_dialog(_solid_image())
+        button, _tooltip = dialog.toolbar._image_action_buttons["ocr"]
+        self.assertEqual(button.text(), "识别文字")
+        self.assertTrue(button.isHidden())
+        self.assertTrue(dialog.toolbar.close_button.isHidden())
+        self.assertTrue(dialog.toolbar.confirm_button.isHidden())
+        self.assertFalse(
+            dialog.toolbar.undo_button.icon().isNull())
+        self.assertFalse(
+            dialog.toolbar._tool_buttons[
+                AnnotationTool.RECTANGLE
+            ].icon().isNull())
+
     def test_drag_draw_exports_annotated_image_at_original_pixel_ratio(
         self,
     ) -> None:
@@ -205,16 +219,16 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         dialog.select_tool(AnnotationTool.TEXT)
         canvas = dialog.canvas
         point = canvas.image_to_widget(QPointF(70.0, 80.0)).toPoint()
-        with patch(
-            "anhutoolbox.screenshot.image_editor.QInputDialog.getMultiLineText",
-            return_value=("样式文字", True),
-        ):
-            QTest.mouseClick(
-                canvas,
-                Qt.MouseButton.LeftButton,
-                Qt.KeyboardModifier.NoModifier,
-                point,
-            )
+        QTest.mouseClick(
+            canvas,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            point,
+        )
+        editor = canvas._text_editor
+        self.assertIsNotNone(editor)
+        editor.setPlainText("样式文字")
+        self.assertTrue(canvas.commit_text_editor())
         APP.processEvents()
         self.assertEqual(canvas.annotation_count, 1)
         annotation = canvas.annotations[0]
@@ -222,6 +236,95 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         self.assertTrue(annotation.italic)
         self.assertFalse(annotation.shadow)
         self.assertTrue(annotation.outline)
+        self.assertEqual(annotation.text, "样式文字")
+        self.assertTrue(annotation.background_color)
+
+    def test_text_editor_is_inline_and_double_click_edits_in_place(self) -> None:
+        original = _solid_image(360, 240, color="#E2E8F0")
+        dialog = self._new_dialog(original)
+        dialog.select_tool(AnnotationTool.TEXT)
+        canvas = dialog.canvas
+        point = canvas.image_to_widget(QPointF(70.0, 80.0)).toPoint()
+        QTest.mouseClick(
+            canvas,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            point,
+        )
+        editor = canvas._text_editor
+        self.assertIsNotNone(editor)
+        self.assertIn("background: #e11d48", editor.styleSheet())
+        editor.setPlainText("原位文字")
+        APP.processEvents()
+        self.assertTrue(canvas.commit_text_editor())
+        self.assertEqual(canvas.annotation_count, 1)
+        annotation = canvas.annotations[0]
+        self.assertEqual(annotation.background_color, "#E11D48")
+        self.assertEqual(annotation.color, "#FFFFFF")
+
+        center = canvas.image_to_widget(
+            annotation.text_bubble_rect().center(),
+        ).toPoint()
+        QTest.mouseDClick(
+            canvas,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            center,
+        )
+        APP.processEvents()
+        editor = canvas._text_editor
+        self.assertIsNotNone(editor)
+        self.assertEqual(editor.toPlainText(), "原位文字")
+        self.assertIn("background: #e11d48", editor.styleSheet())
+        editor.setPlainText("直接修改")
+        self.assertTrue(canvas.commit_text_editor())
+        APP.processEvents()
+        self.assertEqual(canvas.annotation_count, 1)
+        self.assertEqual(canvas.annotations[0].text, "直接修改")
+        self.assertEqual(
+            canvas.annotations[0].background_color,
+            "#E11D48",
+        )
+
+    def test_clicking_blank_area_creates_separate_text_annotations(self) -> None:
+        dialog = self._new_dialog(_solid_image(360, 240))
+        dialog.select_tool(AnnotationTool.TEXT)
+        canvas = dialog.canvas
+        APP.processEvents()
+
+        def click(x, y):
+            point = canvas.image_to_widget(QPointF(x, y)).toPoint()
+            QTest.mouseClick(
+                canvas,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+                point,
+            )
+            APP.processEvents()
+
+        click(70, 80)
+        self.assertIsNotNone(canvas._text_editor)
+        self.assertEqual(canvas._text_editor.toPlainText(), "")
+        canvas._text_editor.setPlainText("第一段")
+        APP.processEvents()
+
+        click(230, 160)
+        self.assertEqual(
+            [item.text for item in canvas.annotations],
+            ["第一段"],
+        )
+        self.assertIsNotNone(canvas._text_editor)
+        self.assertEqual(canvas._text_editor.toPlainText(), "")
+
+        canvas._text_editor.setPlainText("第二段")
+        APP.processEvents()
+        click(280, 60)
+        self.assertEqual(
+            [item.text for item in canvas.annotations],
+            ["第一段", "第二段"],
+        )
+        self.assertIsNotNone(canvas._text_editor)
+        self.assertEqual(canvas._text_editor.toPlainText(), "")
 
     def test_editor_uses_configured_tool_and_undo_shortcuts(self) -> None:
         original = _solid_image(360, 240, color="#E2E8F0")
@@ -264,7 +367,7 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         )
         self.assertEqual(canvas.annotation_count, 0)
 
-    def test_undo_redo_delete_and_layer_order(self) -> None:
+    def test_undo_redo_and_delete(self) -> None:
         dialog = self._new_dialog(_solid_image())
         dialog.add_annotation(
             Annotation(
@@ -291,12 +394,6 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         self.assertEqual(canvas.annotation_count, 1)
         self.assertTrue(canvas.undo())
         self.assertTrue(canvas.selected_annotation is not None)
-        self.assertFalse(canvas.move_selected("front"))
-        self.assertTrue(canvas.move_selected("back"))
-        self.assertEqual(
-            canvas.annotations[0].tool,
-            AnnotationTool.ELLIPSE,
-        )
 
     def test_direct_border_drag_moves_an_existing_annotation_and_undoes(
         self,
@@ -372,6 +469,46 @@ class ImageAnnotationEditorTests(unittest.TestCase):
         restored = canvas.annotations[0].geometry_bounds()
         self.assertAlmostEqual(restored.width(), 40.0)
         self.assertAlmostEqual(restored.height(), 30.0)
+
+    def test_annotation_resize_tracks_each_mouse_move_without_accumulating(
+        self,
+    ) -> None:
+        dialog = self._new_dialog(_solid_image())
+        dialog.add_annotation(
+            Annotation(
+                tool=AnnotationTool.RECTANGLE,
+                points=[QPointF(20, 20), QPointF(60, 50)],
+                color="#EF4444",
+            ),
+            select=True,
+        )
+        canvas = dialog.canvas
+        start = canvas.image_to_widget(QPointF(60, 50)).toPoint()
+        QTest.mousePress(
+            canvas,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            start,
+        )
+        for image_point in (
+            QPointF(90, 65),
+            QPointF(110, 75),
+            QPointF(75, 60),
+            QPointF(100, 70),
+        ):
+            target = canvas.image_to_widget(image_point).toPoint()
+            QTest.mouseMove(canvas, target)
+            APP.processEvents()
+            bounds = canvas.annotations[0].geometry_bounds()
+            self.assertAlmostEqual(bounds.right(), image_point.x(), delta=0.8)
+            self.assertAlmostEqual(bounds.bottom(), image_point.y(), delta=0.8)
+        QTest.mouseRelease(
+            canvas,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            canvas.image_to_widget(QPointF(100, 70)).toPoint(),
+        )
+        APP.processEvents()
 
     def test_selected_annotation_rotates_and_snaps_to_right_angle(self) -> None:
         dialog = self._new_dialog(_solid_image())

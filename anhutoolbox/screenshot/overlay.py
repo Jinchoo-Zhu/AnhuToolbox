@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from collections.abc import Mapping
 from math import atan2, degrees, hypot
 
@@ -23,6 +24,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QIcon,
     QImage,
     QKeyEvent,
     QKeySequence,
@@ -42,6 +44,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -51,6 +54,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..ui.styles import _find_assets_dir
 from ..ui.ui_tokens import (
     COLOR_BORDER,
     COLOR_DANGER,
@@ -102,6 +106,11 @@ _SELECTION_ROTATE_DISTANCE = 28
 _MIN_SELECTION = 8
 _MIN_ANNOTATION_SIZE = 6
 _MAGNIFIER_SIZE = 116
+_CAPTURE_TOOL_ICON_SIZE = 18
+_CAPTURE_HISTORY_ICON_SIZE = 22
+_CAPTURE_ACTION_ICON_SIZE = 16
+_CAPTURE_CLOSE_ICON_SIZE = 15
+_CAPTURE_CONFIRM_ICON_SIZE = 21
 _HANDLE_SIGNS = (
     (-1, -1),
     (0, -1),
@@ -146,6 +155,55 @@ _EDITOR_TOOL_ACTIONS = {
     "spotlight": AnnotationTool.SPOTLIGHT,
     "lens": AnnotationTool.LENS,
 }
+
+
+def _screenshot_asset_path(filename: str) -> str:
+    return os.path.join(_find_assets_dir(), "screenshot", filename)
+
+
+def _capture_state_icon(
+    name: str,
+    *,
+    size: int = _CAPTURE_TOOL_ICON_SIZE,
+) -> QIcon:
+    """Build a QIcon with normal, hover/selected and disabled artwork."""
+
+    base_path = _screenshot_asset_path(f"{name}.svg")
+    if not os.path.isfile(base_path):
+        return QIcon()
+    active_path = _screenshot_asset_path(f"{name}_active.svg")
+    disabled_path = _screenshot_asset_path(f"{name}_disabled.svg")
+    if not os.path.isfile(active_path):
+        active_path = base_path
+    if not os.path.isfile(disabled_path):
+        disabled_path = base_path
+    icon = QIcon()
+    icon_size = QSize(size, size)
+    for path, mode, state in (
+        (base_path, QIcon.Mode.Normal, QIcon.State.Off),
+        (active_path, QIcon.Mode.Normal, QIcon.State.On),
+        (active_path, QIcon.Mode.Active, QIcon.State.Off),
+        (active_path, QIcon.Mode.Active, QIcon.State.On),
+        (disabled_path, QIcon.Mode.Disabled, QIcon.State.Off),
+        (disabled_path, QIcon.Mode.Disabled, QIcon.State.On),
+    ):
+        icon.addFile(path, icon_size, mode, state)
+    return icon
+
+
+def _capture_single_icon(
+    filename: str,
+    *,
+    size: int = _CAPTURE_ACTION_ICON_SIZE,
+) -> QIcon:
+    path = _screenshot_asset_path(filename)
+    if not os.path.isfile(path):
+        return QIcon()
+    icon = QIcon()
+    icon.addFile(path, QSize(size, size))
+    return icon
+
+
 _NUDGE_KEYS = {
     Qt.Key.Key_Left: (-1, 0),
     Qt.Key.Key_Right: (1, 0),
@@ -335,6 +393,26 @@ def _annotation_bounds_polygon(annotation: Annotation) -> QPolygonF:
     ])
 
 
+def _rotated_rect_corners(
+    rect: QRectF,
+    degrees_value: float,
+) -> tuple[QPointF, QPointF, QPointF, QPointF]:
+    rect = QRectF(rect).normalized()
+    corners = (
+        rect.topLeft(),
+        rect.topRight(),
+        rect.bottomRight(),
+        rect.bottomLeft(),
+    )
+    if abs(degrees_value) < 0.0001:
+        return corners
+    center = rect.center()
+    return tuple(
+        _rotate_point_about(point, center, degrees_value)
+        for point in corners
+    )
+
+
 def _magnifier_sample_count(zoom: int, size: int = _MAGNIFIER_SIZE) -> int:
     """Return an odd source-pixel width that matches the requested zoom."""
 
@@ -351,9 +429,60 @@ class CaptureTextEdit(QPlainTextEdit):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._commit_timer = QTimer(self)
         self._commit_timer.setSingleShot(True)
         self._commit_timer.timeout.connect(self.commit_requested.emit)
+
+    def apply_annotation_style(
+        self,
+        annotation: Annotation,
+        *,
+        scale: float = 1.0,
+    ) -> None:
+        """Match the live editor pixel-for-pixel with the painted text box."""
+
+        scale = max(0.1, float(scale))
+        font = annotation._text_font()
+        font.setPointSizeF(max(1.0, font.pointSizeF() * scale))
+        self.setFont(font)
+        self.document().setDocumentMargin(
+            annotation.text_padding() * scale)
+        foreground = QColor(annotation.color).name()
+        background = (
+            QColor(annotation.background_color).name()
+            if annotation.background_color else "transparent"
+        )
+        radius = max(
+            1, int(round(annotation.text_corner_radius() * scale)))
+        selection_background = (
+            "rgba(255, 255, 255, 90)"
+            if annotation.background_color
+            else COLOR_PRIMARY_SOFT
+        )
+        self.setStyleSheet(
+            f"""
+            QPlainTextEdit#CaptureTextEditor {{
+                color: {foreground};
+                background: {background};
+                border: none;
+                border-radius: {radius}px;
+                padding: 0;
+                selection-background-color: {selection_background};
+                selection-color: {foreground};
+                placeholder-text-color: {foreground};
+            }}
+            QPlainTextEdit#CaptureTextEditor > QWidget {{
+                background: transparent;
+                border: none;
+            }}
+            """
+        )
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -381,6 +510,8 @@ class CaptureToolbar(QFrame):
     image_action = Signal(str)
     annotation_action = Signal(str)
     color_changed = Signal(str)
+    background_color_changed = Signal(str)
+    text_color_changed = Signal(str)
     width_changed = Signal(int)
     font_changed = Signal(int)
     fill_changed = Signal(bool)
@@ -389,6 +520,7 @@ class CaptureToolbar(QFrame):
     _TOOLS = (
         (AnnotationTool.RECTANGLE, "□", "矩形"),
         (AnnotationTool.ELLIPSE, "○", "椭圆"),
+        (AnnotationTool.STAR, "★", "星形"),
         (AnnotationTool.LINE, "╱", "直线"),
         (AnnotationTool.ARROW, "↗", "箭头"),
         (AnnotationTool.PEN, "✎", "画笔"),
@@ -398,7 +530,6 @@ class CaptureToolbar(QFrame):
         (AnnotationTool.NUMBER, "①", "序号"),
         (AnnotationTool.SPOTLIGHT, "◉", "聚光灯"),
         (AnnotationTool.LENS, "◎", "放大镜"),
-        (AnnotationTool.STAR, "★", "星形"),
     )
 
     def __init__(self, color: str, width: int, parent=None) -> None:
@@ -462,6 +593,7 @@ class CaptureToolbar(QFrame):
                 color: {COLOR_DANGER};
                 background: transparent;
                 border-color: transparent;
+                padding: 0;
                 font-size: 18px;
                 font-weight: 600;
             }}
@@ -474,6 +606,7 @@ class CaptureToolbar(QFrame):
                 color: {COLOR_SUCCESS};
                 background: transparent;
                 border-color: transparent;
+                padding: 0;
                 font-size: 18px;
                 font-weight: 700;
             }}
@@ -511,6 +644,7 @@ class CaptureToolbar(QFrame):
         self._tool_group = QButtonGroup(self)
         self._tool_group.setExclusive(True)
         self._tool_buttons: dict[AnnotationTool, QToolButton] = {}
+        self._current_tool = DEFAULT_ANNOTATION_TOOL
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 5, 6, 5)
@@ -519,7 +653,18 @@ class CaptureToolbar(QFrame):
         tool_row.setSpacing(2)
         for index, (tool, label, tip) in enumerate(self._TOOLS):
             button = QToolButton(self)
-            button.setText(label)
+            icon = _capture_state_icon(
+                f"capture_tool_{tool.value}")
+            if icon.isNull():
+                button.setText(label)
+            else:
+                button.setIcon(icon)
+                button.setIconSize(
+                    QSize(_CAPTURE_TOOL_ICON_SIZE,
+                          _CAPTURE_TOOL_ICON_SIZE)
+                )
+                button.setToolButtonStyle(
+                    Qt.ToolButtonStyle.ToolButtonIconOnly)
             button.setToolTip(tip)
             button.setCheckable(True)
             button.setAutoRaise(False)
@@ -533,23 +678,21 @@ class CaptureToolbar(QFrame):
         self._tool_buttons[DEFAULT_ANNOTATION_TOOL].setChecked(True)
 
         tool_row.addSpacing(5)
-        self.undo_button = self._small_button("↶", "撤销")
-        self.redo_button = self._small_button("↷", "重做")
-        self.front_button = self._small_button("上移", "标注上移一层")
-        self.back_button = self._small_button("下移", "标注下移一层")
+        self.undo_button = self._icon_button(
+            "capture_undo",
+            "撤销",
+            "↶",
+            icon_size=_CAPTURE_HISTORY_ICON_SIZE,
+        )
+        self.redo_button = self._icon_button(
+            "capture_redo", "重做", "↷")
         self.undo_button.clicked.connect(
             lambda: self.annotation_action.emit("undo"))
         self.redo_button.clicked.connect(
             lambda: self.annotation_action.emit("redo"))
-        self.front_button.clicked.connect(
-            lambda: self.annotation_action.emit("front"))
-        self.back_button.clicked.connect(
-            lambda: self.annotation_action.emit("back"))
         for button in (
             self.undo_button,
             self.redo_button,
-            self.front_button,
-            self.back_button,
         ):
             tool_row.addWidget(button)
         tool_row.addStretch(1)
@@ -564,10 +707,35 @@ class CaptureToolbar(QFrame):
         self.color_button.clicked.connect(self._choose_color)
         property_row.addWidget(self.color_button)
 
+        self.text_background_label = QLabel("背景", self)
+        property_row.addWidget(self.text_background_label)
+        self.text_background_button = QPushButton(self)
+        self.text_background_button.setFixedSize(34, 28)
+        self.text_background_button.setToolTip("文字背景颜色")
+        self._text_background_color = QColor(color)
+        self._default_text_background_color = QColor(color)
+        self._set_text_background_button(color)
+        self.text_background_button.clicked.connect(
+            self._choose_text_background_color)
+        property_row.addWidget(self.text_background_button)
+
+        self.text_color_label = QLabel("文字", self)
+        property_row.addWidget(self.text_color_label)
+        self.text_color_button = QPushButton(self)
+        self.text_color_button.setFixedSize(34, 28)
+        self.text_color_button.setToolTip("文字颜色")
+        self._text_color = QColor("#FFFFFF")
+        self._default_text_color = QColor("#FFFFFF")
+        self._set_text_color_button("#FFFFFF")
+        self.text_color_button.clicked.connect(self._choose_text_color)
+        property_row.addWidget(self.text_color_button)
+
         self.width_combo = QComboBox(self)
         self._default_width = max(1, min(40, int(width)))
         self._default_font_size = 24
-        for value in sorted({2, 4, 8, 12, self._default_width}):
+        for value in sorted(
+            set(range(2, 13)) | {self._default_width}
+        ):
             self.width_combo.addItem(f"{value}px", value)
         self.width_combo.setCurrentIndex(self.width_combo.findData(
             self._default_width))
@@ -577,7 +745,7 @@ class CaptureToolbar(QFrame):
         property_row.addWidget(self.width_combo)
 
         self.font_combo = QComboBox(self)
-        for value in (16, 24, 36):
+        for value in range(10, 41, 2):
             self.font_combo.addItem(f"{value}号", value)
         self.font_combo.setCurrentIndex(self.font_combo.findData(24))
         self.font_combo.currentIndexChanged.connect(
@@ -607,7 +775,7 @@ class CaptureToolbar(QFrame):
             ("rotate", "旋转", "顺时针旋转选区 90°"),
             ("long", "长截图", "滚动长截图"),
             ("record", "录屏", "录制选区"),
-            ("ocr", "OCR", "识别文字"),
+            ("ocr", "识别文字", "识别文字"),
             ("pin", "贴图", "贴到桌面"),
             ("save", "保存", "保存"),
             ("copy", "复制", "复制"),
@@ -620,23 +788,47 @@ class CaptureToolbar(QFrame):
             )
             property_row.addWidget(button)
             self._image_action_buttons[action] = (button, tip)
-        self.close_button = QPushButton("×", self)
+        self.close_button = QPushButton(self)
         self.close_button.setObjectName("CaptureCloseButton")
         self.close_button.setFixedSize(30, 28)
         self.close_button.setToolTip("取消 Esc")
+        close_icon = _capture_single_icon(
+            "capture_close.svg",
+            size=_CAPTURE_CLOSE_ICON_SIZE,
+        )
+        if close_icon.isNull():
+            self.close_button.setText("×")
+        else:
+            self.close_button.setIcon(close_icon)
+            self.close_button.setIconSize(
+                QSize(_CAPTURE_CLOSE_ICON_SIZE,
+                      _CAPTURE_CLOSE_ICON_SIZE)
+            )
         self.close_button.clicked.connect(
             lambda: self.image_action.emit("cancel"))
         property_row.addWidget(self.close_button)
-        self.confirm_button = QPushButton("✓", self)
+        self.confirm_button = QPushButton(self)
         self.confirm_button.setObjectName("CaptureConfirmButton")
         self.confirm_button.setFixedSize(30, 28)
         self.confirm_button.setToolTip("完成并复制（Enter）")
+        confirm_icon = _capture_single_icon(
+            "capture_confirm.svg",
+            size=_CAPTURE_CONFIRM_ICON_SIZE,
+        )
+        if confirm_icon.isNull():
+            self.confirm_button.setText("✓")
+        else:
+            self.confirm_button.setIcon(confirm_icon)
+            self.confirm_button.setIconSize(
+                QSize(_CAPTURE_CONFIRM_ICON_SIZE,
+                      _CAPTURE_CONFIRM_ICON_SIZE)
+            )
         self.confirm_button.clicked.connect(
             lambda: self.image_action.emit("complete"))
         property_row.addWidget(self.confirm_button)
         property_row.addStretch(1)
         root.addLayout(property_row)
-        self._update_property_visibility(DEFAULT_ANNOTATION_TOOL, False)
+        self._update_property_visibility(DEFAULT_ANNOTATION_TOOL)
 
     def set_shortcut_hints(
         self,
@@ -709,12 +901,63 @@ class CaptureToolbar(QFrame):
             button.setMinimumWidth(42)
         return button
 
+    def _icon_button(
+        self,
+        icon_name: str,
+        tooltip: str,
+        fallback_text: str,
+        *,
+        icon_size: int = _CAPTURE_TOOL_ICON_SIZE,
+    ) -> QToolButton:
+        button = QToolButton(self)
+        button.setToolTip(tooltip)
+        icon = _capture_state_icon(icon_name, size=icon_size)
+        if icon.isNull():
+            button.setText(fallback_text)
+        else:
+            button.setIcon(icon)
+            button.setIconSize(
+                QSize(icon_size, icon_size)
+            )
+            button.setToolButtonStyle(
+                Qt.ToolButtonStyle.ToolButtonIconOnly)
+        return button
+
     def _set_color_button(self, color: str) -> None:
         self._color = QColor(color)
         self.color_button.setStyleSheet(
             f"QPushButton {{ background: {self._color.name()}; "
             f"border: 2px solid {COLOR_BORDER}; border-radius: 5px; }}"
         )
+
+    def _set_text_background_button(self, color: str) -> None:
+        if not color:
+            self._text_background_color = QColor()
+            self.text_background_button.setStyleSheet(
+                f"QPushButton {{ background: transparent; "
+                f"border: 2px dashed {COLOR_BORDER}; border-radius: 5px; }}"
+            )
+            return
+        self._text_background_color = QColor(color)
+        self.text_background_button.setStyleSheet(
+            f"QPushButton {{ background: {self._text_background_color.name()}; "
+            f"border: 2px solid {COLOR_BORDER}; border-radius: 5px; }}"
+        )
+
+    def _set_text_color_button(self, color: str) -> None:
+        self._text_color = QColor(color)
+        self.text_color_button.setStyleSheet(
+            f"QPushButton {{ background: {self._text_color.name()}; "
+            f"border: 2px solid {COLOR_BORDER}; border-radius: 5px; }}"
+        )
+
+    def set_default_text_colors(
+        self,
+        text_color: str,
+        background_color: str,
+    ) -> None:
+        self._default_text_color = QColor(text_color)
+        self._default_text_background_color = QColor(background_color)
 
     def _choose_color(self) -> None:
         chosen = QColorDialog.getColor(
@@ -723,12 +966,43 @@ class CaptureToolbar(QFrame):
             self._set_color_button(chosen.name())
             self.color_changed.emit(chosen.name())
 
-    def set_tool(self, tool: AnnotationTool | str) -> None:
+    def _choose_text_background_color(self) -> None:
+        initial = self._text_background_color
+        if not initial.isValid():
+            initial = QColor(DEFAULT_COLORS[0])
+        chosen = QColorDialog.getColor(
+            initial, self, "选择文字背景颜色")
+        if chosen.isValid():
+            self._set_text_background_button(chosen.name())
+            self.background_color_changed.emit(chosen.name())
+
+    def _choose_text_color(self) -> None:
+        chosen = QColorDialog.getColor(
+            self._text_color, self, "选择文字颜色")
+        if chosen.isValid():
+            self._set_text_color_button(chosen.name())
+            self.text_color_changed.emit(chosen.name())
+
+    def set_tool(
+        self,
+        tool: AnnotationTool | str | None,
+    ) -> None:
+        if tool is None or (
+            isinstance(tool, str) and not tool.strip()
+        ):
+            self._current_tool = None
+            self._tool_group.setExclusive(False)
+            for button in self._tool_buttons.values():
+                button.setChecked(False)
+            self._tool_group.setExclusive(True)
+            self._update_property_visibility(None)
+            return
         tool = normalize_annotation_tool(tool)
+        self._current_tool = tool
         button = self._tool_buttons.get(tool)
         if button is not None:
             button.setChecked(True)
-        self._update_property_visibility(tool, self.front_button.isEnabled())
+        self._update_property_visibility(tool)
 
     def set_annotation_selected(
         self,
@@ -739,9 +1013,11 @@ class CaptureToolbar(QFrame):
     ) -> None:
         self.undo_button.setEnabled(has_undo)
         self.redo_button.setEnabled(has_redo)
-        self.front_button.setEnabled(annotation is not None)
-        self.back_button.setEnabled(annotation is not None)
         if annotation is None:
+            self._set_text_color_button(
+                self._default_text_color.name())
+            self._set_text_background_button(
+                self._default_text_background_color.name())
             with (
                 QSignalBlocker(self.width_combo),
                 QSignalBlocker(self.font_combo),
@@ -754,8 +1030,14 @@ class CaptureToolbar(QFrame):
                     self._default_font_size)
                 if font_index >= 0:
                     self.font_combo.setCurrentIndex(font_index)
+            self._update_property_visibility(self._current_tool)
             return
-        self._set_color_button(annotation.color)
+        if annotation.tool is AnnotationTool.TEXT:
+            self._set_text_color_button(annotation.color)
+            self._set_text_background_button(
+                annotation.background_color)
+        else:
+            self._set_color_button(annotation.color)
         with (
             QSignalBlocker(self.width_combo),
             QSignalBlocker(self.font_combo),
@@ -771,12 +1053,11 @@ class CaptureToolbar(QFrame):
             if style_index >= 0:
                 self.style_combo.setCurrentIndex(style_index)
             self.fill_button.setChecked(annotation.filled)
-        self._update_property_visibility(annotation.tool, True)
+        self._update_property_visibility(annotation.tool)
 
     def _update_property_visibility(
         self,
-        tool: AnnotationTool,
-        has_annotation: bool,
+        tool: AnnotationTool | None,
     ) -> None:
         shape_tools = {
             AnnotationTool.RECTANGLE,
@@ -787,8 +1068,15 @@ class CaptureToolbar(QFrame):
             AnnotationTool.LINE,
             AnnotationTool.ARROW,
         }
-        self.fill_button.setVisible(tool in shape_tools or has_annotation)
-        self.font_combo.setVisible(tool is AnnotationTool.TEXT)
+        is_text = tool is AnnotationTool.TEXT
+        self.color_button.setVisible(not is_text)
+        self.text_background_label.setVisible(is_text)
+        self.text_background_button.setVisible(is_text)
+        self.text_color_label.setVisible(is_text)
+        self.text_color_button.setVisible(is_text)
+        self.width_combo.setVisible(not is_text)
+        self.fill_button.setVisible(tool in shape_tools)
+        self.font_combo.setVisible(is_text)
         self.style_combo.setVisible(
             tool in line_tools | {
                 AnnotationTool.RECTANGLE,
@@ -872,6 +1160,7 @@ class CaptureOverlay(QWidget):
         editor_shortcuts: Mapping[str, str] | None = None,
         remember_tools: bool = False,
         initial_tool: str | AnnotationTool | None = None,
+        start_without_tool: bool = False,
         uia_debounce_ms: int = 60,
         default_color: str = DEFAULT_COLORS[0],
         default_width: int = 4,
@@ -978,8 +1267,10 @@ class CaptureOverlay(QWidget):
         self._annotation_rotate_center = QPointF()
         self._annotation_rotate_start_angle = 0.0
         self._annotation_drag_checkpointed = False
-        self._tool = DEFAULT_ANNOTATION_TOOL
+        self._tool: AnnotationTool | None = DEFAULT_ANNOTATION_TOOL
         self._color = default_color
+        self._text_color = "#FFFFFF"
+        self._text_background_color = default_color
         self._width = max(1, int(default_width))
         self._font_size = 24
         self._filled = False
@@ -991,12 +1282,20 @@ class CaptureOverlay(QWidget):
         self._completed = False
         self._toolbar = CaptureToolbar(
             self._color, self._width, self)
+        self._toolbar.set_default_text_colors(
+            self._text_color,
+            self._text_background_color,
+        )
         self._toolbar.hide()
         self._toolbar.tool_changed.connect(self._on_tool_changed)
         self._toolbar.image_action.connect(self._on_image_action)
         self._toolbar.annotation_action.connect(
             self._on_annotation_action)
         self._toolbar.color_changed.connect(self._on_color_changed)
+        self._toolbar.background_color_changed.connect(
+            self._on_text_background_changed)
+        self._toolbar.text_color_changed.connect(
+            self._on_text_color_changed)
         self._toolbar.width_changed.connect(self._on_width_changed)
         self._toolbar.font_changed.connect(self._on_font_changed)
         self._toolbar.fill_changed.connect(self._on_fill_changed)
@@ -1010,7 +1309,10 @@ class CaptureOverlay(QWidget):
             rotate_selection=self._rotate_selection,
             ocr_enabled=self._ocr_enabled,
         )
-        if initial_tool is not None:
+        if start_without_tool:
+            self._tool = None
+            self._toolbar.set_tool(None)
+        elif initial_tool is not None:
             self._activate_tool(
                 normalize_annotation_tool(initial_tool),
                 remember=False,
@@ -1029,7 +1331,7 @@ class CaptureOverlay(QWidget):
         return tuple(self._annotations)
 
     @property
-    def active_tool(self) -> AnnotationTool:
+    def active_tool(self) -> AnnotationTool | None:
         return self._tool
 
     def show_overlay(self) -> None:
@@ -1277,6 +1579,110 @@ class CaptureOverlay(QWidget):
             -self._selection_rotation,
         )
         return self._selection_rectf().contains(local)
+
+    def _selection_local_point(self, point: QPointF) -> QPointF:
+        if (
+            not self._selection.isValid()
+            or abs(self._selection_rotation) < 0.0001
+        ):
+            return QPointF(point)
+        return _rotate_point_about(
+            point,
+            self._selection_rectf().center(),
+            -self._selection_rotation,
+        )
+
+    def _point_in_selection(self, point: QPointF) -> bool:
+        if not self._selection.isValid():
+            return True
+        rect = self._selection_rectf()
+        local = self._selection_local_point(point)
+        epsilon = 0.05
+        return (
+            rect.left() - epsilon <= local.x() <= rect.right() + epsilon
+            and rect.top() - epsilon <= local.y() <= rect.bottom() + epsilon
+        )
+
+    def _clamp_point_to_selection(self, point: QPointF) -> QPointF:
+        if not self._selection.isValid():
+            return QPointF(point)
+        rect = self._selection_rectf()
+        local = self._selection_local_point(point)
+        clamped = QPointF(
+            max(rect.left(), min(local.x(), rect.right())),
+            max(rect.top(), min(local.y(), rect.bottom())),
+        )
+        if abs(self._selection_rotation) < 0.0001:
+            return clamped
+        return _rotate_point_about(
+            clamped,
+            rect.center(),
+            self._selection_rotation,
+        )
+
+    def _rotated_local_bounds_inside_selection(
+        self,
+        bounds: QRectF,
+        rotation: float,
+    ) -> bool:
+        if not self._selection.isValid() or bounds.isNull():
+            return True
+        return all(
+            self._point_in_selection(point)
+            for point in _rotated_rect_corners(bounds, rotation)
+        )
+
+    def _annotation_inside_selection(
+        self,
+        annotation: Annotation,
+    ) -> bool:
+        return self._rotated_local_bounds_inside_selection(
+            annotation.rotation_bounds(),
+            annotation.rotation,
+        )
+
+    def _fit_annotation_in_selection(
+        self,
+        annotation: Annotation,
+    ) -> None:
+        if not self._selection.isValid():
+            return
+        corners = _rotated_rect_corners(
+            annotation.rotation_bounds(),
+            annotation.rotation,
+        )
+        if not corners:
+            return
+        rect = self._selection_rectf()
+        local = [self._selection_local_point(point) for point in corners]
+        min_x = min(point.x() for point in local)
+        max_x = max(point.x() for point in local)
+        min_y = min(point.y() for point in local)
+        max_y = max(point.y() for point in local)
+        dx = 0.0
+        dy = 0.0
+        if max_x - min_x > rect.width():
+            dx = rect.center().x() - (min_x + max_x) / 2.0
+        elif min_x < rect.left():
+            dx = rect.left() - min_x
+        elif max_x > rect.right():
+            dx = rect.right() - max_x
+        if max_y - min_y > rect.height():
+            dy = rect.center().y() - (min_y + max_y) / 2.0
+        elif min_y < rect.top():
+            dy = rect.top() - min_y
+        elif max_y > rect.bottom():
+            dy = rect.bottom() - max_y
+        if abs(dx) < 0.001 and abs(dy) < 0.001:
+            return
+        offset = QPointF(dx, dy)
+        if abs(self._selection_rotation) >= 0.0001:
+            offset = _rotate_point_about(
+                offset,
+                QPointF(),
+                self._selection_rotation,
+            )
+        annotation.translate(offset)
 
     def _selection_border_at(
         self,
@@ -1653,15 +2059,60 @@ class CaptureOverlay(QWidget):
             or not annotation.resizable_by_box
         ):
             return
+        bounds = self._annotation_resize_bounds
+        cursor = self._clamp_point_to_selection(QPointF(point))
         target = _resize_rotated_rect(
-            self._annotation_resize_bounds,
+            bounds,
             original.rotation,
             handle,
-            QPointF(point),
+            cursor,
             _MIN_ANNOTATION_SIZE,
         )
+        if not self._rotated_local_bounds_inside_selection(
+            target,
+            original.rotation,
+        ):
+            if not self._rotated_local_bounds_inside_selection(
+                bounds,
+                original.rotation,
+            ):
+                return
+            start = _rotate_point_about(
+                _rect_handle_point(bounds, handle),
+                bounds.center(),
+                original.rotation,
+            )
+            low = 0.0
+            high = 1.0
+            best = QRectF(bounds)
+            for _ in range(20):
+                ratio = (low + high) / 2.0
+                probe = QPointF(
+                    start.x() + (cursor.x() - start.x()) * ratio,
+                    start.y() + (cursor.y() - start.y()) * ratio,
+                )
+                candidate = _resize_rotated_rect(
+                    bounds,
+                    original.rotation,
+                    handle,
+                    probe,
+                    _MIN_ANNOTATION_SIZE,
+                )
+                if self._rotated_local_bounds_inside_selection(
+                    candidate,
+                    original.rotation,
+                ):
+                    low = ratio
+                    best = candidate
+                else:
+                    high = ratio
+            target = best
+        annotation.points = [
+            QPointF(item) for item in original.points
+        ]
+        annotation._path = None
         annotation.resize_from(
-            self._annotation_resize_bounds,
+            bounds,
             target,
         )
 
@@ -1829,6 +2280,8 @@ class CaptureOverlay(QWidget):
             return
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        if self._text_editor is not None:
+            self._commit_text_editor(self._text_editor)
         point = self._point(event)
         self._cursor_point = point
         self._press_point = point
@@ -1980,12 +2433,17 @@ class CaptureOverlay(QWidget):
     def _begin_annotation(self, point: QPointF) -> None:
         if not self._selection_contains(point):
             return
+        if self._tool is None:
+            return
+        if self._text_editor is not None:
+            self._commit_text_editor(self._text_editor)
         self._checkpoint()
         if self._tool is AnnotationTool.TEXT:
             self._active_annotation = Annotation(
                 tool=self._tool,
                 points=[point, point],
-                color=self._color,
+                color=self._text_color,
+                background_color=self._text_background_color,
                 width=self._width,
                 font_size=self._font_size,
                 bold=self._text_bold,
@@ -1993,7 +2451,8 @@ class CaptureOverlay(QWidget):
                 shadow=self._text_shadow,
                 outline=self._text_outline,
             )
-            self._open_text_editor(point.toPoint())
+            self._active_annotation.anchor_text_top_left(point)
+            self._open_text_editor(annotation=self._active_annotation)
             return
         if self._tool is AnnotationTool.NUMBER:
             self._active_annotation = Annotation(
@@ -2024,43 +2483,88 @@ class CaptureOverlay(QWidget):
 
     def _open_text_editor(
         self,
-        point: QPoint,
+        point: QPoint | None = None,
         *,
         initial_text: str = "",
         original: Annotation | None = None,
         original_index: int | None = None,
+        annotation: Annotation | None = None,
     ) -> None:
         if self._text_editor is not None:
             self._commit_text_editor(self._text_editor)
+        active = annotation or original or self._active_annotation
+        if active is None:
+            origin = QPointF(point or QPoint())
+            active = Annotation(
+                tool=AnnotationTool.TEXT,
+                points=[origin, origin],
+                color=self._text_color,
+                background_color=self._text_background_color,
+                width=self._width,
+                font_size=self._font_size,
+                bold=self._text_bold,
+                italic=self._text_italic,
+                shadow=self._text_shadow,
+                outline=self._text_outline,
+            )
+            active.anchor_text_top_left(origin)
+        self._active_annotation = active
         self._editing_text_original = original
         self._editing_text_index = original_index
         editor = CaptureTextEdit(self)
         editor.setObjectName("CaptureTextEditor")
+        editor.apply_annotation_style(active)
         editor.setPlaceholderText("输入文字；Ctrl+Enter 确认，Esc 取消")
-        editor.setPlainText(initial_text)
-        editor.setStyleSheet(
-            f"""
-            QPlainTextEdit#CaptureTextEditor {{
-                color: {COLOR_TEXT};
-                background: {COLOR_SURFACE};
-                border: 1px solid {COLOR_PRIMARY_BORDER};
-                border-radius: 6px;
-                padding: 5px 8px;
-                selection-background-color: {COLOR_PRIMARY_SOFT};
-                selection-color: {COLOR_TEXT};
-            }}
-            """
-        )
-        width = min(360, max(180, self.width() - 8))
-        height = min(110, max(58, self.height() - 8))
-        x = max(4, min(point.x(), self.width() - width - 4))
-        y = max(4, min(point.y(), self.height() - height - 4))
-        editor.setGeometry(x, y, width, height)
+        editor.setPlainText(initial_text or active.text)
         editor.commit_requested.connect(self._on_text_commit_requested)
         editor.cancel_requested.connect(self._on_text_cancel_requested)
+        editor.textChanged.connect(
+            lambda current=editor:
+            self._on_text_editor_changed(current))
         self._text_editor = editor
+        self._position_text_editor(editor)
         editor.show()
         editor.setFocus(Qt.FocusReason.MouseFocusReason)
+
+    def _position_text_editor(
+        self,
+        editor: CaptureTextEdit | None = None,
+    ) -> None:
+        editor = editor or self._text_editor
+        active = self._active_annotation
+        if editor is None or active is None:
+            return
+        working_bounds = (
+            self._selection_rectf().adjusted(
+                2.0, 2.0, -2.0, -2.0)
+            if self._selection.isValid()
+            else QRectF(self.rect()).adjusted(
+                4.0, 4.0, -4.0, -4.0)
+        )
+        if abs(self._selection_rotation) >= 0.0001:
+            self._fit_annotation_in_selection(active)
+        else:
+            active.translate_text_within(working_bounds)
+        bounds = active.text_bubble_rect()
+        x = max(0, int(bounds.left()))
+        y = max(0, int(bounds.top()))
+        width = max(24, int(round(bounds.width())))
+        height = max(20, int(round(bounds.height())))
+        editor.setGeometry(x, y, width, height)
+
+    def _on_text_editor_changed(
+        self,
+        editor: CaptureTextEdit,
+    ) -> None:
+        if editor is not self._text_editor:
+            return
+        active = self._active_annotation
+        if active is None:
+            return
+        active.text = editor.toPlainText()
+        active._path = None
+        self._position_text_editor(editor)
+        self.update()
 
     def _on_text_commit_requested(self) -> None:
         editor = self.sender()
@@ -2098,6 +2602,7 @@ class CaptureOverlay(QWidget):
             self._rollback_text_edit()
         elif active is not None:
             active.text = text
+            self._fit_annotation_in_selection(active)
             if original is not None and original_index is not None:
                 index = max(0, min(original_index, len(self._annotations)))
                 self._annotations.insert(index, active)
@@ -2137,6 +2642,8 @@ class CaptureOverlay(QWidget):
         point = self._point(event)
         self._cursor_point = point
         delta = point - self._press_point
+        selection_point = self._clamp_point_to_selection(
+            QPointF(point))
         if self._operation == "hover_accept" and (
             abs(delta.x()) > 3 or abs(delta.y()) > 3
         ):
@@ -2197,9 +2704,22 @@ class CaptureOverlay(QWidget):
                 if (
                     abs(target_rotation - annotation.rotation) >= 0.01
                 ):
-                    self._ensure_annotation_drag_checkpoint()
-                    annotation.rotation = target_rotation
-                    annotation._path = None
+                    original_inside = (
+                        self._rotated_local_bounds_inside_selection(
+                            original.rotation_bounds(),
+                            original.rotation,
+                        )
+                    )
+                    rotated_inside = (
+                        self._rotated_local_bounds_inside_selection(
+                            original.rotation_bounds(),
+                            target_rotation,
+                        )
+                    )
+                    if not original_inside or rotated_inside:
+                        self._ensure_annotation_drag_checkpoint()
+                        annotation.rotation = target_rotation
+                        annotation._path = None
         elif self._operation == "resizing_annotation":
             if point != self._press_point:
                 self._ensure_annotation_drag_checkpoint()
@@ -2243,6 +2763,7 @@ class CaptureOverlay(QWidget):
                     for original in self._dragged_annotation_points
                 ]
                 annotation._path = None
+                self._fit_annotation_in_selection(annotation)
         elif self._operation == "moving_annotation_start":
             if (
                 self._selected_annotation is not None
@@ -2265,7 +2786,7 @@ class CaptureOverlay(QWidget):
                         ]
                         annotation.rotation = 0.0
                     self._annotation_drag_original = None
-                annotation.points[0] = QPointF(point)
+                annotation.points[0] = selection_point
                 annotation._path = None
         elif self._operation == "moving_annotation_end":
             if (
@@ -2289,7 +2810,7 @@ class CaptureOverlay(QWidget):
                         ]
                         annotation.rotation = 0.0
                     self._annotation_drag_original = None
-                annotation.points[-1] = QPointF(point)
+                annotation.points[-1] = selection_point
                 annotation._path = None
         elif self._operation == "drawing_annotation":
             annotation = self._active_annotation
@@ -2301,13 +2822,13 @@ class CaptureOverlay(QWidget):
                     if (
                         not annotation.points
                         or hypot(
-                            annotation.points[-1].x() - point.x(),
-                            annotation.points[-1].y() - point.y(),
+                            annotation.points[-1].x() - selection_point.x(),
+                            annotation.points[-1].y() - selection_point.y(),
                         ) >= 1.5
                     ):
-                        annotation.add_point(QPointF(point))
+                        annotation.add_point(selection_point)
                 else:
-                    annotation.end = QPointF(point)
+                    annotation.end = selection_point
         else:
             self._refresh_hover()
         self.update()
@@ -2421,12 +2942,15 @@ class CaptureOverlay(QWidget):
         *,
         remember: bool,
     ) -> None:
+        if self._text_editor is not None:
+            self._commit_text_editor(self._text_editor)
         tool = normalize_annotation_tool(tool)
         self._sampling_color = False
         self._tool = tool
         self._selected_annotation = None
         self._sync_annotation_actions()
         self._toolbar.set_tool(tool)
+        self._position_toolbar()
         self.setCursor(Qt.CursorShape.CrossCursor)
         if remember and self._remember_tools:
             self.tool_remembered.emit(tool.value)
@@ -2438,9 +2962,59 @@ class CaptureOverlay(QWidget):
     def _on_color_changed(self, color: str) -> None:
         self._color = color
         annotation = self._selected_annotation
-        if annotation is not None:
+        if (
+            annotation is not None
+            and annotation.tool is not AnnotationTool.TEXT
+        ):
             self._checkpoint()
             annotation.color = color
+            self.update()
+
+    def _on_text_color_changed(self, color: str) -> None:
+        self._text_color = color
+        self._toolbar.set_default_text_colors(
+            self._text_color,
+            self._text_background_color,
+        )
+        annotation = self._selected_annotation
+        if annotation is not None and annotation.tool is AnnotationTool.TEXT:
+            self._checkpoint()
+            annotation.color = color
+            self.update()
+        active = self._active_annotation
+        editor = self._text_editor
+        if (
+            active is not None
+            and editor is not None
+            and active.tool is AnnotationTool.TEXT
+        ):
+            active.color = color
+            editor.apply_annotation_style(active)
+            self._position_text_editor(editor)
+            self.update()
+
+    def _on_text_background_changed(self, color: str) -> None:
+        self._text_background_color = color
+        self._toolbar.set_default_text_colors(
+            self._text_color,
+            self._text_background_color,
+        )
+        annotation = self._selected_annotation
+        if annotation is not None and annotation.tool is AnnotationTool.TEXT:
+            self._checkpoint()
+            annotation.background_color = color
+            self._fit_annotation_in_selection(annotation)
+            self.update()
+        active = self._active_annotation
+        editor = self._text_editor
+        if (
+            active is not None
+            and editor is not None
+            and active.tool is AnnotationTool.TEXT
+        ):
+            active.background_color = color
+            editor.apply_annotation_style(active)
+            self._position_text_editor(editor)
             self.update()
 
     def _on_width_changed(self, width: int) -> None:
@@ -2457,6 +3031,18 @@ class CaptureOverlay(QWidget):
         if annotation is not None and annotation.tool is AnnotationTool.TEXT:
             self._checkpoint()
             annotation.font_size = size
+            self._fit_annotation_in_selection(annotation)
+            self.update()
+        active = self._active_annotation
+        editor = self._text_editor
+        if (
+            active is not None
+            and editor is not None
+            and active.tool is AnnotationTool.TEXT
+        ):
+            active.font_size = size
+            editor.apply_annotation_style(active)
+            self._position_text_editor(editor)
             self.update()
 
     def _on_fill_changed(self, checked: bool) -> None:
@@ -2481,6 +3067,7 @@ class CaptureOverlay(QWidget):
             has_undo=bool(self._undo_stack),
             has_redo=bool(self._redo_stack),
         )
+        self._position_toolbar()
 
     def _on_annotation_action(self, action: str) -> None:
         if action == "undo":
@@ -2493,19 +3080,6 @@ class CaptureOverlay(QWidget):
                 return
             self._undo_stack.append(self._snapshot_state())
             self._restore_state(self._redo_stack.pop())
-        elif action in {"front", "back"}:
-            annotation = self._selected_annotation
-            if annotation is None:
-                return
-            index = self._annotation_index(annotation)
-            if index < 0:
-                return
-            self._checkpoint()
-            self._annotations.pop(index)
-            if action == "front":
-                self._annotations.append(annotation)
-            else:
-                self._annotations.insert(0, annotation)
         self._sync_annotation_actions()
         self.update()
 
@@ -2606,9 +3180,31 @@ class CaptureOverlay(QWidget):
         ):
             return False
         color = self._image.pixelColor(point).name().upper()
+        annotation = self._selected_annotation
+        text_target = (
+            annotation is not None
+            and annotation.tool is AnnotationTool.TEXT
+        ) or (
+            annotation is None
+            and self._tool is AnnotationTool.TEXT
+        )
+        if text_target:
+            self._text_background_color = color
+            self._toolbar._set_text_background_button(color)
+            self._toolbar.set_default_text_colors(
+                self._text_color,
+                self._text_background_color,
+            )
+            if annotation is not None and annotation.background_color != color:
+                self._checkpoint()
+                annotation.background_color = color
+                self._sync_annotation_actions()
+            self._sampling_color = False
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            self.update()
+            return True
         self._color = color
         self._toolbar._set_color_button(color)
-        annotation = self._selected_annotation
         if annotation is not None and annotation.color != color:
             self._checkpoint()
             annotation.color = color
@@ -2643,6 +3239,7 @@ class CaptureOverlay(QWidget):
         self._selection_rotation = 0.0
         self._set_selection(selection)
         self._toolbar.set_tool(self._tool)
+        self._position_toolbar()
         return True
 
     def open_size_editor(self) -> bool:
@@ -2697,6 +3294,7 @@ class CaptureOverlay(QWidget):
         self._selection_rotation = rotation
         self._set_selection(target)
         self._toolbar.set_tool(self._tool)
+        self._position_toolbar()
         return True
 
     def _complete(self, intent: CaptureIntent) -> None:

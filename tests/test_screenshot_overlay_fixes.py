@@ -21,6 +21,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QFocusEvent,
+    QIcon,
     QImage,
     QKeyEvent,
     QMouseEvent,
@@ -289,6 +290,61 @@ class OverlayRegressionTests(unittest.TestCase):
             [QPointF(40, 40), QPointF(90, 80)],
         )
 
+    def test_corner_resize_tracks_multiple_mouse_moves_without_accumulating(
+        self,
+    ):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(10, 10, 260, 200))
+        annotation = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(40, 40), QPointF(90, 80)],
+        )
+        overlay._annotations.append(annotation)
+        overlay._selected_annotation = annotation
+        overlay.mousePressEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonPress,
+                QPointF(90, 80),
+            )
+        )
+        for target in (
+            QPointF(120, 100),
+            QPointF(150, 125),
+            QPointF(100, 90),
+            QPointF(70, 65),
+        ):
+            overlay.mouseMoveEvent(
+                mouse_event(QEvent.Type.MouseMove, target)
+            )
+            end = overlay.annotations[0].end
+            self.assertAlmostEqual(end.x(), target.x(), delta=0.1)
+            self.assertAlmostEqual(end.y(), target.y(), delta=0.1)
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(20, 20),
+            )
+        )
+        minimum_end = overlay.annotations[0].end
+        self.assertAlmostEqual(minimum_end.x(), 46.0, delta=0.1)
+        self.assertAlmostEqual(minimum_end.y(), 46.0, delta=0.1)
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(120, 100),
+            )
+        )
+        recovered_end = overlay.annotations[0].end
+        self.assertAlmostEqual(recovered_end.x(), 120.0, delta=0.1)
+        self.assertAlmostEqual(recovered_end.y(), 100.0, delta=0.1)
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(120, 100),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+
     def test_clicking_annotation_without_drag_does_not_change_history(self):
         overlay = self.make_overlay()
         overlay._set_selection(QRect(10, 10, 220, 170))
@@ -340,6 +396,213 @@ class OverlayRegressionTests(unittest.TestCase):
         end = overlay.annotations[0].end
         self.assertAlmostEqual(end.x() - overlay.annotations[0].start.x(), 6.0)
         self.assertAlmostEqual(end.y() - overlay.annotations[0].start.y(), 6.0)
+
+    def test_every_box_resize_tool_stays_inside_selection(self):
+        tools = (
+            AnnotationTool.RECTANGLE,
+            AnnotationTool.ELLIPSE,
+            AnnotationTool.STAR,
+            AnnotationTool.MOSAIC,
+            AnnotationTool.SPOTLIGHT,
+            AnnotationTool.LENS,
+            AnnotationTool.PEN,
+            AnnotationTool.MARKER,
+        )
+        for tool in tools:
+            with self.subTest(tool=tool.value):
+                overlay = self.make_overlay()
+                overlay._set_selection(QRect(10, 10, 220, 170))
+                points = (
+                    [QPointF(50, 50), QPointF(90, 80), QPointF(100, 65)]
+                    if tool in {
+                        AnnotationTool.PEN,
+                        AnnotationTool.MARKER,
+                    }
+                    else [QPointF(50, 50), QPointF(100, 90)]
+                )
+                annotation = Annotation(tool, points)
+                overlay._annotations.append(annotation)
+                overlay._selected_annotation = annotation
+                handle = overlay._annotation_handle_rects()[4].center()
+                overlay.mousePressEvent(
+                    mouse_event(
+                        QEvent.Type.MouseButtonPress,
+                        QPointF(handle),
+                    )
+                )
+                for target in (
+                    QPointF(150, 120),
+                    QPointF(160, 130),
+                ):
+                    overlay.mouseMoveEvent(
+                        mouse_event(
+                            QEvent.Type.MouseMove,
+                            target,
+                        )
+                    )
+                    resized = overlay.annotations[0].geometry_bounds()
+                    self.assertAlmostEqual(
+                        resized.right(), target.x(), delta=0.2)
+                    self.assertAlmostEqual(
+                        resized.bottom(), target.y(), delta=0.2)
+                overlay.mouseMoveEvent(
+                    mouse_event(
+                        QEvent.Type.MouseMove,
+                        QPointF(280, 220),
+                    )
+                )
+                overlay.mouseReleaseEvent(
+                    mouse_event(
+                        QEvent.Type.MouseButtonRelease,
+                        QPointF(280, 220),
+                        buttons=Qt.MouseButton.NoButton,
+                    )
+                )
+                bounds = overlay.annotations[0].geometry_bounds()
+                self.assertLessEqual(bounds.right(), 230.05)
+                self.assertLessEqual(bounds.bottom(), 180.05)
+
+    def test_rotated_annotation_resize_cannot_leave_rotated_selection(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(20, 20, 200, 150))
+        overlay._selection_rotation = 30.0
+        annotation = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(70, 60), QPointF(140, 110)],
+            rotation=45,
+        )
+        overlay._annotations.append(annotation)
+        overlay._selected_annotation = annotation
+        self.assertTrue(overlay._annotation_inside_selection(annotation))
+        handle = overlay._annotation_handle_rects()[4].center()
+        overlay.mousePressEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonPress,
+                QPointF(handle),
+            )
+        )
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(300, 230),
+            )
+        )
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(300, 230),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertTrue(
+            overlay._annotation_inside_selection(
+                overlay.annotations[0]))
+
+    def test_all_pointer_drawn_annotations_stay_inside_selection(self):
+        tools = (
+            AnnotationTool.RECTANGLE,
+            AnnotationTool.ELLIPSE,
+            AnnotationTool.LINE,
+            AnnotationTool.ARROW,
+            AnnotationTool.PEN,
+            AnnotationTool.MARKER,
+            AnnotationTool.MOSAIC,
+            AnnotationTool.STAR,
+            AnnotationTool.SPOTLIGHT,
+            AnnotationTool.LENS,
+            AnnotationTool.NUMBER,
+        )
+        for tool in tools:
+            with self.subTest(tool=tool.value):
+                overlay = self.make_overlay()
+                overlay._set_selection(QRect(10, 10, 220, 170))
+                overlay._activate_tool(tool, remember=False)
+                overlay.mousePressEvent(
+                    mouse_event(
+                        QEvent.Type.MouseButtonPress,
+                        QPointF(60, 60),
+                    )
+                )
+                overlay.mouseMoveEvent(
+                    mouse_event(
+                        QEvent.Type.MouseMove,
+                        QPointF(300, 230),
+                    )
+                )
+                overlay.mouseReleaseEvent(
+                    mouse_event(
+                        QEvent.Type.MouseButtonRelease,
+                        QPointF(300, 230),
+                        buttons=Qt.MouseButton.NoButton,
+                    )
+                )
+                self.assertEqual(len(overlay.annotations), 1)
+                annotation = overlay.annotations[0]
+                for point in annotation.points:
+                    self.assertTrue(
+                        overlay._point_in_selection(point),
+                        f"{tool.value}: {point}",
+                    )
+
+    def test_moving_annotation_and_line_endpoints_stick_to_selection(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(10, 10, 220, 170))
+        rectangle = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(50, 50), QPointF(100, 80)],
+        )
+        overlay._annotations.append(rectangle)
+        overlay.mousePressEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonPress,
+                QPointF(60, 50),
+            )
+        )
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(280, 220),
+            )
+        )
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(280, 220),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        bounds = overlay.annotations[0].geometry_bounds()
+        self.assertLessEqual(bounds.right(), 230.05)
+        self.assertLessEqual(bounds.bottom(), 180.05)
+
+        overlay._annotations.clear()
+        line = Annotation(
+            AnnotationTool.LINE,
+            [QPointF(60, 60), QPointF(120, 90)],
+        )
+        overlay._annotations.append(line)
+        overlay._selected_annotation = line
+        overlay.mousePressEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonPress,
+                QPointF(120, 90),
+            )
+        )
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(300, 230),
+            )
+        )
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(300, 230),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        end = overlay.annotations[0].end
+        self.assertTrue(overlay._point_in_selection(end))
 
     def test_cancel_editing_existing_text_restores_object_and_order(self):
         overlay = self.make_overlay()
@@ -573,7 +836,366 @@ class OverlayRegressionTests(unittest.TestCase):
         self.assertTrue(annotation.italic)
         self.assertFalse(annotation.shadow)
         self.assertTrue(annotation.outline)
+        self.assertEqual(annotation.color, "#FFFFFF")
+        self.assertEqual(annotation.background_color, overlay._color)
         overlay._cancel_text_editor()
+
+    def test_text_tool_edits_in_place_with_colored_bubble(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(10, 10, 240, 170))
+        overlay._activate_tool(AnnotationTool.TEXT, remember=False)
+        overlay._begin_annotation(QPointF(60, 80))
+        editor = overlay._text_editor
+        self.assertIsNotNone(editor)
+        self.assertEqual(editor.objectName(), "CaptureTextEditor")
+        self.assertIn("background: #e11d48", editor.styleSheet())
+        self.assertEqual(editor.geometry().topLeft(), QPoint(60, 80))
+
+        editor.setPlainText("钉钉风格文字")
+        APP.processEvents()
+        self.assertLessEqual(editor.geometry().left(), 60)
+        self.assertLessEqual(editor.geometry().right(), 248)
+        self.assertTrue(overlay._commit_text_editor())
+        annotation = overlay._annotations[-1]
+        self.assertEqual(annotation.text, "钉钉风格文字")
+        self.assertEqual(annotation.color, "#FFFFFF")
+        self.assertEqual(annotation.background_color, "#E11D48")
+        bubble = annotation.text_bubble_rect()
+        self.assertEqual(bubble.top(), 80.0)
+        self.assertLessEqual(bubble.left(), 60.0)
+        self.assertLessEqual(bubble.right(), 248.0)
+
+    def test_clicking_blank_area_starts_new_empty_text_annotation(self):
+        overlay = self.make_overlay()
+        overlay.show()
+        overlay._set_selection(QRect(10, 10, 260, 180))
+        overlay._activate_tool(AnnotationTool.TEXT, remember=False)
+        APP.processEvents()
+
+        def click(position):
+            overlay.mousePressEvent(
+                mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    position,
+                )
+            )
+            overlay.mouseReleaseEvent(
+                mouse_event(
+                    QEvent.Type.MouseButtonRelease,
+                    position,
+                    buttons=Qt.MouseButton.NoButton,
+                )
+            )
+            APP.processEvents()
+
+        click(QPointF(40, 50))
+        self.assertEqual(overlay._text_editor.toPlainText(), "")
+        overlay._text_editor.setPlainText("第一段")
+        APP.processEvents()
+
+        click(QPointF(180, 120))
+        self.assertEqual(
+            [item.text for item in overlay.annotations],
+            ["第一段"],
+        )
+        self.assertIsNotNone(overlay._text_editor)
+        self.assertEqual(overlay._text_editor.toPlainText(), "")
+
+        overlay._text_editor.setPlainText("第二段")
+        APP.processEvents()
+        click(QPointF(50, 160))
+        self.assertEqual(
+            [item.text for item in overlay.annotations],
+            ["第一段", "第二段"],
+        )
+        self.assertEqual(overlay._text_editor.toPlainText(), "")
+
+    def test_selected_text_uses_separate_background_and_font_colors(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(10, 10, 240, 170))
+        overlay._activate_tool(AnnotationTool.TEXT, remember=False)
+        overlay._begin_annotation(QPointF(40, 60))
+        overlay._text_editor.setPlainText("文字")
+        overlay._commit_text_editor()
+        annotation = overlay._annotations[-1]
+        overlay._selected_annotation = annotation
+        overlay._sync_annotation_actions()
+
+        overlay._on_text_background_changed("#2563EB")
+        overlay._on_text_color_changed("#FDE047")
+        self.assertEqual(annotation.background_color, "#2563EB")
+        self.assertEqual(annotation.color, "#FDE047")
+        self.assertFalse(
+            overlay._toolbar.text_background_button.isHidden())
+        self.assertFalse(
+            overlay._toolbar.text_color_button.isHidden())
+        self.assertTrue(overlay._toolbar.color_button.isHidden())
+
+    def test_ocr_toolbar_action_uses_recognize_text_label(self):
+        overlay = self.make_overlay()
+        button, tooltip = overlay._toolbar._image_action_buttons["ocr"]
+        self.assertEqual(button.text(), "识别文字")
+        self.assertIn("识别文字", tooltip)
+
+    def test_font_size_choices_cover_ten_to_forty_step_two(self):
+        overlay = self.make_overlay()
+        combo = overlay._toolbar.font_combo
+        self.assertEqual(
+            [
+                int(combo.itemData(index))
+                for index in range(combo.count())
+            ],
+            list(range(10, 41, 2)),
+        )
+        self.assertEqual(int(combo.currentData()), 24)
+
+        overlay._set_selection(QRect(10, 10, 220, 170))
+        overlay._activate_tool(AnnotationTool.TEXT, remember=False)
+        combo.setCurrentIndex(combo.findData(10))
+        self.assertEqual(overlay._font_size, 10)
+        combo.setCurrentIndex(combo.findData(40))
+        self.assertEqual(overlay._font_size, 40)
+
+    def test_width_choices_cover_two_to_twelve_step_one(self):
+        overlay = self.make_overlay(default_width=4)
+        combo = overlay._toolbar.width_combo
+        self.assertEqual(
+            [
+                int(combo.itemData(index))
+                for index in range(combo.count())
+            ],
+            list(range(2, 13)),
+        )
+        self.assertEqual(int(combo.currentData()), 4)
+
+        overlay._set_selection(QRect(10, 10, 220, 170))
+        overlay._activate_tool(AnnotationTool.PEN, remember=False)
+        combo.setCurrentIndex(combo.findData(2))
+        self.assertEqual(overlay._width, 2)
+        combo.setCurrentIndex(combo.findData(12))
+        self.assertEqual(overlay._width, 12)
+
+    def test_capture_can_start_with_no_selected_tool_button(self):
+        overlay = self.make_overlay(start_without_tool=True)
+        self.assertIsNone(overlay.active_tool)
+        self.assertFalse(any(
+            button.isChecked()
+            for button in overlay._toolbar._tool_buttons.values()
+        ))
+
+        overlay._set_selection(QRect(10, 10, 200, 150))
+        overlay.mousePressEvent(
+            mouse_event(QEvent.Type.MouseButtonPress, QPointF(50, 50))
+        )
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(50, 50),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(overlay.annotations, ())
+
+        overlay._on_tool_changed("pen")
+        self.assertIs(overlay.active_tool, AnnotationTool.PEN)
+        self.assertTrue(
+            overlay._toolbar._tool_buttons[AnnotationTool.PEN].isChecked()
+        )
+
+    def test_switching_tools_resizes_toolbar_for_visible_properties(self):
+        overlay = self.make_overlay(
+            initial_tool=AnnotationTool.SPOTLIGHT,
+        )
+        overlay.show()
+        overlay._set_selection(QRect(10, 10, 220, 170))
+        APP.processEvents()
+        before_width = overlay._toolbar.width()
+
+        overlay._activate_tool(AnnotationTool.STAR, remember=False)
+        APP.processEvents()
+        toolbar = overlay._toolbar
+
+        self.assertEqual(
+            toolbar.width(),
+            toolbar.sizeHint().width(),
+        )
+        self.assertGreater(toolbar.width(), before_width)
+        self.assertFalse(toolbar.fill_button.isHidden())
+        for button, _tooltip in toolbar._image_action_buttons.values():
+            self.assertGreaterEqual(
+                button.width(),
+                button.sizeHint().width(),
+            )
+
+    def test_clearing_text_selection_restores_current_tool_properties(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(10, 10, 220, 170))
+        overlay._activate_tool(AnnotationTool.STAR, remember=False)
+        annotation = Annotation(
+            AnnotationTool.TEXT,
+            [QPointF(40, 50), QPointF(40, 50)],
+            text="文字",
+        )
+        overlay._annotations.append(annotation)
+        overlay._selected_annotation = annotation
+        overlay._sync_annotation_actions()
+        self.assertFalse(
+            overlay._toolbar.text_color_button.isHidden())
+        self.assertTrue(overlay._toolbar.fill_button.isHidden())
+
+        overlay._selected_annotation = None
+        overlay._sync_annotation_actions()
+        self.assertTrue(
+            overlay._toolbar.text_color_button.isHidden())
+        self.assertFalse(overlay._toolbar.fill_button.isHidden())
+
+    def test_toolbar_uses_stateful_svg_icons(self):
+        overlay = self.make_overlay()
+        toolbar = overlay._toolbar
+        self.assertEqual(
+            [
+                tool
+                for tool, _label, _tip in toolbar._TOOLS
+            ],
+            [
+                AnnotationTool.RECTANGLE,
+                AnnotationTool.ELLIPSE,
+                AnnotationTool.STAR,
+                AnnotationTool.LINE,
+                AnnotationTool.ARROW,
+                AnnotationTool.PEN,
+                AnnotationTool.MARKER,
+                AnnotationTool.MOSAIC,
+                AnnotationTool.TEXT,
+                AnnotationTool.NUMBER,
+                AnnotationTool.SPOTLIGHT,
+                AnnotationTool.LENS,
+            ],
+        )
+        self.assertFalse(hasattr(toolbar, "front_button"))
+        self.assertFalse(hasattr(toolbar, "back_button"))
+        for tool, button in toolbar._tool_buttons.items():
+            with self.subTest(tool=tool.value):
+                self.assertFalse(button.icon().isNull())
+                self.assertEqual(button.text(), "")
+                self.assertEqual(button.iconSize(), QSize(18, 18))
+                self.assertEqual(
+                    button.toolButtonStyle(),
+                    Qt.ToolButtonStyle.ToolButtonIconOnly,
+                )
+
+        rectangle_icon = toolbar._tool_buttons[
+            AnnotationTool.RECTANGLE
+        ].icon()
+
+        def has_color(mode, state, color):
+            image = rectangle_icon.pixmap(
+                QSize(18, 18), mode, state).toImage()
+            expected = QColor(color)
+            return any(
+                image.pixelColor(x, y).alpha() > 0
+                and abs(
+                    image.pixelColor(x, y).red()
+                    - expected.red()
+                ) <= 4
+                and abs(
+                    image.pixelColor(x, y).green()
+                    - expected.green()
+                ) <= 4
+                and abs(
+                    image.pixelColor(x, y).blue()
+                    - expected.blue()
+                ) <= 4
+                for y in range(image.height())
+                for x in range(image.width())
+            )
+
+        self.assertTrue(has_color(
+            QIcon.Mode.Normal, QIcon.State.Off, "#5F6B7A"))
+        self.assertTrue(has_color(
+            QIcon.Mode.Normal, QIcon.State.On, "#0078D4"))
+        self.assertTrue(has_color(
+            QIcon.Mode.Active, QIcon.State.Off, "#0078D4"))
+        self.assertTrue(has_color(
+            QIcon.Mode.Disabled, QIcon.State.Off, "#8A96A3"))
+        self.assertFalse(toolbar.undo_button.icon().isNull())
+        self.assertFalse(toolbar.redo_button.icon().isNull())
+        self.assertEqual(toolbar.undo_button.iconSize(), QSize(22, 22))
+        self.assertEqual(toolbar.redo_button.iconSize(), QSize(18, 18))
+        self.assertFalse(toolbar.close_button.icon().isNull())
+        self.assertFalse(toolbar.confirm_button.icon().isNull())
+        self.assertEqual(toolbar.close_button.iconSize(), QSize(15, 15))
+        self.assertEqual(toolbar.confirm_button.iconSize(), QSize(21, 21))
+        self.assertEqual(toolbar.close_button.size(), QSize(30, 28))
+        self.assertEqual(toolbar.confirm_button.size(), QSize(30, 28))
+
+        def visible_bbox(icon, size):
+            image = icon.pixmap(
+                QSize(size, size)).toImage()
+            points = [
+                (x, y)
+                for y in range(image.height())
+                for x in range(image.width())
+                if image.pixelColor(x, y).alpha() > 0
+            ]
+            xs = [point[0] for point in points]
+            ys = [point[1] for point in points]
+            return (
+                max(xs) - min(xs) + 1,
+                max(ys) - min(ys) + 1,
+            )
+
+        close_box = visible_bbox(
+            toolbar.close_button.icon(),
+            toolbar.close_button.iconSize().width(),
+        )
+        confirm_box = visible_bbox(
+            toolbar.confirm_button.icon(),
+            toolbar.confirm_button.iconSize().width(),
+        )
+        self.assertLessEqual(
+            abs(close_box[0] - confirm_box[0]), 3)
+        self.assertLessEqual(
+            abs(close_box[1] - confirm_box[1]), 3)
+
+    def test_every_tool_toolbar_controls_are_not_compressed(self):
+        overlay = self.make_overlay(
+            initial_tool=AnnotationTool.SPOTLIGHT,
+        )
+        overlay.show()
+        overlay._set_selection(QRect(10, 10, 220, 170))
+        APP.processEvents()
+        toolbar = overlay._toolbar
+        for tool, _label, _tip in toolbar._TOOLS:
+            with self.subTest(tool=tool.value):
+                overlay._activate_tool(tool, remember=False)
+                APP.processEvents()
+                self.assertEqual(
+                    toolbar.width(),
+                    toolbar.sizeHint().width(),
+                )
+                for button, _tooltip in (
+                    toolbar._image_action_buttons.values()
+                ):
+                    if not button.isHidden():
+                        self.assertGreaterEqual(
+                            button.width(),
+                            button.sizeHint().width(),
+                        )
+                if not toolbar.fill_button.isHidden():
+                    self.assertGreaterEqual(
+                        toolbar.fill_button.width(),
+                        toolbar.fill_button.sizeHint().width(),
+                    )
+                for combo in (
+                    toolbar.width_combo,
+                    toolbar.style_combo,
+                ):
+                    if not combo.isHidden():
+                        self.assertGreaterEqual(
+                            combo.width(),
+                            combo.minimumSizeHint().width(),
+                        )
 
     def test_disabled_rotation_and_ocr_only_block_those_controls(self):
         overlay = self.make_overlay(

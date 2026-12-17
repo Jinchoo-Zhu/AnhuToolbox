@@ -30,7 +30,6 @@ from .image_io import (
 )
 from .long_capture import LongCaptureController, LongCaptureHud
 from .models import (
-    AnnotationTool,
     CaptureExport,
     CaptureIntent,
     CaptureResult,
@@ -74,6 +73,7 @@ class ScreenshotController(QObject):
     _OCR_DISABLED_MESSAGE = (
         "OCR 已在设置中关闭，请先在截图设置中启用。"
     )
+    _RETRYABLE_HOTKEY_ERROR = "已被其他程序占用或系统拒绝"
 
     def __init__(self, data_dir: str, app=None, parent=None) -> None:
         super().__init__(parent)
@@ -112,6 +112,10 @@ class ScreenshotController(QObject):
         self._hotkey_guard_timer = QTimer(self)
         self._hotkey_guard_timer.setInterval(250)
         self._hotkey_guard_timer.timeout.connect(self._refresh_hotkey_guard)
+        self._hotkey_retry_timer = QTimer(self)
+        self._hotkey_retry_timer.setInterval(2000)
+        self._hotkey_retry_timer.timeout.connect(
+            self._retry_failed_hotkeys)
         self._hotkeys = (
             ScreenshotHotkeys(self._app, self)
             if self._app is not None else None
@@ -236,24 +240,6 @@ class ScreenshotController(QObject):
             for spec in EDITOR_SHORTCUTS
         }
 
-    def _remember_tool(self, value: str) -> None:
-        try:
-            tool = AnnotationTool(str(value))
-        except ValueError:
-            return
-        if not bool(self._cfg("remember_tools", True)):
-            return
-        previous = str(self._cfg("last_tool", "rectangle") or "")
-        if previous == tool.value:
-            return
-        settings.set("screenshot.last_tool", tool.value)
-        try:
-            saved = bool(settings.save())
-        except (OSError, TypeError, ValueError):
-            saved = False
-        if not saved:
-            settings.set("screenshot.last_tool", previous)
-
     def reload_hotkeys(self) -> dict[str, str]:
         if self._hotkeys is None:
             return {}
@@ -263,17 +249,47 @@ class ScreenshotController(QObject):
         if yielded:
             errors = self._hotkeys.sync([])
             self._last_hotkey_errors = dict(errors)
+            self._hotkey_retry_timer.stop()
             self.hotkey_errors.emit(dict(errors))
             return errors
-        bindings = [
+        errors = self._hotkeys.sync(self._hotkey_bindings())
+        self._last_hotkey_errors = dict(errors)
+        self._configure_hotkey_retry(errors)
+        self.hotkey_errors.emit(dict(errors))
+        return errors
+
+    def _hotkey_bindings(self) -> list[HotkeyBinding]:
+        return [
             HotkeyBinding(action, str(
                 self._cfg(setting, "") or ""))
             for action, setting in self._HOTKEY_SETTINGS.items()
         ]
-        errors = self._hotkeys.sync(bindings)
-        self._last_hotkey_errors = dict(errors)
-        self.hotkey_errors.emit(dict(errors))
-        return errors
+
+    def _configure_hotkey_retry(self, errors: dict[str, str]) -> None:
+        retryable = (
+            not self._shutting_down
+            and not self._hotkeys_guard_yielded
+            and any(
+                self._RETRYABLE_HOTKEY_ERROR in message
+                for message in errors.values()
+            )
+        )
+        if retryable:
+            self._hotkey_retry_timer.start()
+        else:
+            self._hotkey_retry_timer.stop()
+
+    def _retry_failed_hotkeys(self) -> None:
+        if self._hotkeys is None or self._shutting_down:
+            self._hotkey_retry_timer.stop()
+            return
+        if self._global_hotkeys_should_yield():
+            return
+        errors = self._hotkeys.sync(self._hotkey_bindings())
+        if errors != self._last_hotkey_errors:
+            self._last_hotkey_errors = dict(errors)
+            self.hotkey_errors.emit(dict(errors))
+        self._configure_hotkey_retry(errors)
 
     def _on_global_hotkey(self, action: str) -> None:
         if self._global_hotkeys_should_yield():
@@ -485,19 +501,13 @@ class ScreenshotController(QObject):
             detect_mode = str(self._cfg("detect_mode", "controls"))
             if detect_mode == "elements":
                 uia_service = WindowsUiaSnapService()
-            remember_tools = bool(self._cfg("remember_tools", True))
-            initial_tool = (
-                str(self._cfg("last_tool", "rectangle") or "")
-                if remember_tools
-                else ""
-            )
             overlay = CaptureOverlay(
                 frame,
                 snap_provider=WindowsWindowSnapProvider(),
                 uia_service=uia_service,
                 editor_shortcuts=self._editor_shortcut_overrides(),
-                remember_tools=remember_tools,
-                initial_tool=initial_tool,
+                remember_tools=False,
+                start_without_tool=True,
                 default_color=str(self._cfg("default_color", "#E11D48")),
                 default_width=int(self._cfg("default_width", 4)),
                 magnifier_zoom=int(self._cfg("magnifier_zoom", 10)),
@@ -520,7 +530,6 @@ class ScreenshotController(QObject):
             )
             overlay.completed.connect(self._on_capture_completed)
             overlay.canceled.connect(self._on_capture_canceled)
-            overlay.tool_remembered.connect(self._remember_tool)
             self._overlay = overlay
             self._active_capture_export = export
             overlay.show()
@@ -1279,6 +1288,7 @@ class ScreenshotController(QObject):
     def shutdown(self) -> bool:
         self._shutting_down = True
         self._hotkey_guard_timer.stop()
+        self._hotkey_retry_timer.stop()
         if self._foreground_monitor is not None:
             self._foreground_monitor.stop()
         self._capture_pending = False

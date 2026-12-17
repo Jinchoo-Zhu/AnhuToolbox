@@ -1180,7 +1180,7 @@ def run_cli(
             if bool(args.ocr):
                 return _emit_error(
                     "--ocr 需要同时指定 --full 或 --rect；"
-                    "交互截图请在选区工具栏选择 OCR",
+                    "交互截图请在选区工具栏选择“识别文字”",
                     EXIT_USAGE,
                     json_mode=args.json,
                 )

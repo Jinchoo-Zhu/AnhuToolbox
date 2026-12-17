@@ -192,6 +192,7 @@ class ScreenshotHotkeys(QObject):
         self._app = app
         self._filter = _HotkeyEventFilter(self)
         self._registered: dict[int, str] = {}
+        self._registered_sequences: dict[int, str] = {}
         self._errors: dict[str, str] = {}
         self._installed = False
 
@@ -211,23 +212,44 @@ class ScreenshotHotkeys(QObject):
         return True
 
     def sync(self, bindings: list[HotkeyBinding]) -> dict[str, str]:
-        self.unregister_all()
+        desired: dict[int, tuple[str, str]] = {}
+        desired_by_action: dict[str, tuple[int, str]] = {}
+        for index, binding in enumerate(bindings):
+            sequence = str(binding.sequence or "").strip()
+            if not sequence:
+                continue
+            hotkey_id = self.FIRST_ID + index
+            desired[hotkey_id] = (binding.action, sequence)
+            desired_by_action[binding.action] = (hotkey_id, sequence)
+
+        # Reconcile instead of dropping every working shortcut. A temporarily
+        # occupied shortcut must not cause unrelated filters to stop working,
+        # and repeated retries should touch only the bindings that are missing.
+        for hotkey_id, action in tuple(self._registered.items()):
+            sequence = self._registered_sequences.get(hotkey_id, "")
+            if desired_by_action.get(action) != (hotkey_id, sequence):
+                self._unregister_id(hotkey_id)
+
         errors: dict[str, str] = {}
         if winapi.IS_WINDOWS and not self._installed:
             self._app.installNativeEventFilter(self._filter)
             self._installed = True
-        for index, binding in enumerate(bindings):
-            if not str(binding.sequence or "").strip():
+        for hotkey_id, (action, sequence) in desired.items():
+            if (
+                self._registered.get(hotkey_id) == action
+                and self._registered_sequences.get(hotkey_id) == sequence
+            ):
                 continue
-            hotkey_id = self.FIRST_ID + index
             try:
-                modifiers, virtual_key = parse_hotkey(binding.sequence)
+                modifiers, virtual_key = parse_hotkey(sequence)
             except HotkeyParseError as exc:
-                errors[binding.action] = str(exc)
+                errors[action] = str(exc)
                 continue
             if not winapi.IS_WINDOWS:
-                errors[binding.action] = "当前系统不支持全局快捷键"
+                errors[action] = "当前系统不支持全局快捷键"
                 continue
+            if hotkey_id in self._registered:
+                self._unregister_id(hotkey_id)
             user32 = ctypes.windll.user32
             user32.RegisterHotKey.argtypes = [
                 wintypes.HWND,
@@ -243,15 +265,16 @@ class ScreenshotHotkeys(QObject):
                 virtual_key,
             ))
             if not registered:
-                errors[binding.action] = (
-                    f"{binding.sequence} 已被其他程序占用或系统拒绝")
+                errors[action] = (
+                    f"{sequence} 已被其他程序占用或系统拒绝")
                 continue
-            self._registered[hotkey_id] = binding.action
+            self._registered[hotkey_id] = action
+            self._registered_sequences[hotkey_id] = sequence
         self._errors = errors
         self.registration_changed.emit(dict(errors))
         return dict(errors)
 
-    def unregister_all(self) -> None:
+    def _unregister_id(self, hotkey_id: int) -> None:
         if winapi.IS_WINDOWS:
             user32 = ctypes.windll.user32
             user32.UnregisterHotKey.argtypes = [
@@ -259,13 +282,17 @@ class ScreenshotHotkeys(QObject):
                 ctypes.c_int,
             ]
             user32.UnregisterHotKey.restype = wintypes.BOOL
-            for hotkey_id in tuple(self._registered):
-                try:
-                    user32.UnregisterHotKey(
-                        None, hotkey_id)
-                except OSError:
-                    pass
-        self._registered.clear()
+            try:
+                user32.UnregisterHotKey(None, hotkey_id)
+            except OSError:
+                pass
+        self._registered.pop(hotkey_id, None)
+        self._registered_sequences.pop(hotkey_id, None)
+
+    def unregister_all(self) -> None:
+        for hotkey_id in tuple(self._registered):
+            self._unregister_id(hotkey_id)
+        self._registered_sequences.clear()
 
     def shutdown(self) -> None:
         self.unregister_all()

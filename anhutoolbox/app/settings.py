@@ -99,8 +99,6 @@ DEFAULTS = {
         "ocr_preserve_table": True,
         "block_apps": "",
         "yield_hotkey_fullscreen": False,
-        "remember_tools": True,
-        "last_tool": "rectangle",
     },
     "mode": "serial",
     "serial": {

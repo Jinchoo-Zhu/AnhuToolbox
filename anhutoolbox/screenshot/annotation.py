@@ -32,6 +32,9 @@ DEFAULT_COLORS = (
     "#EC4899",
 )
 
+_TEXT_FONT_FAMILY = "Microsoft YaHei UI"
+_TEXT_BACKGROUND_RADIUS = 6.0
+
 _BOX_RESIZE_TOOLS = frozenset({
     AnnotationTool.RECTANGLE,
     AnnotationTool.ELLIPSE,
@@ -140,6 +143,7 @@ class Annotation:
     tool: AnnotationTool
     points: list[QPointF]
     color: str = DEFAULT_COLORS[0]
+    background_color: str = ""
     width: int = 4
     filled: bool = False
     line_style: str = "solid"
@@ -179,6 +183,7 @@ class Annotation:
             tool=self.tool,
             points=[point + offset for point in self.points],
             color=self.color,
+            background_color=self.background_color,
             width=self.width,
             filled=self.filled,
             line_style=self.line_style,
@@ -272,6 +277,7 @@ class Annotation:
                 for point in self.points
             ],
             color=self.color,
+            background_color=self.background_color,
             width=max(1, round(self.width * average_scale)),
             filled=self.filled,
             line_style=self.line_style,
@@ -364,6 +370,7 @@ class Annotation:
                 width=width,
                 text=self.text,
                 font_size=font_size,
+                background_color=self.background_color,
                 shadow=self.shadow,
                 outline=self.outline,
                 bold=self.bold,
@@ -384,6 +391,7 @@ class Annotation:
             tool=self.tool,
             points=points,
             color=self.color,
+            background_color=self.background_color,
             width=max(1, round(self.width * average_scale)),
             filled=self.filled,
             line_style=self.line_style,
@@ -419,17 +427,7 @@ class Annotation:
                 radius * 2,
             )
         if self.tool is AnnotationTool.TEXT and self.points:
-            font = QFont("Microsoft YaHei UI", self.font_size)
-            metrics = QFontMetricsF(font)
-            lines = (self.text or "文字").splitlines() or [""]
-            width = max(metrics.horizontalAdvance(line) for line in lines)
-            height = metrics.lineSpacing() * len(lines)
-            return QRectF(
-                self.start.x() - 4,
-                self.start.y() - metrics.ascent(),
-                max(20.0, width + 8),
-                max(20.0, height + 4),
-            )
+            return self.text_bubble_rect()
         if not self.points:
             return QRectF()
         xs = [point.x() for point in self.points]
@@ -441,6 +439,90 @@ class Annotation:
             max(xs) - min(xs) + margin * 2,
             max(ys) - min(ys) + margin * 2,
         )
+
+    def _text_font(self) -> QFont:
+        font = QFont(_TEXT_FONT_FAMILY, self.font_size)
+        font.setBold(self.bold)
+        font.setItalic(self.italic)
+        return font
+
+    def _text_layout(
+        self,
+    ) -> tuple[QFont, QFontMetricsF, list[str]]:
+        font = self._text_font()
+        metrics = QFontMetricsF(font)
+        lines = (self.text or "文字").splitlines() or [""]
+        return font, metrics, lines
+
+    def text_bounds(self) -> QRectF:
+        """Return the tight text glyph box before optional bubble padding."""
+
+        if not self.points:
+            return QRectF()
+        _font, metrics, lines = self._text_layout()
+        width = max(
+            (metrics.horizontalAdvance(line) for line in lines),
+            default=0.0,
+        )
+        height = (
+            metrics.ascent()
+            + metrics.descent()
+            + metrics.lineSpacing() * max(0, len(lines) - 1)
+        )
+        return QRectF(
+            self.start.x(),
+            self.start.y() - metrics.ascent(),
+            max(1.0, width),
+            max(1.0, height),
+        )
+
+    def text_padding(self) -> float:
+        return float(max(4, round(self.font_size * 0.25)))
+
+    def text_corner_radius(self) -> float:
+        return _TEXT_BACKGROUND_RADIUS
+
+    def text_bubble_rect(self) -> QRectF:
+        """Return the visible text box, including its rounded background."""
+
+        rect = self.text_bounds()
+        if rect.isNull():
+            return rect
+        if self.background_color:
+            padding = self.text_padding()
+            return rect.adjusted(
+                -padding, -padding, padding, padding)
+        return rect.adjusted(-4.0, -2.0, 4.0, 2.0)
+
+    def anchor_text_top_left(self, point: QPointF) -> None:
+        """Place the text bubble's top-left corner at ``point``."""
+
+        if self.tool is not AnnotationTool.TEXT or not self.points:
+            return
+        delta = QPointF(point) - self.text_bubble_rect().topLeft()
+        self.translate(delta)
+
+    def translate_text_within(
+        self,
+        bounds: QRectF,
+    ) -> None:
+        """Shift a text bubble just enough to keep it inside ``bounds``."""
+
+        if self.tool is not AnnotationTool.TEXT or bounds.isNull():
+            return
+        rect = self.text_bubble_rect()
+        dx = 0.0
+        dy = 0.0
+        if rect.left() < bounds.left():
+            dx = bounds.left() - rect.left()
+        elif rect.right() > bounds.right():
+            dx = bounds.right() - rect.right()
+        if rect.top() < bounds.top():
+            dy = bounds.top() - rect.top()
+        elif rect.bottom() > bounds.bottom():
+            dy = bounds.bottom() - rect.bottom()
+        if abs(dx) >= 0.01 or abs(dy) >= 0.01:
+            self.translate(QPointF(dx, dy))
 
     def bounds(self) -> QRectF:
         return _rotated_bounds(self._local_bounds(), self.rotation)
@@ -815,12 +897,17 @@ class Annotation:
         painter.drawPolygon(QPolygonF([self.end, left, right]))
 
     def _paint_text(self, painter: QPainter, color: QColor) -> None:
-        font = QFont("Microsoft YaHei UI", self.font_size)
-        font.setBold(self.bold)
-        font.setItalic(self.italic)
+        font, metrics, lines = self._text_layout()
         painter.setFont(font)
-        lines = (self.text or "文字").splitlines() or [""]
-        metrics = QFontMetricsF(font)
+        if self.background_color:
+            background = QColor(self.background_color)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(background)
+            painter.drawRoundedRect(
+                self.text_bubble_rect(),
+                _TEXT_BACKGROUND_RADIUS,
+                _TEXT_BACKGROUND_RADIUS,
+            )
         baseline = self.start.y()
         path = QPainterPath()
         for line in lines:
@@ -830,11 +917,11 @@ class Annotation:
                 line,
             )
             baseline += metrics.lineSpacing()
-        if self.shadow:
+        if self.shadow and not self.background_color:
             shadow = QPainterPath(path)
             shadow.translate(2, 2)
             painter.fillPath(shadow, QColor(0, 0, 0, 170))
-        if self.outline:
+        if self.outline and not self.background_color:
             outline_pen = QPen(QColor(0, 0, 0, 220), 3)
             outline_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(outline_pen)

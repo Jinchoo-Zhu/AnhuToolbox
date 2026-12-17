@@ -121,6 +121,8 @@ class SettingsCenterTests(unittest.TestCase):
         self.assertNotIn("保存设置", buttons)
         self.assertNotIn("恢复默认", buttons)
         self.assertIn("完成", buttons)
+        self.assertEqual(center._done_button.text(), "完成")
+        self.assertTrue(center._done_button.icon().isNull())
         visible_labels = [
             label.text()
             for label in center.findChildren(QLabel)

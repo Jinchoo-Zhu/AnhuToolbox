@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -286,6 +286,7 @@ class SettingsCenterDialog(QDialog):
         footer_layout.addWidget(self._center_error)
         footer_layout.addStretch(1)
         self._done_button = _primary_button("完成")
+        self._done_button.setIcon(QIcon())
         self._done_button.setAutoDefault(False)
         self._done_button.clicked.connect(self.accept)
         footer_layout.addWidget(self._done_button)

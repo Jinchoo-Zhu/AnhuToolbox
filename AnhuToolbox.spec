@@ -3,6 +3,12 @@
 import hashlib
 import os
 
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_submodules,
+    copy_metadata,
+)
+
 from anhutoolbox.core.packaging_filters import prune_release_payload
 
 
@@ -91,11 +97,54 @@ def _pyside_audio_binaries():
     return [(os.path.join(root, name), ".") for name in required]
 
 
+def _rapidocr_bundle():
+    """Collect the bundled ONNX models and lazy-loaded OCR submodules."""
+
+    data_files = collect_data_files(
+        "rapidocr",
+        includes=[
+            "config.yaml",
+            "default_models.yaml",
+            "models/*.onnx",
+        ],
+    )
+    required_models = {
+        "pp-ocrv6_det_small.onnx",
+        "pp-ocrv6_rec_small.onnx",
+    }
+    bundled_models = {
+        os.path.basename(source).lower()
+        for source, _destination in data_files
+    }
+    missing = sorted(required_models - bundled_models)
+    if missing:
+        raise SystemExit(
+            "RapidOCR 模型资源不完整：" + "; ".join(missing))
+    unsupported_engines = (
+        "rapidocr.inference_engine.mnn",
+        "rapidocr.inference_engine.openvino",
+        "rapidocr.inference_engine.paddle",
+        "rapidocr.inference_engine.pytorch",
+        "rapidocr.inference_engine.tensorrt",
+    )
+    hidden_imports = collect_submodules(
+        "rapidocr",
+        filter=lambda name: not name.startswith(unsupported_engines),
+    )
+    hidden_imports.extend([
+        "onnxruntime",
+        "onnxruntime.capi._pybind_state",
+    ])
+    metadata = copy_metadata("rapidocr") + copy_metadata("onnxruntime")
+    return data_files + metadata, hidden_imports
+
+
 # 构建前仍校验第三方资源完整性，但不再把官方工具打进 exe。
 # installer.iss 会根据任务选择把它们复制到安装目录的 tools\。
 _verify_external_tools()
 _verify_capture_runtime()
 _verify_mqtt_runtime()
+_RAPIDOCR_DATAS, _RAPIDOCR_HIDDENIMPORTS = _rapidocr_bundle()
 VERSION_FILE = os.path.join(
     os.path.dirname(os.path.abspath(SPEC)), "version_info.txt")
 
@@ -141,6 +190,8 @@ a = Analysis(
            ('anhutoolbox/assets/remote_transfer_history.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/password_show.svg', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/password_hide.svg', 'anhutoolbox/assets'),
+           # 截图标注工具栏及确认/关闭图标，含默认、悬停选中和禁用状态
+           ('anhutoolbox/assets/screenshot', 'anhutoolbox/assets/screenshot'),
            # 统一弹窗的状态图标，源码和打包版本都使用同一套 PNG
            ('anhutoolbox/assets/dialog_status.png', 'anhutoolbox/assets'),
            ('anhutoolbox/assets/dialog_error.png', 'anhutoolbox/assets'),
@@ -157,7 +208,7 @@ a = Analysis(
            # 抓包页面使用内置 TShark 引擎；最终位于 lib\capture\engine。
            ('capture/engine', 'capture/engine'),
            # Npcap 安装资源；最终位于 lib\capture\npcap。
-           ('capture/npcap', 'capture/npcap')],
+           ('capture/npcap', 'capture/npcap')] + _RAPIDOCR_DATAS,
     hiddenimports=[
         'PySide6.QtPdf',
         'PySide6.QtSvg',
@@ -175,6 +226,7 @@ a = Analysis(
         'winrt.windows.media.ocr',
         'winrt.windows.storage',
         'winrt.windows.storage.streams',
+        *_RAPIDOCR_HIDDENIMPORTS,
     ],
     hookspath=[],
     hooksconfig={},
