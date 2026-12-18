@@ -269,6 +269,100 @@ class StreamWorkspaceViewModeTests(unittest.TestCase):
                 workspace.deleteLater()
                 APP.processEvents()
 
+    def test_stats_line_shares_row_with_send_toggle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = StreamModeWorkspace("test", temp, "test")
+            try:
+                workspace.resize(1000, 700)
+                workspace.show()
+                APP.processEvents()
+                page = workspace.active_page
+                page.set_view_mode("waveform")
+                APP.processEvents()
+                waveform = page.waveform_page
+                self.assertTrue(
+                    workspace.send_toggle_host.isAncestorOf(
+                        waveform.lbl_stats))
+                self.assertTrue(waveform.lbl_stats.isVisible())
+                self.assertFalse(
+                    waveform.splitter.isAncestorOf(waveform.lbl_stats))
+                plot_bottom = waveform.plot.mapTo(
+                    workspace,
+                    QPoint(0, waveform.plot.height()),
+                ).y()
+                table_bottom = waveform.table.mapTo(
+                    workspace,
+                    QPoint(0, waveform.table.height()),
+                ).y()
+                self.assertAlmostEqual(
+                    plot_bottom, table_bottom, delta=2.0)
+                label_center = waveform.lbl_stats.mapTo(
+                    workspace, waveform.lbl_stats.rect().center()).y()
+                button_center = workspace.btn_send_toggle.mapTo(
+                    workspace,
+                    workspace.btn_send_toggle.rect().center(),
+                ).y()
+                self.assertAlmostEqual(
+                    label_center, button_center, delta=2.0)
+
+                page.set_view_mode("log")
+                APP.processEvents()
+                self.assertIsNone(workspace._shared_stats_label)
+                self.assertFalse(waveform.lbl_stats.isVisible())
+            finally:
+                workspace.cleanup()
+                workspace.close()
+                workspace.deleteLater()
+                APP.processEvents()
+
+    def test_send_bar_toggle_state_is_saved_in_waveform_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = StreamModeWorkspace("test", temp, "test")
+            try:
+                workspace.resize(960, 640)
+                workspace.show()
+                APP.processEvents()
+                page = workspace.active_page
+                page.set_view_mode("waveform")
+                APP.processEvents()
+                self.assertFalse(page.waveform_send_expanded())
+                self.assertFalse(
+                    page.waveform_config()["send_bar_expanded"])
+                self.assertTrue(workspace._shared_send_bar.isHidden())
+                self.assertIn("发送栏", workspace.btn_send_toggle.text())
+
+                workspace.btn_send_toggle.click()
+                APP.processEvents()
+                self.assertTrue(page.waveform_send_expanded())
+                self.assertTrue(
+                    page.waveform_config()["send_bar_expanded"])
+                self.assertFalse(workspace._shared_send_bar.isHidden())
+                self.assertIn("收起", workspace.btn_send_toggle.text())
+
+                # Log/waveform switching must not force it back to collapsed.
+                page.set_view_mode("log")
+                APP.processEvents()
+                page.set_view_mode("waveform")
+                APP.processEvents()
+                self.assertTrue(page.waveform_send_expanded())
+                self.assertFalse(workspace._shared_send_bar.isHidden())
+                self.assertIn("收起", workspace.btn_send_toggle.text())
+
+                # Saving and applying the config restores the same state.
+                saved = page.waveform_config()
+                workspace.btn_send_toggle.click()
+                APP.processEvents()
+                self.assertTrue(workspace._shared_send_bar.isHidden())
+                page.apply_waveform_config(saved)
+                APP.processEvents()
+                self.assertTrue(page.waveform_send_expanded())
+                self.assertFalse(workspace._shared_send_bar.isHidden())
+            finally:
+                workspace.cleanup()
+                workspace.close()
+                workspace.deleteLater()
+                APP.processEvents()
+
 
 class MainWindowWaveformTests(unittest.TestCase):
     def _window(self, temp):
@@ -526,6 +620,40 @@ class MainWindowWaveformTests(unittest.TestCase):
                 self.assertTrue(all(
                     workspace.frame(index).isVisible()
                     for index in range(4)))
+            finally:
+                self._close(window)
+
+    def test_waveform_send_bar_state_round_trips_through_project(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = self._window(temp)
+            try:
+                workspace = window._stream_workspaces["serial"]
+                page = workspace.page(0)
+                page.set_view_mode("waveform")
+                APP.processEvents()
+                self.assertTrue(workspace._shared_send_bar.isHidden())
+                workspace.btn_send_toggle.click()
+                APP.processEvents()
+                self.assertFalse(workspace._shared_send_bar.isHidden())
+                saved = window._snapshot_ui()
+                waveform_cfg = (
+                    saved["stream_workspaces"]["serial"]["windows"][0]
+                    ["stream"]["waveform"])
+                self.assertTrue(waveform_cfg["send_bar_expanded"])
+
+                workspace.btn_send_toggle.click()
+                APP.processEvents()
+                self.assertTrue(workspace._shared_send_bar.isHidden())
+                window._applying = True
+                try:
+                    window._apply_profile(saved)
+                finally:
+                    window._applying = False
+                APP.processEvents()
+                self.assertEqual(page.view_mode(), "waveform")
+                self.assertTrue(page.waveform_send_expanded())
+                self.assertFalse(workspace._shared_send_bar.isHidden())
+                self.assertIn("收起", workspace.btn_send_toggle.text())
             finally:
                 self._close(window)
 

@@ -360,7 +360,8 @@ class WaveformPage(QWidget):
             f"color:{COLOR_TEXT_MUTED}; padding:0 2px;")
         self.lbl_stats.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
-        plot_layout.addWidget(self.lbl_stats)
+        # 统计行由 StreamModeWorkspace 放到与“发送栏”同一行,
+        # 让绘图区与右侧通道表高度保持一致。
         self.splitter.addWidget(plot_host)
 
         channel_host = QWidget()

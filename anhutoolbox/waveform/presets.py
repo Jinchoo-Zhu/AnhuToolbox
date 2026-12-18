@@ -44,6 +44,7 @@ CHANNEL_COLORS = (
 DEFAULT_WAVEFORM_CONFIG: dict[str, Any] = {
     "protocol": PROTOCOL_FIREWATER,
     "view_mode": VIEW_MODE_LOG,
+    "send_bar_expanded": False,
     "source": "",
     "x_axis": X_AXIS_INDEX,
     "dt_ms": 10.0,
@@ -184,6 +185,8 @@ def normalize_waveform_config(raw: Any = None) -> dict[str, Any]:
         # 旧项目里的分屏模式已移除，迁移到日志视图。
         view_mode = VIEW_MODE_LOG
     cfg["view_mode"] = view_mode if view_mode in VIEW_MODES else default["view_mode"]
+    cfg["send_bar_expanded"] = _normalize_bool(
+        source.get("send_bar_expanded", False), False)
 
     cfg["source"] = str(source.get("source") or "").strip()[:128]
 

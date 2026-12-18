@@ -35,6 +35,8 @@ class StreamPage(QWidget):
         self._waveform_page = None
         self._waveform_session = None
         self._waveform_config = normalize_waveform_config()
+        self._waveform_send_expanded = bool(
+            self._waveform_config["send_bar_expanded"])
         self._waveform_sources = []
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
@@ -161,14 +163,34 @@ class StreamPage(QWidget):
     def waveform_config(self):
         with self._waveform_lock:
             if self._waveform_page is not None:
-                return self._waveform_page.config()
-            cfg = normalize_waveform_config(self._waveform_config)
-            if self._waveform_session is not None:
-                cfg["channel_groups"] = (
-                    self._waveform_session.channel_groups_snapshot())
-                cfg["selected_group"] = (
-                    self._waveform_session.current_group())
+                cfg = self._waveform_page.config()
+            else:
+                cfg = normalize_waveform_config(self._waveform_config)
+                if self._waveform_session is not None:
+                    cfg["channel_groups"] = (
+                        self._waveform_session.channel_groups_snapshot())
+                    cfg["selected_group"] = (
+                        self._waveform_session.current_group())
+            cfg["send_bar_expanded"] = bool(
+                self._waveform_send_expanded)
             return cfg
+
+    def waveform_send_expanded(self):
+        return bool(self._waveform_send_expanded)
+
+    def waveform_stats_label(self):
+        with self._waveform_lock:
+            if self._waveform_page is None:
+                return None
+            return self._waveform_page.lbl_stats
+
+    def set_waveform_send_expanded(self, expanded, *, emit=True):
+        expanded = bool(expanded)
+        changed = expanded != self._waveform_send_expanded
+        self._waveform_send_expanded = expanded
+        if changed and emit:
+            self.waveform_config_changed.emit()
+        return changed
 
     def set_waveform_sources(self, sources):
         cleaned = []
@@ -234,6 +256,10 @@ class StreamPage(QWidget):
 
     def apply_waveform_config(self, config, *, reset_session=True):
         cfg = normalize_waveform_config(config)
+        send_changed = (
+            bool(cfg["send_bar_expanded"])
+            != self._waveform_send_expanded)
+        self._waveform_send_expanded = bool(cfg["send_bar_expanded"])
         with self._waveform_lock:
             self._waveform_config = cfg
             if self._waveform_page is not None:
@@ -243,6 +269,8 @@ class StreamPage(QWidget):
                 self._waveform_session.configure(
                     cfg, reset=bool(reset_session))
         self.set_view_mode(cfg["view_mode"], emit=True)
+        if send_changed:
+            self.waveform_config_changed.emit()
 
     def set_compact_scale(self, scale):
         scale = max(0.7, min(1.0, float(scale)))
@@ -415,10 +443,10 @@ class StreamModeWorkspace(QWidget):
         self._send_layout.setSpacing(0)
         self.send_toggle_host = QWidget()
         self.send_toggle_host.setObjectName("streamSendToggle")
-        toggle_layout = QHBoxLayout(self.send_toggle_host)
-        toggle_layout.setContentsMargins(4, 1, 4, 1)
-        toggle_layout.setSpacing(0)
-        toggle_layout.addStretch(1)
+        self._send_toggle_layout = QHBoxLayout(self.send_toggle_host)
+        self._send_toggle_layout.setContentsMargins(6, 1, 4, 1)
+        self._send_toggle_layout.setSpacing(4)
+        self._send_toggle_layout.addStretch(1)
         self.btn_send_toggle = QPushButton("发送栏 ▸")
         self.btn_send_toggle.setFixedHeight(22)
         self.btn_send_toggle.setStyleSheet(
@@ -429,7 +457,8 @@ class StreamModeWorkspace(QWidget):
             "QPushButton:hover{background:#F1F6FB;color:#0078D4;}"
         )
         self.btn_send_toggle.clicked.connect(self._toggle_send_bar)
-        toggle_layout.addWidget(self.btn_send_toggle)
+        self._send_toggle_layout.addWidget(self.btn_send_toggle)
+        self._shared_stats_label = None
         self.send_toggle_host.setStyleSheet(
             "QWidget#streamSendToggle{background:#FFFFFF;"
             "border-top:1px solid #E9EEF3;}")
@@ -443,7 +472,6 @@ class StreamModeWorkspace(QWidget):
         self._shared_toolbar = None
         self._shared_send_bar = None
         self._toolbar_height = 0
-        self._waveform_send_expanded = {}
         self._waveform_restore_layout = None
         self.ensure_window(0)
         self.set_layout("single", emit=False)
@@ -486,6 +514,9 @@ class StreamModeWorkspace(QWidget):
         page.view_mode_changed.connect(
             lambda _mode, idx=index:
             self._on_page_view_mode_changed(idx))
+        page.waveform_config_changed.connect(
+            lambda idx=index:
+            self._on_page_waveform_config_changed(idx))
         frame = StreamWindowFrame(index, page, self)
         frame.selected.connect(self.set_active)
         self._pages[index] = page
@@ -601,8 +632,29 @@ class StreamModeWorkspace(QWidget):
         self._shared_send_bar = page.send_bar
         self._toolbar_layout.addWidget(self._shared_toolbar)
         self._send_layout.addWidget(self._shared_send_bar)
+        self._bind_stats_label(page)
         self._update_shared_toolbar_visibility()
         self._update_send_controls_visibility()
+
+    def _bind_stats_label(self, page):
+        label = (
+            page.waveform_stats_label()
+            if page.view_mode() == VIEW_MODE_WAVEFORM
+            else None
+        )
+        if label is self._shared_stats_label:
+            if label is not None:
+                label.show()
+            return
+        if self._shared_stats_label is not None:
+            old = self._shared_stats_label
+            self._send_toggle_layout.removeWidget(old)
+            old.hide()
+            old.setParent(None)
+        self._shared_stats_label = label
+        if label is not None:
+            self._send_toggle_layout.insertWidget(0, label, 1)
+            label.show()
 
     def _focus_waveform_single(self, index):
         previous_layout = self._layout_mode
@@ -611,7 +663,6 @@ class StreamModeWorkspace(QWidget):
         index = int(index)
         self.set_layout("single", active=index, emit=False)
         self._waveform_restore_layout = (previous_layout, index)
-        self._waveform_send_expanded[index] = False
         self.layout_changed.emit("single", index)
 
     def _restore_layout_after_waveform(self, index):
@@ -631,12 +682,11 @@ class StreamModeWorkspace(QWidget):
         page = self.page(index)
         if page.view_mode() == VIEW_MODE_WAVEFORM:
             if self._layout_mode != "single":
-                self._waveform_send_expanded[index] = False
                 self._focus_waveform_single(index)
                 return
             if index != self._active_index:
                 return
-            self._waveform_send_expanded[index] = False
+            self._bind_stats_label(page)
             self._update_shared_toolbar_visibility()
             self._update_send_controls_visibility()
             return
@@ -649,15 +699,22 @@ class StreamModeWorkspace(QWidget):
                 return
         if index != self._active_index:
             return
+        self._bind_stats_label(page)
         self._update_shared_toolbar_visibility()
         self._update_send_controls_visibility()
 
-    def _toggle_send_bar(self):
-        if self.page(self._active_index).view_mode() != VIEW_MODE_WAVEFORM:
+    def _on_page_waveform_config_changed(self, index):
+        if int(index) != self._active_index:
             return
-        expanded = bool(
-            self._waveform_send_expanded.get(self._active_index, False))
-        self._waveform_send_expanded[self._active_index] = not expanded
+        if self.page(index).view_mode() == VIEW_MODE_WAVEFORM:
+            self._update_send_controls_visibility()
+
+    def _toggle_send_bar(self):
+        page = self.page(self._active_index)
+        if page.view_mode() != VIEW_MODE_WAVEFORM:
+            return
+        page.set_waveform_send_expanded(
+            not page.waveform_send_expanded())
         self._update_send_controls_visibility()
 
     def _update_send_controls_visibility(self):
@@ -665,9 +722,7 @@ class StreamModeWorkspace(QWidget):
             return
         page = self.page(self._active_index)
         if page.view_mode() == VIEW_MODE_WAVEFORM:
-            expanded = bool(
-                self._waveform_send_expanded.get(
-                    self._active_index, False))
+            expanded = page.waveform_send_expanded()
             self.send_toggle_host.show()
             self.btn_send_toggle.setText(
                 "收起发送栏 ▾" if expanded else "发送栏 ▸")
@@ -719,6 +774,11 @@ class StreamModeWorkspace(QWidget):
             frame.set_selected(index == self._active_index)
 
     def cleanup(self):
+        if self._shared_stats_label is not None:
+            self._send_toggle_layout.removeWidget(self._shared_stats_label)
+            self._shared_stats_label.hide()
+            self._shared_stats_label.setParent(None)
+            self._shared_stats_label = None
         for page in self._pages.values():
             page.send_bar.stop_repeat()
             page.log_panel.cleanup()

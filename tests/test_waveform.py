@@ -46,6 +46,7 @@ class WaveformConfigTests(unittest.TestCase):
         self.assertEqual(cfg["visible_points"], 2000)
         self.assertTrue(cfg["auto_y"])
         self.assertTrue(cfg["follow_latest"])
+        self.assertFalse(cfg["send_bar_expanded"])
 
         bad = normalize_waveform_config({
             "protocol": "unknown",
@@ -731,11 +732,19 @@ class WaveformPageTests(unittest.TestCase):
         try:
             plot.set_session(session)
             plot.resize(700, 360)
+            plot.grab()
+            empty_info = plot.last_render_info
+            self.assertAlmostEqual(
+                empty_info["left"], empty_info["right"], delta=0.01)
+            self.assertLessEqual(empty_info["bottom"], 1.01)
             session.feed(
                 "".join(f"{i},0\n" for i in range(500)).encode())
             plot.set_visible_points(100)
             plot.grab()
             info = plot.last_render_info
+            self.assertAlmostEqual(info["right"], 14.0, delta=0.01)
+            self.assertAlmostEqual(info["bottom"], 28.0, delta=0.01)
+            self.assertLess(info["left"], 64.0)
             self.assertEqual(info["end"], 500.0)
             self.assertEqual(info["start"], 400.0)
             self.assertTrue(plot.is_following())

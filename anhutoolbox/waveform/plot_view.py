@@ -6,7 +6,14 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QPainter,
+    QPen,
+    QPolygonF,
+)
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from ..ui.ui_tokens import (
@@ -202,19 +209,55 @@ class WaveformPlot(QWidget):
             return base
         return max(base, min(start, total - span))
 
-    def _content_rect(self) -> QRectF:
+    _RIGHT_MARGIN = 14.0
+    _TOP_MARGIN = 12.0
+    _BOTTOM_MARGIN = 28.0
+    _EMPTY_BOTTOM_MARGIN = 1.0
+
+    def _content_rect_for_left(
+            self, left: float, bottom: float | None = None) -> QRectF:
         width = float(self.width())
         height = float(self.height())
-        left = 64.0 if width >= 420 else 50.0
-        right = 14.0
-        top = 12.0
-        bottom = 28.0
+        left = max(self._RIGHT_MARGIN, float(left))
+        bottom = self._BOTTOM_MARGIN if bottom is None else float(bottom)
         return QRectF(
             left,
-            top,
-            max(1.0, width - left - right),
-            max(1.0, height - top - bottom),
+            self._TOP_MARGIN,
+            max(1.0, width - left - self._RIGHT_MARGIN),
+            max(1.0, height - self._TOP_MARGIN - bottom),
         )
+
+    @staticmethod
+    def _left_margin_for_range(y_low: float, y_high: float) -> float:
+        font = QFont(FONT_UI)
+        font.setPixelSize(10)
+        metrics = QFontMetrics(font)
+        widest = 0
+        for index in range(5):
+            fraction = index / 4.0
+            value = y_high - (y_high - y_low) * fraction
+            widest = max(
+                widest,
+                metrics.horizontalAdvance(_format_tick_number(value)),
+            )
+        # Y 刻度文字绘制在绘图区左侧(留 8px 间隙), 左侧只预留实际需要的宽度;
+        # 没有数据时不画刻度, 左右间距保持一致。
+        return max(
+            WaveformPlot._RIGHT_MARGIN,
+            float(widest) + 12.0,
+        )
+
+    def _content_rect(self) -> QRectF:
+        if self.last_render_info.get("points", 0) > 0:
+            y_low, y_high = self._last_y_range
+            left = self._left_margin_for_range(y_low, y_high)
+            bottom = self._BOTTOM_MARGIN
+        else:
+            # 没有数据和 X 轴刻度时不需要底部文字留白, 绘图区一直延伸到底,
+            # 与右侧通道表底边对齐。
+            left = self._RIGHT_MARGIN
+            bottom = self._EMPTY_BOTTOM_MARGIN
+        return self._content_rect_for_left(left, bottom=bottom)
 
     # ---------------- interaction ----------------
     def wheelEvent(self, event) -> None:
@@ -304,6 +347,8 @@ class WaveformPlot(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(self.rect(), QColor(COLOR_SURFACE))
+        empty_rect = self._content_rect_for_left(
+            self._RIGHT_MARGIN, bottom=self._EMPTY_BOTTOM_MARGIN)
         rect = self._content_rect()
         base, total = self._bounds()
         start, end = self._resolve_view(float(base), float(total))
@@ -314,18 +359,21 @@ class WaveformPlot(QWidget):
             "y_max": 0.0,
             "visible_channels": [],
             "points": 0,
+            "left": empty_rect.left(),
+            "right": self.width() - empty_rect.right(),
+            "bottom": self.height() - empty_rect.bottom(),
         }
         if self._session is None or total <= 0:
-            self._draw_axes_frame(painter, rect)
-            self._draw_center_message(painter, rect, self._empty_text)
+            self._draw_axes_frame(painter, empty_rect)
+            self._draw_center_message(painter, empty_rect, self._empty_text)
             painter.end()
             return
         max_points = max(400, min(8000, int(rect.width() * 2.2)))
         waveform = self._session.view_data(
             self._group, start, end, max_points=max_points)
         if waveform is None:
-            self._draw_axes_frame(painter, rect)
-            self._draw_center_message(painter, rect, "等待有效数据...")
+            self._draw_axes_frame(painter, empty_rect)
+            self._draw_center_message(painter, empty_rect, "等待有效数据...")
             painter.end()
             return
         channel_count = min(waveform.channel_count, waveform.values.shape[0])
@@ -370,13 +418,15 @@ class WaveformPlot(QWidget):
                 y_max = local_max
             visible_channels.append((index, meta, data))
         if not visible_channels:
-            self._draw_axes_frame(painter, rect)
-            self._draw_center_message(painter, rect, "没有可显示的通道")
+            self._draw_axes_frame(painter, empty_rect)
+            self._draw_center_message(
+                painter, empty_rect, "没有可显示的通道")
             painter.end()
             return
         if not math.isfinite(y_min) or not math.isfinite(y_max):
-            self._draw_axes_frame(painter, rect)
-            self._draw_center_message(painter, rect, "等待有效数据...")
+            self._draw_axes_frame(painter, empty_rect)
+            self._draw_center_message(
+                painter, empty_rect, "等待有效数据...")
             painter.end()
             return
         if self._auto_y:
@@ -393,12 +443,19 @@ class WaveformPlot(QWidget):
             if abs(y_high - y_low) <= 1e-12:
                 y_low -= 1.0
                 y_high += 1.0
+        rect = self._content_rect_for_left(
+            self._left_margin_for_range(y_low, y_high))
         self.last_render_info["y_min"] = float(y_low)
         self.last_render_info["y_max"] = float(y_high)
         self.last_render_info["visible_channels"] = [
             int(index) for index, _meta, _data in visible_channels
         ]
         self.last_render_info["points"] = int(waveform.indices.size)
+        self.last_render_info["left"] = rect.left()
+        self.last_render_info["right"] = (
+            self.width() - rect.right())
+        self.last_render_info["bottom"] = (
+            self.height() - rect.bottom())
         self._draw_grid_and_axes(
             painter, rect, start, end, y_low, y_high)
         x_span = max(1e-9, end - start)

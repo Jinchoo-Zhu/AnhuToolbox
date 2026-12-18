@@ -998,7 +998,9 @@ class StreamWorkspaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             window = MainWindow(temp)
             try:
-                window.resize(1360, 720)
+                # 窗口布局/当前窗口两行加入参数区后，720 高度会触发参数区滚动；
+                # 用 820 高度验证正常窗口下不需要滚动。
+                window.resize(1360, 820)
                 window.show()
                 APP.processEvents()
                 self.assertEqual(
