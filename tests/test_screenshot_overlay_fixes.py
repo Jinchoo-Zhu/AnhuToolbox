@@ -27,6 +27,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
 )
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from anhutoolbox.screenshot.annotation import Annotation
@@ -46,7 +47,11 @@ from anhutoolbox.screenshot.overlay import (
     _magnifier_sample_count,
 )
 from anhutoolbox.screenshot.uia_snap import UiaControlTarget
-from anhutoolbox.screenshot.window_snap import WindowsWindowSnapProvider
+from anhutoolbox.screenshot.window_snap import (
+    SnapTarget,
+    WindowSnapProvider,
+    WindowsWindowSnapProvider,
+)
 
 
 APP = QApplication.instance() or QApplication([])
@@ -2589,6 +2594,217 @@ class RotationRegressionTests(unittest.TestCase):
         self.assertEqual(
             overlay.cursor().shape(),
             Qt.CursorShape.SizeFDiagCursor,
+        )
+
+
+class OverlayPolishRegressionTests(unittest.TestCase):
+    def make_overlay(self, **kwargs):
+        overlay = CaptureOverlay(
+            DesktopFrame(make_image(), QRect(0, 0, 320, 240), ()),
+            **kwargs,
+        )
+        self.addCleanup(self._dispose, overlay)
+        return overlay
+
+    @staticmethod
+    def _dispose(widget) -> None:
+        widget.deleteLater()
+        APP.processEvents()
+
+    def test_magnifier_center_shows_source_pixel_even_at_screen_edges(self):
+        image = QImage(200, 200, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(QColor("#336699"))
+        image.setPixelColor(0, 0, QColor("#FF0000"))
+        image.setPixelColor(100, 100, QColor("#00FF00"))
+        overlay = CaptureOverlay(
+            DesktopFrame(
+                image,
+                QRect(0, 0, 200, 200),
+                (),
+            )
+        )
+        self.addCleanup(self._dispose, overlay)
+        for point, expected in (
+            (QPoint(0, 0), "#ff0000"),
+            (QPoint(100, 100), "#00ff00"),
+        ):
+            with self.subTest(point=point):
+                overlay._cursor_point = point
+                target = QImage(
+                    300,
+                    300,
+                    QImage.Format.Format_ARGB32_Premultiplied,
+                )
+                target.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(target)
+                overlay._paint_magnifier(painter)
+                painter.end()
+                rect = overlay._magnifier_target_rect(point)
+                center = rect.center()
+                color = target.pixelColor(center.x(), center.y())
+                self.assertEqual(color.name(), expected)
+
+    def test_outside_click_preserves_annotations_and_tiny_drag_restores(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(100, 60, 200, 150))
+        overlay._toolbar.show()
+        annotation = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(120, 80), QPointF(200, 140)],
+        )
+        overlay._annotations.append(annotation)
+        overlay._selected_annotation = annotation
+        overlay._undo_stack.append((
+            [],
+            QRect(100, 60, 200, 150),
+            0.0,
+        ))
+
+        overlay.mousePressEvent(
+            mouse_event(QEvent.Type.MouseButtonPress, QPointF(20, 20))
+        )
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(20, 20),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(len(overlay.annotations), 1)
+        self.assertEqual(len(overlay._undo_stack), 1)
+        self.assertEqual(overlay.selection, QRect(100, 60, 200, 150))
+
+        overlay.mousePressEvent(
+            mouse_event(QEvent.Type.MouseButtonPress, QPointF(20, 20))
+        )
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(24, 22),
+                buttons=Qt.MouseButton.LeftButton,
+            )
+        )
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(24, 22),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(len(overlay.annotations), 1)
+        self.assertEqual(overlay.selection, QRect(100, 60, 200, 150))
+        self.assertEqual(len(overlay._undo_stack), 1)
+
+        overlay.mousePressEvent(
+            mouse_event(QEvent.Type.MouseButtonPress, QPointF(10, 10))
+        )
+        overlay.mouseMoveEvent(
+            mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(60, 60),
+                buttons=Qt.MouseButton.LeftButton,
+            )
+        )
+        overlay.mouseReleaseEvent(
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(60, 60),
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertEqual(len(overlay.annotations), 0)
+        self.assertEqual(overlay.selection, QRect(10, 10, 50, 50))
+
+    def test_toolbar_defaults_restore_after_deselecting_annotation(self):
+        overlay = self.make_overlay()
+        overlay._set_selection(QRect(10, 10, 300, 220))
+        overlay._toolbar.show()
+        annotation = Annotation(
+            AnnotationTool.RECTANGLE,
+            [QPointF(30, 30), QPointF(100, 80)],
+            color="#06B6D4",
+            width=9,
+            filled=True,
+            line_style="dash",
+        )
+        overlay._annotations.append(annotation)
+        overlay._selected_annotation = annotation
+        overlay._sync_annotation_actions()
+        overlay._selected_annotation = None
+        overlay._sync_annotation_actions()
+
+        toolbar = overlay._toolbar
+        self.assertEqual(
+            toolbar._color.name().lower(), overlay._color.lower())
+        self.assertEqual(toolbar.fill_button.isChecked(), overlay._filled)
+        self.assertEqual(
+            toolbar.style_combo.currentData(), overlay._line_style)
+
+        overlay._activate_tool(AnnotationTool.TEXT, remember=False)
+        font_index = toolbar.font_combo.findData(30)
+        self.assertGreaterEqual(font_index, 0)
+        toolbar.font_combo.setCurrentIndex(font_index)
+        self.assertEqual(overlay._font_size, 30)
+        text_annotation = Annotation(
+            AnnotationTool.TEXT,
+            [QPointF(50, 50)],
+            text="Test",
+            font_size=18,
+        )
+        overlay._annotations.append(text_annotation)
+        overlay._selected_annotation = text_annotation
+        overlay._sync_annotation_actions()
+        overlay._selected_annotation = None
+        overlay._sync_annotation_actions()
+        self.assertEqual(toolbar.font_combo.currentData(), 30)
+        self.assertEqual(overlay._font_size, 30)
+
+    def test_hover_lookup_is_throttled_and_show_initializes_hover(self):
+        class CountingProvider(WindowSnapProvider):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def target_at(self, point, monitors, *, detect_mode="controls"):
+                self.calls += 1
+                return SnapTarget(7, "Window", QRect(0, 0, 320, 240), "window")
+
+        provider = CountingProvider()
+        overlay = self.make_overlay(snap_provider=provider)
+        overlay._cursor_point = QPoint(10, 10)
+        overlay._refresh_hover()
+        for index in range(40):
+            overlay.mouseMoveEvent(
+                mouse_event(
+                    QEvent.Type.MouseMove,
+                    QPointF(10 + index % 40, 20),
+                    button=Qt.MouseButton.NoButton,
+                    buttons=Qt.MouseButton.NoButton,
+                )
+            )
+        self.assertLessEqual(provider.calls, 2)
+        QTest.qWait(45)
+        APP.processEvents()
+        self.assertIsNotNone(overlay._hover_target)
+        self.assertLessEqual(provider.calls, 3)
+
+        shown_provider = CountingProvider()
+        shown = self.make_overlay(snap_provider=shown_provider)
+        shown.show()
+        APP.processEvents()
+        self.assertIsNotNone(shown._hover_target)
+        self.assertGreaterEqual(shown_provider.calls, 1)
+        shown.hide()
+
+    def test_toolbar_layout_is_compact_and_consistent(self):
+        overlay = self.make_overlay()
+        toolbar = overlay._toolbar
+        toolbar.adjustSize()
+        self.assertLessEqual(toolbar.sizeHint().width(), 720)
+        self.assertLessEqual(toolbar.sizeHint().height(), 84)
+        self.assertEqual(toolbar.fill_button.objectName(), "CaptureFillButton")
+        self.assertEqual(
+            toolbar.fill_button.toolButtonStyle(),
+            Qt.ToolButtonStyle.ToolButtonTextOnly,
         )
 
 

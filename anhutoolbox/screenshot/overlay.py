@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import time
 from collections.abc import Mapping
 from math import atan2, degrees, hypot
 
@@ -106,6 +107,7 @@ _SELECTION_ROTATE_DISTANCE = 28
 _MIN_SELECTION = 8
 _MIN_ANNOTATION_SIZE = 6
 _MAGNIFIER_SIZE = 116
+_HOVER_LOOKUP_INTERVAL_MS = 32
 _CAPTURE_TOOL_ICON_SIZE = 18
 _CAPTURE_HISTORY_ICON_SIZE = 22
 _CAPTURE_ACTION_ICON_SIZE = 16
@@ -549,7 +551,7 @@ class CaptureToolbar(QFrame):
                 border-radius: 6px;
                 min-width: 28px;
                 min-height: 28px;
-                padding: 1px;
+                padding: 0;
                 font-size: 15px;
             }}
             QFrame#CaptureToolbar QToolButton:hover {{
@@ -568,13 +570,38 @@ class CaptureToolbar(QFrame):
                 background: transparent;
                 border-color: transparent;
             }}
+            QFrame#CaptureToolbar QToolButton#CaptureFillButton {{
+                color: {COLOR_TEXT};
+                background: {COLOR_SURFACE_SUBTLE};
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 6px;
+                min-width: 38px;
+                min-height: 26px;
+                padding: 0 6px;
+                font-size: 12px;
+            }}
+            QFrame#CaptureToolbar QToolButton#CaptureFillButton:hover {{
+                background: {COLOR_SURFACE_HOVER};
+                border-color: {COLOR_PRIMARY_BORDER};
+            }}
+            QFrame#CaptureToolbar QToolButton#CaptureFillButton:pressed,
+            QFrame#CaptureToolbar QToolButton#CaptureFillButton:checked {{
+                color: {COLOR_PRIMARY};
+                background: {COLOR_PRIMARY_SOFT};
+                border-color: {COLOR_PRIMARY_BORDER};
+            }}
+            QFrame#CaptureToolbar QFrame#CaptureSeparator {{
+                background: {COLOR_BORDER};
+                border: none;
+            }}
             QFrame#CaptureToolbar QPushButton {{
                 color: {COLOR_TEXT};
                 background: {COLOR_SURFACE_SUBTLE};
                 border: 1px solid {COLOR_BORDER};
                 border-radius: 6px;
                 min-height: 26px;
-                padding: 0 8px;
+                padding: 0 6px;
+                font-size: 12px;
             }}
             QFrame#CaptureToolbar QPushButton:hover {{
                 background: {COLOR_SURFACE_HOVER};
@@ -621,8 +648,9 @@ class CaptureToolbar(QFrame):
                 border: 1px solid {COLOR_BORDER};
                 border-radius: 6px;
                 min-height: 26px;
-                min-width: 58px;
-                padding: 0 6px;
+                min-width: 46px;
+                padding: 0 4px;
+                font-size: 12px;
             }}
             QFrame#CaptureToolbar QComboBox:hover {{
                 border-color: {COLOR_PRIMARY_BORDER};
@@ -638,6 +666,7 @@ class CaptureToolbar(QFrame):
             QFrame#CaptureToolbar QLabel {{
                 color: {COLOR_TEXT_SECONDARY};
                 background: transparent;
+                font-size: 12px;
             }}
             """
         )
@@ -645,9 +674,12 @@ class CaptureToolbar(QFrame):
         self._tool_group.setExclusive(True)
         self._tool_buttons: dict[AnnotationTool, QToolButton] = {}
         self._current_tool = DEFAULT_ANNOTATION_TOOL
+        self._default_color = QColor(color)
+        self._default_filled = False
+        self._default_line_style = "solid"
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 5, 6, 5)
+        root.setContentsMargins(5, 4, 5, 4)
         root.setSpacing(4)
         tool_row = QHBoxLayout()
         tool_row.setSpacing(2)
@@ -699,9 +731,9 @@ class CaptureToolbar(QFrame):
         root.addLayout(tool_row)
 
         property_row = QHBoxLayout()
-        property_row.setSpacing(5)
+        property_row.setSpacing(4)
         self.color_button = QPushButton(self)
-        self.color_button.setFixedSize(34, 28)
+        self.color_button.setFixedSize(30, 28)
         self.color_button.setToolTip("标注颜色")
         self._set_color_button(color)
         self.color_button.clicked.connect(self._choose_color)
@@ -710,7 +742,7 @@ class CaptureToolbar(QFrame):
         self.text_background_label = QLabel("背景", self)
         property_row.addWidget(self.text_background_label)
         self.text_background_button = QPushButton(self)
-        self.text_background_button.setFixedSize(34, 28)
+        self.text_background_button.setFixedSize(30, 28)
         self.text_background_button.setToolTip("文字背景颜色")
         self._text_background_color = QColor(color)
         self._default_text_background_color = QColor(color)
@@ -722,7 +754,7 @@ class CaptureToolbar(QFrame):
         self.text_color_label = QLabel("文字", self)
         property_row.addWidget(self.text_color_label)
         self.text_color_button = QPushButton(self)
-        self.text_color_button.setFixedSize(34, 28)
+        self.text_color_button.setFixedSize(30, 28)
         self.text_color_button.setToolTip("文字颜色")
         self._text_color = QColor("#FFFFFF")
         self._default_text_color = QColor("#FFFFFF")
@@ -739,6 +771,9 @@ class CaptureToolbar(QFrame):
             self.width_combo.addItem(f"{value}px", value)
         self.width_combo.setCurrentIndex(self.width_combo.findData(
             self._default_width))
+        self.width_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.width_combo.setMinimumContentsLength(2)
         self.width_combo.currentIndexChanged.connect(
             self._on_width_combo_changed
         )
@@ -748,27 +783,30 @@ class CaptureToolbar(QFrame):
         for value in range(10, 41, 2):
             self.font_combo.addItem(f"{value}号", value)
         self.font_combo.setCurrentIndex(self.font_combo.findData(24))
+        self.font_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.font_combo.setMinimumContentsLength(2)
         self.font_combo.currentIndexChanged.connect(
-            lambda _index: self.font_changed.emit(
-                int(self.font_combo.currentData()))
-        )
+            self._on_font_combo_changed)
         property_row.addWidget(self.font_combo)
 
         self.style_combo = QComboBox(self)
         self.style_combo.addItem("实线", "solid")
         self.style_combo.addItem("虚线", "dash")
         self.style_combo.addItem("点线", "dot")
+        self.style_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.style_combo.setMinimumContentsLength(2)
         self.style_combo.currentIndexChanged.connect(
-            lambda _index: self.line_style_changed.emit(
-                str(self.style_combo.currentData()))
-        )
+            self._on_style_combo_changed)
         property_row.addWidget(self.style_combo)
 
         self.fill_button = self._small_button("填充", "填充图形")
+        self.fill_button.setObjectName("CaptureFillButton")
         self.fill_button.setCheckable(True)
-        self.fill_button.toggled.connect(self.fill_changed.emit)
+        self.fill_button.toggled.connect(self._on_fill_toggled)
         property_row.addWidget(self.fill_button)
-        property_row.addSpacing(5)
+        property_row.addWidget(self._separator())
 
         self._image_action_buttons: dict[str, tuple[QPushButton, str]] = {}
         for action, label, tip in (
@@ -788,6 +826,7 @@ class CaptureToolbar(QFrame):
             )
             property_row.addWidget(button)
             self._image_action_buttons[action] = (button, tip)
+        property_row.addWidget(self._separator())
         self.close_button = QPushButton(self)
         self.close_button.setObjectName("CaptureCloseButton")
         self.close_button.setFixedSize(30, 28)
@@ -866,6 +905,23 @@ class CaptureToolbar(QFrame):
         self._default_width = width
         self.width_changed.emit(width)
 
+    def _on_font_combo_changed(self, _index: int) -> None:
+        value = self.font_combo.currentData()
+        if value is None:
+            return
+        size = int(value)
+        self._default_font_size = size
+        self.font_changed.emit(size)
+
+    def _on_style_combo_changed(self, _index: int) -> None:
+        style = str(self.style_combo.currentData() or "solid")
+        self._default_line_style = style
+        self.line_style_changed.emit(style)
+
+    def _on_fill_toggled(self, checked: bool) -> None:
+        self._default_filled = bool(checked)
+        self.fill_changed.emit(self._default_filled)
+
     def _ensure_width_choice(self, width: int) -> int:
         """Keep a configured 1-40px width visible in the toolbar combo."""
 
@@ -897,9 +953,17 @@ class CaptureToolbar(QFrame):
         button = QToolButton(self)
         button.setText(text)
         button.setToolTip(tooltip)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         if len(text) > 1:
-            button.setMinimumWidth(42)
+            button.setMinimumWidth(38)
         return button
+
+    def _separator(self) -> QFrame:
+        separator = QFrame(self)
+        separator.setObjectName("CaptureSeparator")
+        separator.setFrameShape(QFrame.Shape.NoFrame)
+        separator.setFixedSize(1, 18)
+        return separator
 
     def _icon_button(
         self,
@@ -923,12 +987,16 @@ class CaptureToolbar(QFrame):
                 Qt.ToolButtonStyle.ToolButtonIconOnly)
         return button
 
-    def _set_color_button(self, color: str) -> None:
+    def _paint_color_swatch(self, color: str) -> None:
         self._color = QColor(color)
         self.color_button.setStyleSheet(
             f"QPushButton {{ background: {self._color.name()}; "
             f"border: 2px solid {COLOR_BORDER}; border-radius: 5px; }}"
         )
+
+    def _set_color_button(self, color: str) -> None:
+        self._default_color = QColor(color)
+        self._paint_color_swatch(color)
 
     def _set_text_background_button(self, color: str) -> None:
         if not color:
@@ -1018,6 +1086,7 @@ class CaptureToolbar(QFrame):
                 self._default_text_color.name())
             self._set_text_background_button(
                 self._default_text_background_color.name())
+            self._paint_color_swatch(self._default_color.name())
             with (
                 QSignalBlocker(self.width_combo),
                 QSignalBlocker(self.font_combo),
@@ -1030,6 +1099,11 @@ class CaptureToolbar(QFrame):
                     self._default_font_size)
                 if font_index >= 0:
                     self.font_combo.setCurrentIndex(font_index)
+                style_index = self.style_combo.findData(
+                    self._default_line_style)
+                if style_index >= 0:
+                    self.style_combo.setCurrentIndex(style_index)
+                self.fill_button.setChecked(self._default_filled)
             self._update_property_visibility(self._current_tool)
             return
         if annotation.tool is AnnotationTool.TEXT:
@@ -1037,7 +1111,7 @@ class CaptureToolbar(QFrame):
             self._set_text_background_button(
                 annotation.background_color)
         else:
-            self._set_color_button(annotation.color)
+            self._paint_color_swatch(annotation.color)
         with (
             QSignalBlocker(self.width_combo),
             QSignalBlocker(self.font_combo),
@@ -1198,6 +1272,12 @@ class CaptureOverlay(QWidget):
             self._uia_timer = QTimer(self)
             self._uia_timer.setSingleShot(True)
             self._uia_timer.timeout.connect(self._dispatch_uia_lookup)
+        self._hover_lookup_timer = QTimer(self)
+        self._hover_lookup_timer.setSingleShot(True)
+        self._hover_lookup_timer.timeout.connect(self._deferred_hover_lookup)
+        self._hover_last_lookup_at = 0.0
+        self._hover_last_point: QPoint | None = None
+        self._hover_pending_point: QPoint | None = None
         self._editor_shortcut_text = _editor_shortcut_sequences(
             editor_shortcuts,
         )
@@ -1240,6 +1320,7 @@ class CaptureOverlay(QWidget):
         self.setGeometry(frame.geometry)
         self._selection = QRect()
         self._selection_rotation = 0.0
+        self._discarded_selection_state = None
         self._hover_target: SnapTarget | None = None
         self._operation = ""
         self._sampling_color = False
@@ -1345,6 +1426,11 @@ class CaptureOverlay(QWidget):
         local_cursor = self.mapFromGlobal(QCursor.pos())
         if self.rect().contains(local_cursor):
             self._cursor_point = local_cursor
+        self._hover_last_lookup_at = 0.0
+        self._hover_last_point = None
+        if not self._selection.isValid():
+            self._refresh_hover()
+            self.update()
 
     def _point(self, event: QMouseEvent) -> QPoint:
         point = event.position().toPoint()
@@ -1356,23 +1442,64 @@ class CaptureOverlay(QWidget):
     def _refresh_hover(self) -> None:
         self._cancel_uia_lookup()
         if self._sampling_color:
+            self._hover_lookup_timer.stop()
+            self._hover_pending_point = None
             self._base_hover_target = None
             self._hover_target = None
             self.setCursor(Qt.CursorShape.CrossCursor)
             return
         if self._selection.isValid():
+            self._hover_lookup_timer.stop()
+            self._hover_pending_point = None
             self._base_hover_target = None
             self._hover_target = None
             self._update_hover_cursor(self._cursor_point)
             return
         if self._snap_provider is None:
+            self._hover_lookup_timer.stop()
+            self._hover_pending_point = None
             self._base_hover_target = None
             self._hover_target = None
             self._update_hover_cursor(self._cursor_point)
             return
+        now = time.monotonic()
+        elapsed_ms = (
+            (now - self._hover_last_lookup_at) * 1000.0
+            if self._hover_last_lookup_at
+            else 1e9
+        )
+        if (
+            elapsed_ms < _HOVER_LOOKUP_INTERVAL_MS
+            and self._hover_last_point is not None
+        ):
+            self._hover_pending_point = QPoint(self._cursor_point)
+            if not self._hover_lookup_timer.isActive():
+                remaining = max(
+                    1, int(_HOVER_LOOKUP_INTERVAL_MS - elapsed_ms))
+                self._hover_lookup_timer.start(remaining)
+            if (
+                self._hover_last_point == self._cursor_point
+                and self._base_hover_target is not None
+            ):
+                self._schedule_uia_lookup(
+                    self.mapToGlobal(self._cursor_point),
+                    self._base_hover_target,
+                )
+            return
+        self._perform_hover_lookup()
+
+    def _perform_hover_lookup(self) -> None:
+        provider = self._snap_provider
+        if (
+            provider is None
+            or self._selection.isValid()
+            or self._sampling_color
+        ):
+            return
+        self._hover_pending_point = None
         global_point = self.mapToGlobal(self._cursor_point)
         try:
-            target = self._snap_provider.target_at(
+            target = provider.target_at(
                 global_point,
                 self._monitors,
                 detect_mode=self._detect_mode,
@@ -1388,6 +1515,15 @@ class CaptureOverlay(QWidget):
             )
         self._base_hover_target = target
         self._hover_target = target
+        self._hover_last_lookup_at = time.monotonic()
+        self._hover_last_point = QPoint(self._cursor_point)
+        self._schedule_uia_lookup(global_point, target)
+
+    def _schedule_uia_lookup(
+        self,
+        global_point: QPoint,
+        target: SnapTarget | None,
+    ) -> None:
         if (
             target is not None
             and target.window_id
@@ -1399,6 +1535,23 @@ class CaptureOverlay(QWidget):
             self._uia_pending_cursor = QPoint(self._cursor_point)
             if self._uia_debounce_ms >= 0:
                 self._uia_timer.start(self._uia_debounce_ms)
+
+    def _deferred_hover_lookup(self) -> None:
+        if (
+            self._completed
+            or self._selection.isValid()
+            or self._sampling_color
+            or self._snap_provider is None
+        ):
+            self._hover_pending_point = None
+            return
+        old_target = self._hover_target
+        self._perform_hover_lookup()
+        if old_target != self._hover_target:
+            self._update_regions(
+                self._hover_target_paint_rect(old_target),
+                self._hover_target_paint_rect(self._hover_target),
+            )
 
     def _cancel_uia_lookup(self) -> None:
         if self._uia_timer is not None:
@@ -1473,13 +1626,17 @@ class CaptureOverlay(QWidget):
         ):
             return
         title = str(result.name or base.title).strip()
+        previous = self._hover_target
         self._hover_target = SnapTarget(
             base.window_id,
             title,
             candidate,
             "control",
         )
-        self.update()
+        self._update_regions(
+            self._hover_target_paint_rect(previous),
+            self._hover_target_paint_rect(self._hover_target),
+        )
 
     def _shutdown_uia(self) -> None:
         if self._uia_stopped:
@@ -1753,10 +1910,97 @@ class CaptureOverlay(QWidget):
                 return None
         return candidate
 
+    def _magnifier_target_rect(
+        self,
+        point: QPoint | None = None,
+    ) -> QRect:
+        point = self._cursor_point if point is None else point
+        if not self.rect().contains(point):
+            return QRect()
+        size = _MAGNIFIER_SIZE
+        x = point.x() + 20
+        y = point.y() + 20
+        if x + size > self.width() - 8:
+            x = point.x() - size - 20
+        if y + size + 38 > self.height() - 8:
+            y = point.y() - size - 58
+        x = max(8, min(x, self.width() - size - 8))
+        y = max(8, min(y, self.height() - size - 46))
+        return QRect(x, y, size, size)
+
+    def _magnifier_paint_rect(
+        self,
+        point: QPoint | None = None,
+    ) -> QRect:
+        target = self._magnifier_target_rect(point)
+        if target.isNull():
+            return QRect()
+        return QRect(
+            target.x() - 8,
+            target.y() - 8,
+            target.width() + 16,
+            target.height() + 50,
+        ).intersected(self.rect())
+
+    def _selection_chrome_rect(
+        self,
+        rect: QRect | None = None,
+        rotation: float | None = None,
+    ) -> QRect:
+        selection = self._selection if rect is None else rect
+        if not selection.isValid():
+            return QRect()
+        angle = (
+            self._selection_rotation if rotation is None else float(rotation)
+        )
+        bounds = self._selection_polygon(
+            selection,
+            angle,
+        ).boundingRect()
+        return QRectF(
+            bounds.left() - 16.0,
+            bounds.top() - 42.0,
+            bounds.width() + 126.0,
+            bounds.height() + 80.0,
+        ).toAlignedRect().intersected(self.rect())
+
+    def _hover_target_paint_rect(
+        self,
+        target: SnapTarget | None,
+    ) -> QRect:
+        if target is None or not target.rect.isValid():
+            return QRect()
+        rect = target.rect.adjusted(-6, -6, 6, 6)
+        if target.title:
+            text = target.title[:60]
+            font = QFont("Microsoft YaHei UI", 9)
+            metrics = QFontMetrics(font)
+            label = QRect(
+                target.rect.left(),
+                max(4, target.rect.top() - 25),
+                metrics.horizontalAdvance(text) + 16,
+                22,
+            )
+            rect = rect.united(label.adjusted(-4, -4, 4, 4))
+        return rect.intersected(self.rect())
+
+    def _update_regions(self, *rects: QRect) -> None:
+        region = QRect()
+        for rect in rects:
+            if rect is None or rect.isNull():
+                continue
+            clipped = rect.intersected(self.rect())
+            if clipped.isEmpty():
+                continue
+            region = clipped if region.isNull() else region.united(clipped)
+        if not region.isNull():
+            self.update(region)
+
     def _position_toolbar(self) -> None:
         if not self._selection.isValid():
             self._toolbar.hide()
             return
+        old_geometry = QRect(self._toolbar.geometry())
         self._toolbar.adjustSize()
         size = self._toolbar.sizeHint()
         bounds = self._selection_bounds()
@@ -1770,7 +2014,13 @@ class CaptureOverlay(QWidget):
                 max(8, self.height() - size.height() - 8),
             )
         x = max(8, min(x, self.width() - size.width() - 8))
-        self._toolbar.setGeometry(x, y, size.width(), size.height())
+        new_geometry = QRect(x, y, size.width(), size.height())
+        if new_geometry != old_geometry:
+            if self._toolbar.isVisible():
+                self.update(old_geometry)
+            self._toolbar.setGeometry(new_geometry)
+            if self._toolbar.isVisible():
+                self.update(new_geometry)
         self._toolbar.raise_()
 
     def _handle_rects(self) -> list[QRect]:
@@ -2217,15 +2467,35 @@ class CaptureOverlay(QWidget):
         self.update()
 
     def _begin_selection(self, point: QPoint) -> None:
+        previous_state = None
+        if (
+            self._annotations
+            or self._undo_stack
+            or self._redo_stack
+            or self._selection.isValid()
+        ):
+            previous_state = (
+                self._annotations,
+                self._undo_stack,
+                self._redo_stack,
+                QRect(self._selection),
+                float(self._selection_rotation),
+                self._selected_annotation,
+                self._number_next,
+                self._active_annotation,
+            )
+        self._discarded_selection_state = previous_state
         self._sampling_color = False
         self._cancel_uia_lookup()
+        self._hover_lookup_timer.stop()
+        self._hover_pending_point = None
         self._base_hover_target = None
         self._hover_target = None
         self._operation = "selecting"
         self._start_point = QPointF(point)
-        self._annotations.clear()
-        self._undo_stack.clear()
-        self._redo_stack.clear()
+        self._annotations = []
+        self._undo_stack = []
+        self._redo_stack = []
         self._active_annotation = None
         self._selected_annotation = None
         self._editing_text_original = None
@@ -2243,10 +2513,37 @@ class CaptureOverlay(QWidget):
         self._annotation_drag_original = None
         self._annotation_rotate_original = None
         self._annotation_drag_checkpointed = False
+        self._number_next = 1
         self._selection = QRect(point, QSize(1, 1))
         self._toolbar.hide()
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.update()
+
+    def _restore_discarded_selection(self) -> bool:
+        state = self._discarded_selection_state
+        self._discarded_selection_state = None
+        if state is None:
+            return False
+        (
+            annotations,
+            undo_stack,
+            redo_stack,
+            selection,
+            rotation,
+            selected_annotation,
+            number_next,
+            active_annotation,
+        ) = state
+        self._annotations = annotations
+        self._undo_stack = undo_stack
+        self._redo_stack = redo_stack
+        self._selection_rotation = rotation
+        self._selected_annotation = selected_annotation
+        self._number_next = number_next
+        self._active_annotation = active_annotation
+        self._set_selection(selection)
+        self._sync_annotation_actions()
+        return True
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self._sampling_color:
@@ -2367,8 +2664,15 @@ class CaptureOverlay(QWidget):
             return
 
         pointf = QPointF(point)
-        if self._selection_contains(pointf):
-            annotation = self._annotation_outline_at(pointf)
+        if (
+            self._selection_contains(pointf)
+            or self._selection_border_at(pointf)
+        ):
+            annotation = (
+                self._annotation_outline_at(pointf)
+                if self._selection_contains(pointf)
+                else None
+            )
             if annotation is not None:
                 self._annotation_drag_checkpointed = False
                 self._selected_annotation = annotation
@@ -2427,7 +2731,10 @@ class CaptureOverlay(QWidget):
             return
 
         self._selected_annotation = None
-        self._begin_selection(point)
+        self._sync_annotation_actions()
+        self._operation = "pending_selection"
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.update()
         event.accept()
 
     def _begin_annotation(self, point: QPointF) -> None:
@@ -2639,6 +2946,11 @@ class CaptureOverlay(QWidget):
         return True
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        old_cursor = QPoint(self._cursor_point)
+        old_selection = QRect(self._selection)
+        old_rotation = float(self._selection_rotation)
+        old_hover = self._hover_target
+        old_operation = self._operation
         point = self._point(event)
         self._cursor_point = point
         delta = point - self._press_point
@@ -2648,6 +2960,16 @@ class CaptureOverlay(QWidget):
             abs(delta.x()) > 3 or abs(delta.y()) > 3
         ):
             self._begin_selection(self._press_point)
+        if self._operation == "pending_selection":
+            if abs(delta.x()) > 3 or abs(delta.y()) > 3:
+                self._begin_selection(self._press_point)
+            else:
+                self._update_regions(
+                    self._magnifier_paint_rect(old_cursor),
+                    self._magnifier_paint_rect(point),
+                )
+                event.accept()
+                return
         if self._operation == "selecting":
             self._selection = _rect_from_points(
                 self._start_point, QPointF(point)
@@ -2831,7 +3153,40 @@ class CaptureOverlay(QWidget):
                     annotation.end = selection_point
         else:
             self._refresh_hover()
-        self.update()
+        selection_operations = {
+            "pending_selection",
+            "selecting",
+            "rotating_selection",
+            "resizing_selection",
+            "moving_selection",
+        }
+        annotation_operations = {
+            "rotating_annotation",
+            "resizing_annotation",
+            "moving_annotation",
+            "moving_annotation_start",
+            "moving_annotation_end",
+            "drawing_annotation",
+        }
+        regions = [
+            self._magnifier_paint_rect(old_cursor),
+            self._magnifier_paint_rect(point),
+        ]
+        if (
+            self._operation in selection_operations
+            or old_operation in selection_operations
+        ):
+            regions.append(self._selection_chrome_rect(old_selection, old_rotation))
+            regions.append(self._selection_chrome_rect())
+        elif (
+            self._operation in annotation_operations
+            or old_operation in annotation_operations
+        ):
+            regions.append(self._selection_chrome_rect())
+        elif old_hover != self._hover_target:
+            regions.append(self._hover_target_paint_rect(old_hover))
+            regions.append(self._hover_target_paint_rect(self._hover_target))
+        self._update_regions(*regions)
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -2839,16 +3194,27 @@ class CaptureOverlay(QWidget):
             return
         point = self._point(event)
         self._cursor_point = point
-        if self._operation == "selecting":
+        was_pending_selection = self._operation == "pending_selection"
+        restored_invalid_selection = False
+        if self._operation == "pending_selection":
+            self._position_toolbar()
+            self._toolbar.show()
+        elif self._operation == "selecting":
             rect = _rect_from_points(
                 self._start_point, QPointF(point)
             ).intersected(self.rect())
             if rect.width() < 3 or rect.height() < 3:
-                if self._hover_target is not None:
-                    rect = self._hover_target.rect
-                else:
-                    rect = QRect()
-            self._set_selection(rect)
+                restored_invalid_selection = True
+                if not self._restore_discarded_selection():
+                    if self._hover_target is not None:
+                        rect = self._hover_target.rect
+                    else:
+                        rect = QRect()
+                    self._discarded_selection_state = None
+                    self._set_selection(rect)
+            else:
+                self._discarded_selection_state = None
+                self._set_selection(rect)
         elif self._operation == "hover_accept":
             self._position_toolbar()
             self._toolbar.show()
@@ -2876,6 +3242,7 @@ class CaptureOverlay(QWidget):
         elif self._operation == "moving_annotation_end":
             self._redo_stack.clear()
         self._operation = ""
+        self._discarded_selection_state = None
         self._annotation_resize_handle = None
         self._annotation_resize_original = None
         self._annotation_rotate_original = None
@@ -2888,6 +3255,8 @@ class CaptureOverlay(QWidget):
         if (
             self._quick_intent is not None
             and self._selection.isValid()
+            and not was_pending_selection
+            and not restored_invalid_selection
         ):
             QTimer.singleShot(
                 0, lambda: self._complete(self._quick_intent))
@@ -3179,7 +3548,10 @@ class CaptureOverlay(QWidget):
             or not self._selection_contains(QPointF(point))
         ):
             return False
-        color = self._image.pixelColor(point).name().upper()
+        sampled = self._frame.color_at_local(point)
+        if sampled is None:
+            sampled = self._image.pixelColor(point)
+        color = sampled.name().upper()
         annotation = self._selected_annotation
         text_target = (
             annotation is not None
@@ -3534,9 +3906,11 @@ class CaptureOverlay(QWidget):
         super().keyPressEvent(event)
 
     def paintEvent(self, event) -> None:
+        del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.drawImage(self.rect(), self._image)
+        if not self._frame.paint_desktop(painter):
+            painter.drawImage(self.rect(), self._image)
 
         if self._selection.isValid():
             selection_polygon = self._selection_polygon()
@@ -3734,40 +4108,43 @@ class CaptureOverlay(QWidget):
             return
         size = _MAGNIFIER_SIZE
         sample = _magnifier_sample_count(self._magnifier_zoom, size)
-        x = point.x() + 20
-        y = point.y() + 20
-        if x + size > self.width() - 8:
-            x = point.x() - size - 20
-        if y + size + 38 > self.height() - 8:
-            y = point.y() - size - 58
-        x = max(8, min(x, self.width() - size - 8))
-        y = max(8, min(y, self.height() - size - 46))
-        source = QRect(
-            point.x() - sample // 2,
-            point.y() - sample // 2,
+        source_image, source, ratio = self._frame.magnifier_source(
+            point,
             sample,
-            sample,
-        ).intersected(self._image.rect())
-        target = QRect(x, y, size, size)
+        )
+        target = self._magnifier_target_rect(point)
+        if target.isNull():
+            return
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         painter.setPen(QPen(QColor(COLOR_SURFACE), 2))
         painter.setBrush(QColor(COLOR_SURFACE_SUBTLE))
         painter.drawRoundedRect(target.adjusted(-2, -2, 2, 2), 6, 6)
-        if source.isValid():
-            painter.drawImage(target, self._image, source)
-        center = target.center()
+        if (
+            source_image is not None
+            and not source_image.isNull()
+            and source.isValid()
+        ):
+            painter.save()
+            painter.setClipRect(target)
+            painter.drawImage(target, source_image, source)
+            painter.restore()
+        center = QRectF(target).center()
+        cell = size / max(1, source.width())
+        highlight = max(1.0, cell * ratio)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(COLOR_PRIMARY), 1))
-        cell = size / sample
         painter.drawRect(
             QRectF(
-                center.x() - cell / 2,
-                center.y() - cell / 2,
-                cell,
-                cell,
+                center.x() - highlight / 2.0,
+                center.y() - highlight / 2.0,
+                highlight,
+                highlight,
             )
         )
-        color = QColor(self._image.pixel(point))
-        info = QRect(x, y + size + 5, size, 30)
+        color = self._frame.color_at_local(point)
+        if color is None:
+            color = self._image.pixelColor(point)
+        info = QRect(target.x(), target.y() + size + 5, size, 30)
         background = QColor(COLOR_SURFACE)
         background.setAlpha(245)
         painter.setPen(QPen(QColor(COLOR_BORDER), 1))

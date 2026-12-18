@@ -192,7 +192,7 @@ def save():
         return True
     tmp = SETTINGS_FILE + ".tmp"
     try:
-        os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+        os.makedirs(os.path.dirname(SETTINGS_FILE) or ".", exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(_prune(_settings, DEFAULTS), f, ensure_ascii=False, indent=2)
         os.replace(tmp, SETTINGS_FILE)

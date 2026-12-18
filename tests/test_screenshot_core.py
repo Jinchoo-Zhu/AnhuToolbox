@@ -939,5 +939,60 @@ class PinAndPersistenceTests(unittest.TestCase):
             self.assertEqual(settings.get("screenshot.record_fps"), 30)
 
 
+class HighDpiNativeSamplingTests(unittest.TestCase):
+    def test_native_color_and_magnifier_use_native_pixels_when_scaled(self):
+        screen = _FakeCaptureScreen(
+            "scaled-150",
+            QRect(0, 0, 100, 80),
+            QSize(150, 120),
+            1.5,
+            QColor("#0000FF"),
+        )
+        frame = capture_virtual_desktop([screen])
+        native = frame.native_monitors[0].image
+        native.setPixelColor(16, 16, QColor("#FF00FF"))
+        point = QPoint(11, 11)
+        self.assertEqual(
+            frame.color_at_local(point).name(),
+            "#ff00ff",
+        )
+        source_image, source, ratio = frame.magnifier_source(point, 11)
+        self.assertEqual(source_image.size(), native.size())
+        self.assertEqual(source_image.pixelColor(16, 16).name(), "#ff00ff")
+        self.assertEqual(source.width() % 2, 1)
+        self.assertEqual(
+            source_image.pixelColor(
+                source.center()).name(),
+            "#ff00ff",
+        )
+
+        from anhutoolbox.screenshot.picker import ColorPickerOverlay
+
+        picker = ColorPickerOverlay(frame)
+        self.assertEqual(picker.color_at(point).name(), "#ff00ff")
+
+    def test_paint_desktop_prefers_native_monitor_images(self):
+        screen = _FakeCaptureScreen(
+            "scaled-150",
+            QRect(0, 0, 100, 80),
+            QSize(150, 120),
+            1.5,
+            QColor("#2563EB"),
+        )
+        frame = capture_virtual_desktop([screen])
+        target = QImage(
+            100, 80, QImage.Format.Format_ARGB32_Premultiplied)
+        target.fill(QColor("#000000"))
+        from PySide6.QtGui import QPainter
+
+        painter = QPainter(target)
+        self.assertTrue(frame.paint_desktop(painter))
+        painter.end()
+        self.assertNotEqual(
+            target.pixelColor(50, 40).name(),
+            "#000000",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

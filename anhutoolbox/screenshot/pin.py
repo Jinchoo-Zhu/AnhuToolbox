@@ -186,9 +186,8 @@ class ImagePinWindow(PinWindow):
         if image.isNull():
             return False
         updated = QImage(image)
-        image_ratio = float(updated.devicePixelRatio())
-        if image_ratio > 1.0:
-            self._pixel_ratio = image_ratio
+        self._pixel_ratio = max(
+            1.0, float(updated.devicePixelRatio()))
         old_position = QPoint(self.pos())
         self._image = updated
         self._scale = max(0.08, min(8.0, self._scale))
@@ -317,7 +316,8 @@ class ImagePinWindow(PinWindow):
         zoom_menu = menu.addMenu("缩放")
         zoom_menu.addAction(
             "100%",
-            lambda: self.set_zoom(1.0, QCursor_position()))
+            lambda: self.set_zoom(
+                1.0 / self._pixel_ratio, QCursor_position()))
         zoom_menu.addAction(
             "适应窗口",
             self._fit_to_current_screen)

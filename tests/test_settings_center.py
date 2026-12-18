@@ -423,6 +423,47 @@ class SettingsCenterTests(unittest.TestCase):
         self.assertEqual(pet_config.load_config()["size"], 147)
         self.assertIsNone(self.window._pet_controller._pet_app)
 
+    def test_pet_toggle_save_failure_is_reported(self):
+        self.assertTrue(self.window.open_settings_center("startup"))
+        center = self.window._settings_center_dialog
+        with patch.object(
+            self.window._pet_controller,
+            "set_pet_enabled",
+            return_value=False,
+        ):
+            center._general_pet_check.setChecked(True)
+            APP.processEvents()
+        self.assertFalse(center._center_error.isHidden())
+        self.assertIn("写入配置文件失败", center._center_error.text())
+
+    def test_plugin_launch_closes_modal_center_before_opening(self):
+        self.assertTrue(self.window.open_settings_center("pet_plugins"))
+        center = self.window._settings_center_dialog
+        controller = self.window._pet_controller
+        launched = []
+        fake_pet = SimpleNamespace(_launch_plugin=launched.append)
+        controller._pet_app = fake_pet
+        try:
+            controller._launch_plugin_from_panel("farm_game")
+            APP.processEvents()
+        finally:
+            controller._pet_app = None
+        self.assertFalse(center.isVisible())
+        self.assertEqual(launched, ["farm_game"])
+
+    def test_settings_save_with_bare_filename_creates_file(self):
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as temp:
+            os.chdir(temp)
+            try:
+                settings.init("settings.json")
+                settings.set("window.close_behavior", "exit")
+                self.assertTrue(settings.save())
+                self.assertTrue(Path("settings.json").is_file())
+            finally:
+                os.chdir(original_cwd)
+        settings.init(str(self.settings_path))
+
 
 if __name__ == "__main__":
     unittest.main()

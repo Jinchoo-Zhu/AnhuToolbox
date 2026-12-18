@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -704,10 +705,27 @@ class ScreenshotPage(QWidget):
                 event.accept()
                 return True
             if watched is not control:
-                control.wheelEvent(event)
+                self._wheel_step_control(control, event)
                 event.accept()
                 return True
         return super().eventFilter(watched, event)
+
+    @staticmethod
+    def _wheel_step_control(control, event) -> None:
+        delta = event.angleDelta().y()
+        if not delta:
+            return
+        up = delta > 0
+        if isinstance(control, QSpinBox):
+            control.stepBy(1 if up else -1)
+        elif isinstance(control, QSlider):
+            step = control.singleStep() or 1
+            control.setValue(control.value() + (step if up else -step))
+        elif isinstance(control, QComboBox):
+            index = control.currentIndex()
+            index += -1 if up else 1
+            if 0 <= index < control.count():
+                control.setCurrentIndex(index)
 
     def _register_field(
         self,
@@ -1028,7 +1046,8 @@ class ScreenshotPage(QWidget):
                     except HotkeyParseError as exc:
                         self._show_status(
                             f"快捷键“{sequence}”无效：{exc}", True)
-                        field.setFocus()
+                        if not automatic:
+                            field.setFocus()
                         return False
                 bindings.append((spec.action, sequence))
             conflicts = shortcut_conflicts(bindings, editor=editor)
@@ -1045,7 +1064,7 @@ class ScreenshotPage(QWidget):
                         if spec.action == action
                     )
                 )
-                if isinstance(focus_field, QLineEdit):
+                if not automatic and isinstance(focus_field, QLineEdit):
                     focus_field.setFocus()
                 return False
         color = self._color_value()

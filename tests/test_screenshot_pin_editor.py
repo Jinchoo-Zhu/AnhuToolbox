@@ -818,5 +818,113 @@ class ImagePinEditingTests(unittest.TestCase):
         self.assertAlmostEqual(pin.zoom, old_zoom)
 
 
+class AdditionalPinEditorRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _close_pin(pin: ImagePinWindow) -> None:
+        pin.close()
+        pin.deleteLater()
+        APP.processEvents()
+
+    def _new_dialog(self, image: QImage) -> ImageAnnotationEditor:
+        dialog = ImageAnnotationEditor(image)
+        dialog.resize(900, 680)
+        dialog.show()
+        APP.processEvents()
+        self.addCleanup(self._close_dialog, dialog)
+        return dialog
+
+    @staticmethod
+    def _close_dialog(dialog: ImageAnnotationEditor) -> None:
+        dialog.close()
+        dialog.deleteLater()
+        APP.processEvents()
+
+    def test_rotated_resize_keeps_fixed_corner_and_tracks_cursor(self) -> None:
+        dialog = self._new_dialog(_solid_image(200, 150))
+        annotation = Annotation(
+            tool=AnnotationTool.RECTANGLE,
+            points=[QPointF(30, 30), QPointF(70, 50)],
+            rotation=90.0,
+        )
+        dialog.add_annotation(annotation, select=True)
+        canvas = dialog.canvas
+        center = annotation.rotation_bounds().center()
+        fixed_world_before = _rotate_point_about(
+            annotation.rotation_bounds().topLeft(), center, 90.0)
+        handle = canvas._selection_handle_points(annotation)[2]
+        target_world = _rotate_point_about(
+            QPointF(80, 55), center, 90.0)
+        canvas._begin_transform(
+            "resize:2",
+            canvas.image_to_widget(handle),
+        )
+        canvas._drag_resize(canvas.image_to_widget(target_world))
+        canvas._clear_drag()
+
+        resized = canvas.annotations[0]
+        bounds = resized.rotation_bounds()
+        new_center = bounds.center()
+        fixed_world_after = _rotate_point_about(
+            bounds.topLeft(), new_center, resized.rotation)
+        dragged_world_after = _rotate_point_about(
+            bounds.bottomRight(), new_center, resized.rotation)
+        self.assertAlmostEqual(
+            fixed_world_after.x(), fixed_world_before.x(), delta=0.05)
+        self.assertAlmostEqual(
+            fixed_world_after.y(), fixed_world_before.y(), delta=0.05)
+        self.assertAlmostEqual(
+            dragged_world_after.x(), target_world.x(), delta=0.05)
+        self.assertAlmostEqual(
+            dragged_world_after.y(), target_world.y(), delta=0.05)
+        self.assertAlmostEqual(bounds.width(), 50.0, delta=0.1)
+        self.assertAlmostEqual(bounds.height(), 25.0, delta=0.1)
+
+    def test_toolbar_mouse_click_updates_property_visibility(self) -> None:
+        dialog = self._new_dialog(_solid_image(200, 150))
+        toolbar = dialog.toolbar
+        canvas = dialog.canvas
+        toolbar._tool_buttons[AnnotationTool.PEN].click()
+        APP.processEvents()
+        self.assertIs(canvas.current_tool, AnnotationTool.PEN)
+        self.assertIs(toolbar._current_tool, AnnotationTool.PEN)
+        self.assertTrue(toolbar.fill_button.isHidden())
+        self.assertTrue(toolbar.style_combo.isHidden())
+        self.assertFalse(toolbar.width_combo.isHidden())
+
+        toolbar._tool_buttons[AnnotationTool.TEXT].click()
+        APP.processEvents()
+        self.assertIs(canvas.current_tool, AnnotationTool.TEXT)
+        self.assertIs(toolbar._current_tool, AnnotationTool.TEXT)
+        self.assertFalse(toolbar.text_color_button.isHidden())
+        self.assertFalse(toolbar.font_combo.isHidden())
+        self.assertTrue(toolbar.width_combo.isHidden())
+        self.assertTrue(toolbar.fill_button.isHidden())
+
+    def test_pin_100_percent_respects_pixel_ratio_and_update_lowers_ratio(
+        self,
+    ) -> None:
+        original = _solid_image(300, 200, "#FFFFFF", pixel_ratio=2.0)
+        pin = ImagePinWindow(original)
+        self.addCleanup(self._close_pin, pin)
+        natural_size = pin.size()
+        pin.set_zoom(1.0)
+        self.assertGreater(pin.width(), natural_size.width())
+        menu = pin._build_context_menu()
+        self.addCleanup(menu.deleteLater)
+        zoom_menu = next(
+            item.menu() for item in menu.actions() if item.text() == "缩放"
+        )
+        action = next(
+            item for item in zoom_menu.actions() if item.text() == "100%"
+        )
+        action.trigger()
+        self.assertAlmostEqual(pin.zoom, 0.5)
+        self.assertEqual(pin.size(), natural_size)
+
+        replacement = _solid_image(300, 200, "#FFFFFF", pixel_ratio=1.0)
+        self.assertTrue(pin.update_image(replacement))
+        self.assertAlmostEqual(pin.pixel_ratio, 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

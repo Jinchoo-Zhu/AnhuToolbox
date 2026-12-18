@@ -1043,7 +1043,17 @@ def paint_annotations(
     clip_path: QPainterPath | None = None,
 ) -> None:
     selection_f = QRectF(selection)
+    visible_clip = None
+    if painter.hasClipping():
+        # Keep a generous margin for shadows, arrowheads and wide strokes.
+        visible_clip = painter.clipBoundingRect().adjusted(
+            -120.0, -120.0, 120.0, 120.0)
     for annotation in annotations:
+        if (
+            visible_clip is not None
+            and not annotation.bounds().intersects(visible_clip)
+        ):
+            continue
         annotation.paint(
             painter,
             source_image,

@@ -166,5 +166,49 @@ class LongCaptureLifecycleTests(unittest.TestCase):
             APP.processEvents()
 
 
+class LongCaptureProgressTests(unittest.TestCase):
+    def test_progress_emits_latest_frame_instead_of_stitched_canvas(self) -> None:
+        frames = [
+            _rows(*range(10, 50)),
+            _rows(*range(50, 90)),
+        ]
+        index = 0
+
+        def provide(_region: QRect) -> QImage:
+            nonlocal index
+            frame = frames[min(index, len(frames) - 1)]
+            index += 1
+            return frame
+
+        controller = LongCaptureController(
+            QRect(0, 0, 50, 40),
+            frame_provider=provide,
+            scroll_sender=lambda _notches: None,
+            cursor_getter=lambda: QPoint(5, 6),
+            cursor_mover=lambda _point: None,
+            focuser=lambda _point: None,
+            interval_ms=150,
+            max_frames=5,
+        )
+        progress: list[tuple[QImage, int]] = []
+        controller.progress.connect(
+            lambda image, rows: progress.append((QImage(image), rows)))
+        self.addCleanup(controller.deleteLater)
+        self.addCleanup(APP.processEvents)
+        try:
+            controller.start()
+            controller._timer.stop()
+            controller._capture_frame()
+            controller._timer.stop()
+            self.assertEqual(len(progress), 2)
+            self.assertGreater(controller._stitcher.row_count, 40)
+            self.assertEqual(progress[0][0].height(), 40)
+            self.assertEqual(progress[1][0].height(), 40)
+            self.assertEqual(progress[1][1], controller._stitcher.row_count)
+        finally:
+            controller.stop()
+            APP.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main()

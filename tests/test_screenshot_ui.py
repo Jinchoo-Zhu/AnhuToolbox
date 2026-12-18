@@ -549,6 +549,29 @@ class ScreenshotPageTests(unittest.TestCase):
         self.assertIn("无效", page._settings_status_label.text())
         self.assertFalse(page._settings_status_label.isHidden())
 
+    def test_automatic_save_error_does_not_steal_focus(self) -> None:
+        page = ScreenshotPage(
+            self.temp.name,
+            controller=self.controller,
+        )
+        self.addCleanup(page.close)
+        page.resize(1000, 760)
+        page.show()
+        page.activateWindow()
+        self.app.processEvents()
+        page.open_settings_dialog()
+        self.app.processEvents()
+        page._settings_dialog.setFocus(Qt.FocusReason.OtherFocusReason)
+        page._fields["hotkey_capture"].setText("Ctrl+NotAKey")
+        spin = page._fields["default_width"]
+        spin.setFocus(Qt.FocusReason.TabFocusReason)
+        self.app.processEvents()
+        self.assertTrue(spin.hasFocus())
+        self.assertFalse(page.save_settings(automatic=True))
+        self.app.processEvents()
+        self.assertTrue(spin.hasFocus())
+        self.assertIn("无效", page._settings_status_label.text())
+
     def test_auto_save_keeps_hotkey_registration_errors_visible(self) -> None:
         errors = {"capture": "该快捷键已被其他程序占用"}
 

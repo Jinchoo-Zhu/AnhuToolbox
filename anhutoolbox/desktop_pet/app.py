@@ -473,18 +473,40 @@ class PetApp(QObject):
         self.clipboard.dataChanged.connect(self._on_clipboard)
 
     # ---------------- 显示/隐藏 ----------------
+    def _pet_modes_shown(self):
+        classic = (
+            bool(self.cfg.get("classic_enabled", True))
+            and self.pet.isVisible()
+        )
+        bongo = (
+            bool(self.cfg.get("bongo_enabled", False))
+            and self.bongo.isVisible()
+        )
+        return classic or bongo
+
     def toggle_pet(self):
-        self.set_pet_visible(not self.pet.isVisible())
+        if not bool(self.cfg.get("classic_enabled", True)) and not bool(
+                self.cfg.get("bongo_enabled", False)):
+            return
+        self.set_pet_visible(not self._pet_modes_shown())
 
     def set_pet_visible(self, vis):
-        self.pet.setVisible(vis)
-        for p in self.extra_pets:
-            p.setVisible(vis)
-        if vis:
-            self.pet.raise_()
+        vis = bool(vis)
+        classic_on = bool(self.cfg.get("classic_enabled", True))
+        bongo_on = bool(self.cfg.get("bongo_enabled", False))
+        if classic_on:
+            self.pet.setVisible(vis)
             for p in self.extra_pets:
-                p.raise_()
-        self.act_visibility.setText("隐藏" if vis else "显示")
+                p.setVisible(vis)
+            if vis:
+                self.pet.raise_()
+                for p in self.extra_pets:
+                    p.raise_()
+        if bongo_on:
+            self.bongo.set_enabled(vis)
+        shown = (classic_on or bongo_on) and vis
+        if hasattr(self, "act_visibility") and self.act_visibility is not None:
+            self.act_visibility.setText("隐藏" if shown else "显示")
 
     def _greet(self):
         if self._shutting_down:
@@ -684,6 +706,9 @@ class PetApp(QObject):
             self.fx.set_enabled(False)
             self.cursor_light.set_enabled(False)
             self.prank.set_enabled(False)
+        if hasattr(self, "act_visibility") and self.act_visibility is not None:
+            self.act_visibility.setText(
+                "隐藏" if self._pet_modes_shown() else "显示")
 
     def _set_classic_visible(self, on):
         """主狗 + 陪玩狗统一显隐。"""

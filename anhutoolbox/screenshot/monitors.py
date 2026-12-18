@@ -9,7 +9,14 @@ from dataclasses import dataclass
 from typing import Callable, Iterable
 
 from PySide6.QtCore import QPoint, QRect, QRectF, QSize
-from PySide6.QtGui import QGuiApplication, QImage, QPainter, QPixmap, QScreen
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QImage,
+    QPainter,
+    QPixmap,
+    QScreen,
+)
 
 from .models import MonitorSpec
 
@@ -133,6 +140,115 @@ class DesktopFrame:
             )
         painter.end()
         return output, target_scale_x, target_scale_y
+
+    def native_pixel_at(
+        self,
+        local_point: QPoint,
+    ) -> tuple[QImage, QPoint, float, float] | None:
+        """Map an overlay-local point to a native monitor pixel."""
+
+        global_point = local_point + self.geometry.topLeft()
+        for native in self.native_monitors:
+            if native.image.isNull():
+                continue
+            logical = native.monitor.logical_geometry
+            if logical.width() <= 0 or logical.height() <= 0:
+                continue
+            if not logical.contains(global_point):
+                continue
+            scale_x = native.image.width() / logical.width()
+            scale_y = native.image.height() / logical.height()
+            x = int((global_point.x() - logical.x()) * scale_x)
+            y = int((global_point.y() - logical.y()) * scale_y)
+            x = max(0, min(native.image.width() - 1, x))
+            y = max(0, min(native.image.height() - 1, y))
+            return native.image, QPoint(x, y), scale_x, scale_y
+        return None
+
+    def color_at_local(self, local_point: QPoint) -> QColor | None:
+        """Return the native pixel color at a logical local point."""
+
+        if not self.image.rect().contains(local_point):
+            return None
+        native = self.native_pixel_at(local_point)
+        if native is not None:
+            image, point, _scale_x, _scale_y = native
+            return QColor(image.pixelColor(point))
+        return QColor(self.image.pixelColor(local_point))
+
+    def magnifier_source(
+        self,
+        local_point: QPoint,
+        logical_sample: int,
+    ) -> tuple[QImage, QRect, float]:
+        """Return the best source image and sample rect for a magnifier.
+
+        The returned rect may extend outside the source image; QPainter clips
+        it naturally while preserving the zoom around the cursor pixel.
+        """
+
+        sample = max(5, int(logical_sample))
+        native = self.native_pixel_at(local_point)
+        if native is not None:
+            image, point, scale_x, scale_y = native
+            ratio = max(1.0, (scale_x + scale_y) / 2.0)
+            native_sample = max(
+                5, min(101, int(round(sample * ratio))))
+            if native_sample % 2 == 0:
+                native_sample += 1
+            source = QRect(
+                point.x() - native_sample // 2,
+                point.y() - native_sample // 2,
+                native_sample,
+                native_sample,
+            )
+            return image, source, ratio
+        source = QRect(
+            local_point.x() - sample // 2,
+            local_point.y() - sample // 2,
+            sample,
+            sample,
+        )
+        return self.image, source, 1.0
+
+    def paint_desktop(
+        self,
+        painter: QPainter,
+        *,
+        smooth: bool = False,
+    ) -> bool:
+        """Paint the logical desktop from native monitor grabs when possible."""
+
+        if not self.native_monitors:
+            return False
+        previous = painter.testRenderHint(
+            QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setRenderHint(
+            QPainter.RenderHint.SmoothPixmapTransform,
+            bool(smooth),
+        )
+        drew = False
+        try:
+            for native in self.native_monitors:
+                if native.image.isNull():
+                    continue
+                logical = native.monitor.logical_geometry.translated(
+                    -self.geometry.topLeft()
+                )
+                if logical.width() <= 0 or logical.height() <= 0:
+                    continue
+                painter.drawImage(
+                    QRectF(logical),
+                    native.image,
+                    QRectF(native.image.rect()),
+                )
+                drew = True
+        finally:
+            painter.setRenderHint(
+                QPainter.RenderHint.SmoothPixmapTransform,
+                bool(previous),
+            )
+        return drew
 
 
 class _RECT(ctypes.Structure):

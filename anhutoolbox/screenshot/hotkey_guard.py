@@ -33,7 +33,7 @@ def normalize_blocked_apps(value: str | Iterable[str] | None) -> tuple[str, ...]
         text = str(part).strip().strip("\"'")
         if not text:
             continue
-        name = os.path.basename(text).casefold()
+        name = text.replace("\\", "/").rsplit("/", 1)[-1].casefold()
         if name and name not in seen:
             seen.add(name)
             result.append(name)
@@ -118,5 +118,6 @@ def should_yield_hotkey(
         return False
     if yield_fullscreen and foreground.fullscreen:
         return True
-    executable = os.path.basename(foreground.executable).casefold()
+    executable = str(foreground.executable or "").replace(
+        "\\", "/").rsplit("/", 1)[-1].casefold()
     return bool(executable and executable in blocked)

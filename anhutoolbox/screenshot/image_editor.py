@@ -7,6 +7,7 @@ from collections.abc import Mapping
 
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import (
+    QBrush,
     QColor,
     QImage,
     QKeyEvent,
@@ -14,6 +15,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QDialog,
@@ -200,6 +202,7 @@ class ImageAnnotationCanvas(QWidget):
         self._text_editor: CaptureTextEdit | None = None
         self._active_text: Annotation | None = None
         self._editing_text_index: int | None = None
+        self._checker_brush: QPixmap | None = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.CrossCursor)
@@ -490,22 +493,22 @@ class ImageAnnotationCanvas(QWidget):
         painter.end()
 
     def _paint_checkerboard(self, painter: QPainter, rect: QRectF) -> None:
+        if self._checker_brush is None:
+            tile = 12
+            pixmap = QPixmap(tile * 2, tile * 2)
+            pixmap.fill(QColor("#CBD5E1"))
+            tile_painter = QPainter(pixmap)
+            tile_painter.fillRect(tile, 0, tile, tile, QColor("#E2E8F0"))
+            tile_painter.fillRect(0, tile, tile, tile, QColor("#E2E8F0"))
+            tile_painter.end()
+            self._checker_brush = pixmap
         painter.save()
         painter.setClipRect(rect)
-        tile = 12
-        top = int(rect.top())
-        bottom = int(rect.bottom()) + 1
-        left = int(rect.left())
-        right = int(rect.right()) + 1
-        painter.fillRect(rect, QColor("#CBD5E1"))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#E2E8F0"))
-        row = 0
-        for y in range(top, bottom, tile):
-            start_x = left + (tile if row % 2 else 0)
-            for x in range(start_x, right, tile * 2):
-                painter.drawRect(x, y, tile, tile)
-            row += 1
+        painter.translate(rect.topLeft())
+        painter.fillRect(
+            QRectF(0.0, 0.0, rect.width(), rect.height()),
+            QBrush(self._checker_brush),
+        )
         painter.restore()
 
     def _paint_selection(
@@ -1129,53 +1132,52 @@ class ImageAnnotationCanvas(QWidget):
         if annotation is None or self._drag_handle < 0:
             return
         point = self._clamped_image_point(widget_point)
-        # 标注是绕其局部中心旋转的：先把光标换算回标注的局部坐标，
-        # 再在同一局部坐标系里按固定角点计算新矩形。
-        center = annotation.rotation_bounds().center()
-        local_point = _rotate_point_about(
-            point, center, -annotation.rotation)
-        target_x = local_point.x()
-        target_y = local_point.y()
         original = self._drag_bounds
         fixed = self._drag_fixed
         handle = self._drag_handle
-        if handle == 0:
-            target_x = min(target_x, fixed.x() - _MIN_RESIZE_SIZE)
-            target_y = min(target_y, fixed.y() - _MIN_RESIZE_SIZE)
-            target = QRectF(
-                QPointF(target_x, target_y),
-                fixed,
-            ).normalized()
-        elif handle == 1:
-            target_x = max(target_x, fixed.x() + _MIN_RESIZE_SIZE)
-            target_y = min(target_y, fixed.y() - _MIN_RESIZE_SIZE)
-            target = QRectF(
-                QPointF(fixed.x(), target_y),
-                QPointF(target_x, fixed.y()),
-            ).normalized()
-        elif handle == 2:
-            target_x = max(target_x, fixed.x() + _MIN_RESIZE_SIZE)
-            target_y = max(target_y, fixed.y() + _MIN_RESIZE_SIZE)
-            target = QRectF(fixed, QPointF(target_x, target_y)).normalized()
-        elif handle == 3:
-            target_x = min(target_x, fixed.x() - _MIN_RESIZE_SIZE)
-            target_y = max(target_y, fixed.y() + _MIN_RESIZE_SIZE)
-            target = QRectF(
-                QPointF(target_x, fixed.y()),
-                QPointF(fixed.x(), target_y),
-            ).normalized()
-        elif handle == 4:
-            target_y = min(target_y, fixed.y() - _MIN_RESIZE_SIZE)
-            target = QRectF(original.left(), target_y, original.width(), fixed.y() - target_y)
-        elif handle == 5:
-            target_x = max(target_x, fixed.x() + _MIN_RESIZE_SIZE)
-            target = QRectF(fixed.x(), original.top(), target_x - fixed.x(), original.height())
-        elif handle == 6:
-            target_y = max(target_y, fixed.y() + _MIN_RESIZE_SIZE)
-            target = QRectF(original.left(), fixed.y(), original.width(), target_y - fixed.y())
-        else:
-            target_x = min(target_x, fixed.x() - _MIN_RESIZE_SIZE)
-            target = QRectF(target_x, original.top(), fixed.x() - target_x, original.height())
+        # Keep the opposite handle anchored in screen coordinates.  Resizing
+        # the local bounds moves the rotation pivot, so a purely local
+        # computation makes rotated annotations drift by the pivot delta.
+        signs_x, signs_y = {
+            0: (-1, -1),
+            1: (1, -1),
+            2: (1, 1),
+            3: (-1, 1),
+            4: (0, -1),
+            5: (1, 0),
+            6: (0, 1),
+            7: (-1, 0),
+        }[handle]
+        center = original.center()
+        fixed_world = _rotate_point_about(fixed, center, annotation.rotation)
+        axis_x = _rotate_point_about(
+            QPointF(1.0, 0.0), QPointF(), annotation.rotation)
+        axis_y = _rotate_point_about(
+            QPointF(0.0, 1.0), QPointF(), annotation.rotation)
+        delta = point - fixed_world
+        width = original.width()
+        height = original.height()
+        if signs_x:
+            width = max(
+                _MIN_RESIZE_SIZE,
+                signs_x * (delta.x() * axis_x.x() + delta.y() * axis_x.y()),
+            )
+        if signs_y:
+            height = max(
+                _MIN_RESIZE_SIZE,
+                signs_y * (delta.x() * axis_y.x() + delta.y() * axis_y.y()),
+            )
+        new_center = (
+            fixed_world
+            + axis_x * (signs_x * width / 2.0)
+            + axis_y * (signs_y * height / 2.0)
+        )
+        target = QRectF(
+            new_center.x() - width / 2.0,
+            new_center.y() - height / 2.0,
+            width,
+            height,
+        )
         if target == original:
             return
         if not self._drag_changed:
@@ -1308,7 +1310,7 @@ class ImageAnnotationEditor(QDialog):
             button.hide()
         self._toolbar.close_button.hide()
         self._toolbar.confirm_button.hide()
-        self._toolbar.tool_changed.connect(self._canvas.set_tool)
+        self._toolbar.tool_changed.connect(self.select_tool)
         self._canvas.tool_requested.connect(self.select_tool)
         self._toolbar.annotation_action.connect(self._on_annotation_action)
         self._toolbar.color_changed.connect(self._canvas.set_color)

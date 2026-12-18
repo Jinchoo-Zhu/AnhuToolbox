@@ -36,6 +36,8 @@ class CursorPet(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(16)          # ~60fps 跟手，更丝滑
         self._timer.timeout.connect(self._follow)
+        self._last_follow_key = None
+        self._expected_pos = None
         self._render()
         self._follow()
 
@@ -159,6 +161,7 @@ class CursorPet(QWidget):
     def set_enabled(self, on):
         if on:
             self._render()
+            self._last_follow_key = None
             self.show()
             self.raise_()
             self._follow()
@@ -189,6 +192,12 @@ class CursorPet(QWidget):
             return
         geo = screen.availableGeometry()
         w, h = self.width(), self.height()
+        key = (
+            pos.x(), pos.y(), w, h,
+            geo.left(), geo.top(), geo.right(), geo.bottom(),
+        )
+        if key == self._last_follow_key and self.pos() == self._expected_pos:
+            return
         dx, dy = 10, 12                       # 右下偏移，不遮住光标热点
         if pos.x() + dx + w > geo.right() - 4:
             dx = -w - 10                      # 靠右边缘：翻到光标左边
@@ -196,5 +205,8 @@ class CursorPet(QWidget):
             dy = -h - 12                      # 靠下边缘：翻到光标上面
         x = max(geo.left(), min(geo.right() - w, pos.x() + dx))
         y = max(geo.top(), min(geo.bottom() - h, pos.y() + dy))
-        # 使用 setPosition 代替 move，减少重绘
-        self.move(x, y)
+        if (x, y) != (self.pos().x(), self.pos().y()):
+            # 使用 setPosition 代替 move，减少重绘
+            self.move(x, y)
+        self._last_follow_key = key
+        self._expected_pos = self.pos()

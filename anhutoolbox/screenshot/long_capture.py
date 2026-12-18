@@ -363,7 +363,7 @@ class LongCaptureController(QObject):
         self._running = True
         self._frames = 1
         self.state_changed.emit("capturing")
-        self.progress.emit(self._stitcher.finish(), self._stitcher.row_count)
+        self.progress.emit(first, self._stitcher.row_count)
         self._timer.start()
 
     def _step(self) -> None:
@@ -400,10 +400,7 @@ class LongCaptureController(QObject):
                 self._duplicate_streak += 1
             else:
                 self._duplicate_streak = 0
-            self.progress.emit(
-                self._stitcher.finish(),
-                self._stitcher.row_count,
-            )
+            self.progress.emit(frame, self._stitcher.row_count)
             if self._duplicate_streak >= 2:
                 self.stop()
                 return
@@ -455,6 +452,26 @@ class LongCaptureController(QObject):
             pass
 
 
+def _hud_preview_pixmap(image: QImage, size: int = 52) -> QPixmap:
+    if image.isNull():
+        return QPixmap()
+    preview = image
+    if max(image.width(), image.height()) > size * 10:
+        preview = image.scaled(
+            size * 5,
+            size * 5,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+    preview = preview.scaled(
+        size,
+        size,
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    return QPixmap.fromImage(preview)
+
+
 class LongCaptureHud(QFrame):
     stop_requested = Signal()
     cancel_requested = Signal()
@@ -495,16 +512,7 @@ class LongCaptureHud(QFrame):
         self._preview_label = QLabel(self)
         self._preview_label.setFixedSize(52, 52)
         self._preview_label.setScaledContents(True)
-        self._preview_label.setPixmap(
-            QPixmap.fromImage(
-                QImage(preview).scaled(
-                    52,
-                    52,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
-        )
+        self._preview_label.setPixmap(_hud_preview_pixmap(preview))
         layout.addWidget(self._preview_label)
         info_column = QVBoxLayout()
         info_column.setSpacing(2)
@@ -554,14 +562,5 @@ class LongCaptureHud(QFrame):
     def update_progress(self, image: QImage, rows: int) -> None:
         self._size_label.setText(f"已拼接 {rows} 像素")
         if not image.isNull():
-            self._preview_label.setPixmap(
-                QPixmap.fromImage(
-                    image.scaled(
-                        52,
-                        52,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
-            )
+            self._preview_label.setPixmap(_hud_preview_pixmap(image))
 

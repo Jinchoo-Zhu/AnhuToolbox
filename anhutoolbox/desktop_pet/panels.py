@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QColorDialog, QMessageBox, QFrame, QFileDialog, QInputDialog,
     QPlainTextEdit, QStackedWidget, QSpinBox, QApplication, QSizePolicy,
 )
-from PySide6.QtCore import Qt, Signal, QUrl, QTimer, QSize, QThread
+from PySide6.QtCore import Qt, QEvent, Signal, QUrl, QTimer, QSize, QThread
 from PySide6.QtGui import (
     QKeySequence, QColor, QPixmap, QIcon, QDesktopServices, QPainter,
 )
@@ -517,6 +517,17 @@ class SettingsDialog(QDialog):
         self._auto_save_timer.setSingleShot(True)
         self._auto_save_timer.setInterval(300)
         self._auto_save_timer.timeout.connect(self._run_auto_save)
+        self._pet_count_timer = QTimer(self)
+        self._pet_count_timer.setSingleShot(True)
+        self._pet_count_timer.setInterval(200)
+        self._pet_count_timer.timeout.connect(self._commit_pet_count)
+        self._delete_timer = QTimer(self)
+        self._delete_timer.setSingleShot(True)
+        self._delete_timer.setInterval(500)
+        self._delete_timer.timeout.connect(self._do_delete_character)
+        self._wheel_active_control = None
+        self._pc_pending = False
+        self._pc_target = 1
         if self._embedded:
             self.setWindowFlags(Qt.WindowType.Widget)
             self.setModal(False)
@@ -543,6 +554,7 @@ class SettingsDialog(QDialog):
         self._build()
         if self._embedded:
             self._apply_embedded_style()
+        self._install_wheel_guard()
         # 角色下拉框按 pets/ 目录动态重建（内置 + 自定义）
         self._rebuild_char_combo(cfg.get("character", "xiaobai"))
         self._load()
@@ -602,6 +614,96 @@ class SettingsDialog(QDialog):
                 widget.textChanged.connect(self._schedule_auto_save)
         self._auto_save_ready = True
 
+    def _install_wheel_guard(self) -> None:
+        """Wheel over a spin box / combo / slider scrolls the panel instead
+        of changing its value unless the user clicked that control first."""
+        self.installEventFilter(self)
+        for widget in self.findChildren(QWidget):
+            if widget is not self:
+                widget.installEventFilter(self)
+
+    @staticmethod
+    def _wheel_control(watched):
+        if isinstance(watched, (QSpinBox, QComboBox, QSlider)):
+            return watched
+        if not isinstance(watched, QWidget):
+            return None
+        parent = watched.parentWidget()
+        while parent is not None:
+            if isinstance(parent, (QSpinBox, QComboBox, QSlider)):
+                return parent
+            parent = parent.parentWidget()
+        return None
+
+    @staticmethod
+    def _wheel_scroll_for(control):
+        parent = control.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                return parent
+            parent = parent.parentWidget()
+        return None
+
+    @staticmethod
+    def _scroll_wheel_viewport(scroll, event) -> None:
+        bar = scroll.verticalScrollBar()
+        delta = event.angleDelta().y()
+        if delta:
+            lines = QApplication.wheelScrollLines()
+            amount = (
+                bar.pageStep()
+                if lines < 0
+                else bar.singleStep() * max(1, lines)
+            )
+            bar.setValue(
+                bar.value() - int(round(delta / 120.0 * amount)))
+            return
+        pixel_delta = event.pixelDelta().y()
+        if pixel_delta:
+            bar.setValue(bar.value() - pixel_delta)
+
+    def eventFilter(self, watched, event) -> bool:
+        control = self._wheel_control(watched)
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            self._wheel_active_control = control
+            return super().eventFilter(watched, event)
+        if event.type() == QEvent.Type.Wheel and control is not None:
+            active = (
+                control is self._wheel_active_control
+                and control.hasFocus()
+            )
+            if not active:
+                scroll = self._wheel_scroll_for(control)
+                if scroll is not None:
+                    self._scroll_wheel_viewport(scroll, event)
+                event.accept()
+                return True
+            if watched is not control:
+                self._wheel_step_control(control, event)
+                event.accept()
+                return True
+        return super().eventFilter(watched, event)
+
+    @staticmethod
+    def _wheel_step_control(control, event) -> None:
+        delta = event.angleDelta().y()
+        if not delta:
+            return
+        up = delta > 0
+        if isinstance(control, QSpinBox):
+            control.stepBy(1 if up else -1)
+        elif isinstance(control, QSlider):
+            step = control.singleStep() or 1
+            control.setValue(control.value() + (step if up else -step))
+        elif isinstance(control, QComboBox):
+            index = control.currentIndex()
+            index += -1 if up else 1
+            if 0 <= index < control.count():
+                control.setCurrentIndex(index)
+
     def _schedule_auto_save(self, *_args):
         if (
             not self._auto_save_ready
@@ -610,6 +712,13 @@ class SettingsDialog(QDialog):
         ):
             return
         self._auto_save_timer.start()
+
+    def _persist_after_manual_change(self) -> None:
+        """Persist non-widget edits (color picker / file actions) in embedded mode."""
+        if not self._auto_save or self._auto_save_suspended:
+            return
+        self._auto_save_timer.stop()
+        self._persist_values()
 
     def _run_auto_save(self):
         if not self._auto_save or self._auto_save_suspended:
@@ -620,6 +729,17 @@ class SettingsDialog(QDialog):
         if self._auto_save_timer.isActive():
             self._auto_save_timer.stop()
             self._run_auto_save()
+        self._flush_pending_pet_count()
+
+    def _flush_pending_pet_count(self) -> None:
+        if not getattr(self, "_pc_pending", False):
+            return
+        self._pet_count_timer.stop()
+        self._pc_pending = False
+        n = getattr(self, "_pc_target", self.pet_count.value())
+        if n != getattr(self, "_last_count", 1):
+            self._last_count = n
+            self.pet_count_changed.emit(int(n))
 
     def section_specs(self):
         sections = [
@@ -904,7 +1024,7 @@ class SettingsDialog(QDialog):
         v1.addStretch(1)
         tabs.addTab(self._wrap_scroll(t1), "形象与外观")
 
-        # ---------- Tab2 交互与移动（鼠标 + 桌面 + �710脚7印）----------
+        # ---------- Tab2 交互与移动（鼠标 + 桌面 + 脚印）----------
         t2 = QWidget()
         v2 = QVBoxLayout(t2)
         v2.setContentsMargins(14, 12, 14, 12)
@@ -974,6 +1094,10 @@ class SettingsDialog(QDialog):
         self.hk_on = QCheckBox("启用全局快捷键（一键隐藏/显示）")
         self.hotkey = QKeySequenceEdit()
         self.hotkey.setToolTip("必须包含 Ctrl/Alt/Shift 中的至少一个")
+        self.hotkey_hint = QLabel("")
+        self.hotkey_hint.setWordWrap(True)
+        self.hotkey_hint.hide()
+        self.hotkey.keySequenceChanged.connect(self._validate_hotkey_field)
         self.paw_on = QCheckBox("移动时在桌面留淡脚印（渐隐消失）")
         self.paw_fade = QSlider(Qt.Orientation.Horizontal)
         self.paw_fade.setRange(2, 30)
@@ -1012,6 +1136,7 @@ class SettingsDialog(QDialog):
         s2d = CollapsibleSection("全局快捷键", "⌨")
         s2d.add_field(self.hk_on)
         s2d.add_row("快捷键：", self.hotkey)
+        s2d.add_field(self.hotkey_hint)
         v2.addWidget(s2d)
 
         s2e = CollapsibleSection("脚印", "🐾")
@@ -1238,6 +1363,24 @@ class SettingsDialog(QDialog):
         if c.isValid():
             self._bubble_color = c.name()
             self._update_swatch()
+            self._persist_after_manual_change()
+
+    def _validate_hotkey_field(self, *_args):
+        seq = self.hotkey.keySequence().toString().strip()
+        if not seq:
+            self.hotkey_hint.setText("留空时将恢复默认快捷键 Ctrl+Alt+D。")
+            self.hotkey_hint.setStyleSheet(
+                "color:%s; font-size:8pt;" % self._panel_hint_color())
+            self.hotkey_hint.show()
+            return False
+        if winapi.keyseq_to_hotkey(seq):
+            self.hotkey_hint.hide()
+            return True
+        self.hotkey_hint.setText(
+            "快捷键无效：需要 Ctrl/Alt/Shift 等修饰键加主按键，例如 Ctrl+Alt+D。")
+        self.hotkey_hint.setStyleSheet("color:#C42B1C; font-size:8pt;")
+        self.hotkey_hint.show()
+        return False
 
     def _build_theme_sections(self, v):
         """外观（圆角 + 透明度）合并为一个分组，加入给定布局。"""
@@ -1557,6 +1700,7 @@ class SettingsDialog(QDialog):
             return
         self.plugins.set_enabled(pid, True)
         self._refresh_plugin_list()
+        self._persist_after_manual_change()
         self._plugin_open(pid)
 
     def _do_install(self, path):
@@ -1566,6 +1710,7 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "安装失败", str(e))
             return
         self._refresh_plugin_list()
+        self._persist_after_manual_change()
         QMessageBox.information(
             self, "安装成功",
             "已安装插件：%s\n\n现在可以右键小狗打开它了。"
@@ -1584,6 +1729,7 @@ class SettingsDialog(QDialog):
             QApplication.restoreOverrideCursor()
             self._plugin_tasks.discard(task)
             self._refresh_plugin_list()
+            self._persist_after_manual_change()
             QMessageBox.information(self, "安装成功", "插件已下载并安装。")
 
         def err(msg):
@@ -1598,6 +1744,7 @@ class SettingsDialog(QDialog):
     def _plugin_toggle(self, pid, on):
         self.plugins.set_enabled(pid, on)
         self._refresh_plugin_list()
+        self._persist_after_manual_change()
 
     def _plugin_uninstall(self, pid):
         info = self.plugins.get(pid)
@@ -1617,11 +1764,13 @@ class SettingsDialog(QDialog):
             QMessageBox.StandardButton.No)
         self.plugins.uninstall(pid, purge_data=(purge == QMessageBox.StandardButton.Yes))
         self._refresh_plugin_list()
+        self._persist_after_manual_change()
 
     def _plugin_open(self, pid):
         # 关闭设置（解除模态）后由本体启动插件窗口
         self.launch_plugin_requested.emit(pid)
         if not self._embedded:
+            self._persist_values()
             self.accept()
 
     # ---------------- 在线仓库 / 发布 ----------------
@@ -1997,7 +2146,11 @@ class SettingsDialog(QDialog):
         if val != "custom":
             self.ai_base.setText(base)
             self.ai_model.setPlaceholderText(model)
-            if not self.ai_model.text().strip():
+            current_model = self.ai_model.text().strip()
+            default_models = {
+                info[1] for info in ai_mod.PROVIDERS.values() if info[1]
+            }
+            if not current_model or current_model in default_models:
                 self.ai_model.setText(model)
 
     # ---------------- 深色模式切换 ----------------
@@ -2135,6 +2288,7 @@ class SettingsDialog(QDialog):
         self.assets.refresh()
         self._rebuild_char_combo(select=folder)
         self.preview_character_changed.emit(folder)
+        self._persist_after_manual_change()
         QMessageBox.information(
             self, "添加成功",
             f"角色「{folder}」已创建。\n\n下一步：\n选中它 → 选一个动作 → 点「上传 GIF」\n"
@@ -2155,10 +2309,17 @@ class SettingsDialog(QDialog):
         # 先切换预览到小白，释放该角色 GIF 文件占用（QMovie 持有文件锁）
         if self.cfg.get("character") == ch:
             self.cfg["character"] = "xiaobai"
-        self.preview_character_changed.emit("xiaobai")
+        idx = self.char.findData(self.cfg.get("character", "xiaobai"))
+        if idx >= 0:
+            self.char.blockSignals(True)
+            self.char.setCurrentIndex(idx)
+            self.char.blockSignals(False)
+            self._refresh_char_status()
+        self.preview_character_changed.emit(self.cfg.get("character", "xiaobai"))
+        self._persist_after_manual_change()
         # 延迟删除：等主宠物 QMovie 释放文件后再删，避免 rmtree 删不掉
         self._pending_delete_char = ch
-        QTimer.singleShot(500, self._do_delete_character)
+        self._delete_timer.start()
 
     def _do_delete_character(self):
         ch = getattr(self, "_pending_delete_char", "")
@@ -2170,14 +2331,17 @@ class SettingsDialog(QDialog):
         try:
             shutil.rmtree(base)
         except Exception:
-            QMessageBox.warning(
-                self, "删除失败",
-                f"角色「{ch}」的素材文件正被占用，无法删除。\n"
-                "请重启程序后再试，或手动删除文件夹：\n" + base)
+            if self.isVisible():
+                QMessageBox.warning(
+                    self, "删除失败",
+                    f"角色「{ch}」的素材文件正被占用，无法删除。\n"
+                    "请重启程序后再试，或手动删除文件夹：\n" + base)
             return
         self.assets.refresh()
         self._rebuild_char_combo(select=self.cfg.get("character", "xiaobai"))
-        QMessageBox.information(self, "已删除", f"角色「{ch}」已删除。")
+        self._persist_after_manual_change()
+        if self.isVisible():
+            QMessageBox.information(self, "已删除", f"角色「{ch}」已删除。")
 
     def _upload_gifs(self):
         ch = self.char.currentData()
@@ -2262,6 +2426,7 @@ class SettingsDialog(QDialog):
             self.cfg["cursor_custom_gif"] = dest
             self._refresh_cursor_gif_status()
             self.preview_character_changed.emit(self.cfg.get("character", "xiaobai"))
+            self._persist_after_manual_change()
             QMessageBox.information(self, "上传成功", "自定义表情已上传，立即生效。")
         except Exception:
             QMessageBox.warning(self, "失败", "复制文件失败，请检查文件是否被占用。")
@@ -2274,6 +2439,7 @@ class SettingsDialog(QDialog):
         self.cfg["cursor_custom_gif"] = ""
         self._refresh_cursor_gif_status()
         self.preview_character_changed.emit(self.cfg.get("character", "xiaobai"))
+        self._persist_after_manual_change()
         QMessageBox.information(self, "已恢复", "已恢复为跟随主宠物表情。")
 
     def _refresh_cursor_gif_status(self):
@@ -2289,6 +2455,13 @@ class SettingsDialog(QDialog):
             "size": c.get("size", 100),
             "character": c.get("character", "xiaobai"),
             "cursor_size": c.get("cursor_size", 75),
+            "bongo_size": c.get("bongo_size", 440),
+            "bongo_opacity": c.get("bongo_opacity", 1.0),
+            "bongo_click_through": c.get("bongo_click_through", False),
+            "classic_enabled": c.get("classic_enabled", True),
+            "bongo_enabled": c.get("bongo_enabled", False),
+            "pet_count": c.get("pet_count", 1),
+            "dark_mode": bool(c.get("dark_mode", False)),
         }
 
     def _set_pet_count_visible(self, on):
@@ -2350,9 +2523,9 @@ class SettingsDialog(QDialog):
         绝不在 valueChanged 里同步弹模态框——否则模态的嵌套事件循环会让
         spinbox 的自动重复/滚轮继续把数值顶到上限(15)。"""
         self._pc_target = int(n)
-        if not getattr(self, "_pc_pending", False):
+        if not self._pc_pending:
             self._pc_pending = True
-            QTimer.singleShot(200, self._commit_pet_count)
+            self._pet_count_timer.start()
 
     def _commit_pet_count(self):
         self._pc_pending = False
@@ -2410,13 +2583,17 @@ class SettingsDialog(QDialog):
         self.pet_count.setValue(max(1, min(15, int(c.get("pet_count", 1)))))
         self.pet_count.blockSignals(False)
         self._last_count = self.pet_count.value()
+        self._pet_count_timer.stop()
+        self._pc_pending = False
+        self._pc_target = self._last_count
         self.bongo_mirror.setChecked(bool(c.get("bongo_mirror", True)))
         self.bongo_click_through.setChecked(bool(c.get("bongo_click_through", False)))
         self.bongo_size.setValue(int(c.get("bongo_size", 440)))
         self.bongo_size_label.setText(f"{self.bongo_size.value()}px")
         self.bongo_opacity.setValue(int(round(float(c.get("bongo_opacity", 1.0)) * 100)))
         self.bongo_opacity_label.setText(f"{self.bongo_opacity.value()}%")
-        self._on_bongo_toggled(self.bongo_mode.isChecked())
+        # 不在这里调用 _on_bongo_toggled：那会在读配置/同步面板时重放信号，
+        # 两模式同时开启时还会无端弹出共存确认框。可见性上面已经同步好。
         self._set_combo(self.follow, c.get("follow_mode", "timid"))
 
         self.sense_all.setChecked(bool(c.get("sense_enabled", True)))
@@ -2444,6 +2621,7 @@ class SettingsDialog(QDialog):
         self.hk_on.setChecked(bool(c.get("hotkey_on", True)))
         seq = c.get("hotkey", "Ctrl+Alt+D")
         self.hotkey.setKeySequence(QKeySequence(seq))
+        self._validate_hotkey_field()
 
         self.paw_on.setChecked(bool(c.get("paw_enabled", True)))
         self.paw_fade.setValue(int(c.get("paw_fade_sec", 6)))
@@ -2494,6 +2672,11 @@ class SettingsDialog(QDialog):
         self.preview_character_changed.emit(
             self.cfg.get("character", "xiaobai"))
         self.preview_cursor_size_changed.emit(int(self.cfg.get("cursor_size", 75)))
+        self.classic_enabled_changed.emit(
+            bool(self.cfg.get("classic_enabled", True)))
+        self.bongo_enabled_changed.emit(
+            bool(self.cfg.get("bongo_enabled", False)))
+        self.pet_count_changed.emit(int(self.cfg.get("pet_count", 1)))
         # 深色模式重置为默认后，刷新本窗口主题 + 按钮 + 广播
         if not self._embedded:
             apply_theme(self, self.cfg)
@@ -2502,15 +2685,59 @@ class SettingsDialog(QDialog):
         if self._auto_save:
             self._persist_values()
 
-    def _reject_restore(self):
-        # 取消时：如果用户在预览期间改了 size/character，把 cfg 恢复到打开对话框前的快照
+    def _restore_preview_from_snapshot(self):
+        if self._embedded:
+            return
+        self._pet_count_timer.stop()
+        self._pc_pending = False
+        # 取消时：把预览期间改过的实时项（大小/形象/模式/Bongo/数量/深色）还原
+        c = self.cfg
         for k, v in self._orig_snapshot.items():
-            self.cfg[k] = v
+            c[k] = v
+        # 取消时撤掉开关/滑块等控件的本地改动，避免再次打开面板时残留
+        self._auto_save_suspended = True
+        try:
+            self._load()
+        finally:
+            self._auto_save_suspended = False
+        self.preview_size_changed.emit(int(c.get("size", 100)))
+        self.preview_character_changed.emit(
+            str(c.get("character", "xiaobai")))
+        self.preview_cursor_size_changed.emit(int(c.get("cursor_size", 75)))
+        self.bongo_size_changed.emit(int(c.get("bongo_size", 440)))
+        self.bongo_opacity_changed.emit(
+            int(round(float(c.get("bongo_opacity", 1.0)) * 100)))
+        self.bongo_click_through_changed.emit(
+            bool(c.get("bongo_click_through", False)))
+        self.classic_enabled_changed.emit(
+            bool(c.get("classic_enabled", True)))
+        self.bongo_enabled_changed.emit(
+            bool(c.get("bongo_enabled", False)))
+        self.pet_count_changed.emit(int(c.get("pet_count", 1)))
+        if not self._embedded:
+            apply_theme(self, {
+                **c,
+                "theme_color": self._theme_color,
+            })
+            self._update_dark_btn()
+        self.dark_mode_changed.emit(bool(c.get("dark_mode", False)))
+
+    def reject(self):
+        if not self._embedded:
+            self._restore_preview_from_snapshot()
+        super().reject()
+
+    def _reject_restore(self):
         self.reject()
 
     def _save_and_accept(self):
         self._persist_values()
         self.accept()
+
+    def accept(self):
+        if not self._embedded:
+            self._flush_pending_pet_count()
+        super().accept()
 
     def _persist_values(self):
         c = self.cfg
@@ -2561,7 +2788,13 @@ class SettingsDialog(QDialog):
         c["roam_enabled"] = self.roam.isChecked()
         c["lock_corner"] = self.corner.currentData()
         c["hotkey_on"] = self.hk_on.isChecked()
-        c["hotkey"] = self.hotkey.keySequence().toString() or "Ctrl+Alt+D"
+        seq = self.hotkey.keySequence().toString().strip()
+        if not seq:
+            seq = "Ctrl+Alt+D"
+        elif not winapi.keyseq_to_hotkey(seq):
+            previous = str(c.get("hotkey") or "").strip()
+            seq = previous if winapi.keyseq_to_hotkey(previous) else "Ctrl+Alt+D"
+        c["hotkey"] = seq
         c["autostart"] = False
 
         c["paw_enabled"] = self.paw_on.isChecked()
@@ -2586,11 +2819,7 @@ class SettingsDialog(QDialog):
         c["pet_opacity"] = round(self.pet_opacity.value() / 100.0, 2)
         # 立即保存配置到文件，避免用户关闭程序后丢失设置
         cfgmod.save_config(c)
-        self._orig_snapshot = {
-            "size": c.get("size", 100),
-            "character": c.get("character", "xiaobai"),
-            "cursor_size": c.get("cursor_size", 75),
-        }
+        self._snapshot()
         self.settings_saved.emit(c)
 
 

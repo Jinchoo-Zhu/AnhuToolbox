@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Iterable
@@ -67,10 +68,14 @@ class WindowsWindowSnapProvider(WindowSnapProvider):
     _WS_EX_TOOLWINDOW = 0x00000080
     _WS_EX_NOACTIVATE = 0x08000000
     _WS_EX_TRANSPARENT = 0x00000020
+    _SNAP_CACHE_SECONDS = 0.15
 
     def __init__(self) -> None:
         self._enabled = os.name == "nt"
         self._enum_proc_type = None
+        self._top_cache: list[tuple[int, str, QRect]] | None = None
+        self._top_cache_at = 0.0
+        self._child_cache: dict[int, tuple[float, list[tuple[int, QRect]]]] = {}
         if self._enabled:
             # WinDLL instances own their ctypes function prototypes.  Using
             # the process-wide ``ctypes.windll`` cache here would overwrite
@@ -182,6 +187,14 @@ class WindowsWindowSnapProvider(WindowSnapProvider):
         return rect.to_qrect()
 
     def _top_windows(self) -> list[tuple[int, str, QRect]]:
+        now = time.monotonic()
+        cached = getattr(self, "_top_cache", None)
+        cached_at = getattr(self, "_top_cache_at", 0.0)
+        if (
+            cached is not None
+            and now - cached_at < self._SNAP_CACHE_SECONDS
+        ):
+            return list(cached)
         windows: list[tuple[int, str, QRect]] = []
         enum_proc = self._enum_proc_type
 
@@ -198,6 +211,8 @@ class WindowsWindowSnapProvider(WindowSnapProvider):
 
         callback_ref = enum_proc(callback)
         self._user32.EnumWindows(callback_ref, 0)
+        self._top_cache = list(windows)
+        self._top_cache_at = time.monotonic()
         return windows
 
     def _window_depth(self, hwnd: int, root_hwnd: int) -> int:
@@ -228,19 +243,11 @@ class WindowsWindowSnapProvider(WindowSnapProvider):
                 best_key = key
         return best
 
-    def _control_at(
+    def _enumerate_children(
         self,
         root_hwnd: int,
-        native_point: wintypes.POINT,
-    ) -> tuple[int, QRect] | None:
-        """Find a visible child control without WindowFromPoint.
-
-        WindowFromPoint always observes the capture overlay (which belongs to
-        this process), so enumerating descendant windows relative to the
-        already-selected underlying root window is required.
-        """
-
-        candidates: list[tuple[int, int, QRect]] = []
+    ) -> list[tuple[int, QRect]]:
+        entries: list[tuple[int, QRect]] = []
 
         def callback(hwnd, _data):
             window_id = int(hwnd or 0)
@@ -250,22 +257,53 @@ class WindowsWindowSnapProvider(WindowSnapProvider):
             if ex_style & self._WS_EX_TRANSPARENT:
                 return True
             rect = self._window_rect(window_id)
-            if (
-                rect.width() >= 12
-                and rect.height() >= 12
-                and rect.contains(QPoint(native_point.x, native_point.y))
-            ):
-                candidates.append(
-                    (
-                        window_id,
-                        self._window_depth(window_id, root_hwnd),
-                        rect,
-                    )
-                )
+            if rect.width() >= 12 and rect.height() >= 12:
+                entries.append((window_id, rect))
             return True
 
         callback_ref = self._enum_proc_type(callback)
         self._user32.EnumChildWindows(root_hwnd, callback_ref, 0)
+        return entries
+
+    def _control_at(
+        self,
+        root_hwnd: int,
+        native_point: wintypes.POINT,
+    ) -> tuple[int, QRect] | None:
+        """Find a visible child control without WindowFromPoint.
+
+        WindowFromPoint always observes the capture overlay (which belongs to
+        this process), so enumerating descendant windows relative to the
+        already-selected underlying root window is required.  Child geometry
+        is cached briefly so moving the cursor over a complex window does not
+        re-enumerate every descendant on each mouse move.
+        """
+
+        now = time.monotonic()
+        cache = getattr(self, "_child_cache", None)
+        if cache is None:
+            cache = {}
+            self._child_cache = cache
+        entry = cache.get(root_hwnd)
+        if (
+            entry is None
+            or now - entry[0] >= self._SNAP_CACHE_SECONDS
+        ):
+            if len(cache) >= 32:
+                oldest = min(cache, key=lambda key: cache[key][0])
+                cache.pop(oldest, None)
+            entry = (now, self._enumerate_children(root_hwnd))
+            cache[root_hwnd] = entry
+        point = QPoint(native_point.x, native_point.y)
+        candidates = [
+            (
+                window_id,
+                self._window_depth(window_id, root_hwnd),
+                rect,
+            )
+            for window_id, rect in entry[1]
+            if rect.contains(point)
+        ]
         return self._pick_child_candidate(candidates)
 
     def target_at(

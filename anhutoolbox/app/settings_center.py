@@ -710,8 +710,11 @@ class SettingsCenterDialog(QDialog):
         controller = self._pet_controller
         if controller is None:
             return
-        controller.set_pet_enabled(bool(checked))
-        if checked and getattr(controller, "_pet_app", None) is None:
+        saved = controller.set_pet_enabled(bool(checked))
+        if saved is False:
+            self._show_center_error(
+                "写入配置文件失败，桌宠开关状态未保存到磁盘。")
+        elif checked and getattr(controller, "_pet_app", None) is None:
             self._show_center_error(
                 "设置已保存，但桌宠未能启动；请检查系统托盘。")
         else:

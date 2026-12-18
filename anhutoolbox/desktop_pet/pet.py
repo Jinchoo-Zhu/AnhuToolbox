@@ -662,6 +662,10 @@ class PetWidget(QWidget):
         """设置里改了气泡文字颜色后调用；气泡正在显示就立即重排。"""
         self.bubble.set_text_color(self.cfg.get("bubble_color", "#222222"))
         self.bubble.update()
+        if not self.cfg.get("bubble_on", True):
+            self._bubble_timer.stop()
+            self.bubble.hide()
+            return
         if self.bubble.isVisible():
             text = self.bubble.text()
             if text:

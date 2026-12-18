@@ -13,10 +13,12 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QRect, QSize
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QWheelEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QApplication, QLabel, QMenu, QPushButton, QSystemTrayIcon,
+    QApplication, QLabel, QMenu, QMessageBox, QPushButton, QSystemTrayIcon,
+    QVBoxLayout, QWidget,
 )
 
 from anhutoolbox.app import settings as cfg
@@ -869,6 +871,258 @@ class DesktopPetBehaviorTests(unittest.TestCase):
         self.assertEqual(pet.state, pet_runtime.WALK)
         self.assertEqual(pet.arrive_action, "base")
         self.assertIsNotNone(pet.roam_target)
+
+    def test_refresh_bubble_style_hides_bubble_when_disabled(self):
+        pet = self._pet()
+        pet.bubble.show()
+        pet._bubble_timer.start(1000)
+        pet.cfg["bubble_on"] = False
+        pet.refresh_bubble_style()
+        self.assertFalse(pet.bubble.isVisible())
+        self.assertFalse(pet._bubble_timer.isActive())
+
+
+class DesktopPetSettingsRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        pet_config.configure(data_dir=self.temp.name)
+
+    def _panel(self, cfg=None, **kwargs):
+        panel = SettingsDialog(
+            copy.deepcopy(cfg or pet_config.DEFAULT_CONFIG),
+            **kwargs,
+        )
+        self.addCleanup(self._dispose, panel)
+        return panel
+
+    @staticmethod
+    def _dispose(panel):
+        for name in (
+            "_auto_save_timer", "_pet_count_timer", "_delete_timer",
+        ):
+            timer = getattr(panel, name, None)
+            if timer is not None:
+                timer.stop()
+        panel.deleteLater()
+        APP.processEvents()
+
+    def test_loading_both_modes_does_not_prompt_or_emit_mode_signals(self):
+        cfg = copy.deepcopy(pet_config.DEFAULT_CONFIG)
+        cfg.update(classic_enabled=True, bongo_enabled=True)
+        with mock.patch.object(QMessageBox, "question") as question:
+            panel = self._panel(cfg)
+            self.assertTrue(panel._bongo_group.isVisibleTo(panel))
+            emitted = []
+            panel.bongo_enabled_changed.connect(emitted.append)
+            panel.classic_enabled_changed.connect(emitted.append)
+            panel._load()
+            self.assertFalse(question.called)
+            self.assertEqual(emitted, [])
+
+    def test_embedded_color_pick_auto_saves_immediately(self):
+        panel = self._panel(embedded=True, auto_save=True)
+        with mock.patch(
+            "anhutoolbox.desktop_pet.panels.QColorDialog.getColor",
+            return_value=QColor("#123456"),
+        ):
+            panel._pick_bubble_color()
+        self.assertEqual(
+            pet_config.load_config()["bubble_color"], "#123456")
+
+    def test_invalid_hotkey_shows_hint_and_keeps_previous_binding(self):
+        panel = self._panel(embedded=True, auto_save=True)
+        panel.hotkey.setKeySequence(QKeySequence("F5"))
+        self.assertFalse(panel.hotkey_hint.isHidden())
+        self.assertIn("无效", panel.hotkey_hint.text())
+        panel.flush_auto_save()
+        self.assertEqual(
+            pet_config.load_config()["hotkey"], "Ctrl+Alt+D")
+
+        panel.hotkey.setKeySequence(QKeySequence("Ctrl+Alt+K"))
+        self.assertTrue(panel.hotkey_hint.isHidden())
+        panel.flush_auto_save()
+        self.assertEqual(
+            pet_config.load_config()["hotkey"], "Ctrl+Alt+K")
+
+        panel.hotkey.setKeySequence(QKeySequence())
+        self.assertFalse(panel.hotkey_hint.isHidden())
+        panel.flush_auto_save()
+        self.assertEqual(
+            pet_config.load_config()["hotkey"], "Ctrl+Alt+D")
+
+    def test_provider_switch_updates_default_model_but_keeps_custom(self):
+        panel = self._panel()
+        panel.provider.setCurrentIndex(panel.provider.findData("openai"))
+        self.assertEqual(panel.ai_base.text(), "https://api.openai.com/v1")
+        self.assertEqual(panel.ai_model.text(), "gpt-4o-mini")
+        panel.ai_model.setText("my-custom-model")
+        panel.provider.setCurrentIndex(panel.provider.findData("deepseek"))
+        self.assertEqual(
+            panel.ai_base.text(), "https://api.deepseek.com/v1")
+        self.assertEqual(panel.ai_model.text(), "my-custom-model")
+
+    def test_embedded_plugin_toggle_persists_config(self):
+        cfg = copy.deepcopy(pet_config.DEFAULT_CONFIG)
+        panel = self._panel(cfg, embedded=True, auto_save=True)
+
+        def set_enabled(pid, on):
+            disabled = set(panel.cfg.get("plugins_disabled") or [])
+            if on:
+                disabled.discard(pid)
+            else:
+                disabled.add(pid)
+            panel.cfg["plugins_disabled"] = sorted(disabled)
+
+        panel.plugins = SimpleNamespace(
+            remote_note="",
+            catalog=lambda: [],
+            set_enabled=set_enabled,
+        )
+        panel._plugin_toggle("farm_game", False)
+        self.assertEqual(
+            pet_config.load_config()["plugins_disabled"], ["farm_game"])
+
+    def test_wheel_over_unfocused_control_scrolls_panel(self):
+        host = QWidget()
+        self.addCleanup(self._dispose, host)
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        panel = self._panel(parent=host, embedded=True, auto_save=True)
+        layout.addWidget(panel)
+        host.resize(560, 360)
+        host.show()
+        panel.select_section("appearance")
+        APP.processEvents()
+        scroll = panel.tabs.currentWidget()
+        bar = scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        spin = panel.pet_count
+        editor = spin.lineEdit()
+        initial = spin.value()
+        bar.setValue(bar.maximum())
+
+        def wheel(delta):
+            position = QPointF(5, 5)
+            return QWheelEvent(
+                position,
+                position,
+                QPoint(),
+                QPoint(0, delta),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+
+        QApplication.sendEvent(editor, wheel(120))
+        APP.processEvents()
+        self.assertEqual(spin.value(), initial)
+        self.assertLess(bar.value(), bar.maximum())
+        self.assertFalse(panel._auto_save_timer.isActive())
+
+        bar.setValue(bar.minimum())
+        QTest.mouseClick(
+            editor, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+        APP.processEvents()
+        QApplication.sendEvent(editor, wheel(120))
+        APP.processEvents()
+        self.assertEqual(spin.value(), initial + 1)
+        self.assertTrue(panel._auto_save_timer.isActive())
+
+    def test_reset_defaults_emits_restored_modes_and_count(self):
+        cfg = copy.deepcopy(pet_config.DEFAULT_CONFIG)
+        cfg.update(classic_enabled=False, bongo_enabled=True, pet_count=3)
+        panel = self._panel(cfg)
+        counts = []
+        classic = []
+        bongo = []
+        panel.pet_count_changed.connect(counts.append)
+        panel.classic_enabled_changed.connect(classic.append)
+        panel.bongo_enabled_changed.connect(bongo.append)
+        with mock.patch.object(
+            QMessageBox, "question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            panel._reset_defaults()
+        self.assertEqual(counts, [1])
+        self.assertEqual(classic, [True])
+        self.assertEqual(bongo, [False])
+        self.assertEqual(panel.cfg["classic_enabled"], True)
+        self.assertEqual(panel.cfg["bongo_enabled"], False)
+        self.assertEqual(panel.cfg["pet_count"], 1)
+
+    def test_cancel_restores_bongo_and_mode_preview_values(self):
+        cfg = copy.deepcopy(pet_config.DEFAULT_CONFIG)
+        cfg.update(bongo_size=440, bongo_opacity=1.0, pet_count=2)
+        panel = self._panel(cfg)
+        panel.bongo_size.setValue(520)
+        panel.bongo_opacity.setValue(60)
+        panel.pet_count.blockSignals(True)
+        panel.pet_count.setValue(4)
+        panel.pet_count.blockSignals(False)
+        panel.cfg.update(
+            bongo_size=520, bongo_opacity=0.6, pet_count=4)
+        sizes = []
+        panel.bongo_size_changed.connect(sizes.append)
+        panel._reject_restore()
+        self.assertEqual(panel.cfg["bongo_size"], 440)
+        self.assertEqual(panel.cfg["bongo_opacity"], 1.0)
+        self.assertEqual(panel.cfg["pet_count"], 2)
+        self.assertIn(440, sizes)
+
+    def test_flush_auto_save_commits_pending_pet_count(self):
+        panel = self._panel(embedded=True, auto_save=True)
+        counts = []
+        panel.pet_count_changed.connect(counts.append)
+        panel.pet_count.setValue(2)
+        panel.flush_auto_save()
+        self.assertEqual(counts, [2])
+        self.assertEqual(pet_config.load_config()["pet_count"], 2)
+
+    def test_toggle_pet_respects_bongo_only_mode(self):
+        class FakePet:
+            def __init__(self):
+                self.visible = False
+
+            def isVisible(self):
+                return self.visible
+
+            def setVisible(self, value):
+                self.visible = value
+
+            def raise_(self):
+                pass
+
+        class FakeBongo:
+            def __init__(self):
+                self.visible = False
+
+            def isVisible(self):
+                return self.visible
+
+            def set_enabled(self, on):
+                self.visible = bool(on)
+
+        labels = []
+        fake = SimpleNamespace(
+            cfg={"classic_enabled": False, "bongo_enabled": True},
+            pet=FakePet(),
+            extra_pets=[],
+            bongo=FakeBongo(),
+            act_visibility=SimpleNamespace(setText=labels.append),
+        )
+        fake.set_pet_visible = lambda vis: PetApp.set_pet_visible(fake, vis)
+        fake._pet_modes_shown = lambda: PetApp._pet_modes_shown(fake)
+        PetApp.set_pet_visible(fake, True)
+        self.assertFalse(fake.pet.visible)
+        self.assertTrue(fake.bongo.visible)
+        self.assertEqual(labels[-1], "隐藏")
+
+        PetApp.toggle_pet(fake)
+        self.assertFalse(fake.bongo.visible)
+        self.assertFalse(fake.pet.visible)
+        self.assertEqual(labels[-1], "显示")
 
 
 if __name__ == "__main__":

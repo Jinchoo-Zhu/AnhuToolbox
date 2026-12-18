@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPen,
+    QRegion,
 )
 from PySide6.QtWidgets import QWidget
 
@@ -98,17 +99,54 @@ class ColorPickerOverlay(QWidget):
         return self._live_timer.isActive()
 
     def color_at(self, point: QPoint) -> QColor | None:
-        if not self._image.rect().contains(point):
-            return None
-        return QColor(self._image.pixelColor(point))
+        return self._frame.color_at_local(point)
 
-    def _update_cursor(self, local_point: QPointF) -> None:
+    def _cursor_paint_rects(self, point: QPoint) -> list[QRect]:
+        if not self.rect().contains(point):
+            return []
+        rects = [
+            QRect(point.x() - 9, 0, 18, self.height()),
+            QRect(0, point.y() - 9, self.width(), 18),
+        ]
+        _cells, size = picker_magnifier_geometry(self._zoom)
+        target = self._magnifier_rect(size)
+        rects.append(
+            QRect(
+                target.x() - 8,
+                target.y() - 8,
+                max(target.width() + 16, 360),
+                target.height() + 55,
+            ).intersected(self.rect())
+        )
+        return rects
+
+    def _update_cursor(
+        self,
+        local_point: QPointF,
+        *,
+        full_repaint: bool = False,
+    ) -> None:
         point = local_point.toPoint()
         point.setX(max(0, min(self.width() - 1, point.x())))
         point.setY(max(0, min(self.height() - 1, point.y())))
-        if point != self._cursor:
-            self._cursor = point
+        if point == self._cursor and not full_repaint:
+            return
+        previous = self._cursor
+        self._cursor = point
+        if full_repaint:
             self.update()
+            return
+        region = QRegion()
+        for rect in (
+            *self._cursor_paint_rects(previous),
+            *self._cursor_paint_rects(point),
+        ):
+            if rect.isValid():
+                region = region.united(rect)
+        if region.isEmpty():
+            self.update()
+        else:
+            self.update(region)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -147,9 +185,11 @@ class ColorPickerOverlay(QWidget):
         if sync_cursor:
             global_point = QCursor.pos()
             self._update_cursor(
-                QPointF(global_point - frame.geometry.topLeft())
+                QPointF(global_point - frame.geometry.topLeft()),
+                full_repaint=True,
             )
-        self.update()
+        else:
+            self.update()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         self._update_cursor(event.position())
@@ -213,26 +253,32 @@ class ColorPickerOverlay(QWidget):
         painter.setPen(QPen(QColor("#F8FAFC"), 2))
         painter.setBrush(QColor("#111827"))
         painter.drawRoundedRect(target.adjusted(-2, -2, 2, 2), 7, 7)
-        half = cells // 2
-        source = QRect(
-            self._cursor.x() - half,
-            self._cursor.y() - half,
-            cells,
+        source_image, source, ratio = self._frame.magnifier_source(
+            self._cursor,
             cells,
         )
         painter.save()
         painter.setClipRect(target)
-        painter.drawImage(target, self._image, source)
+        if (
+            source_image is not None
+            and not source_image.isNull()
+            and source.isValid()
+        ):
+            painter.drawImage(target, source_image, source)
         painter.restore()
-        painter.setPen(QPen(QColor("#2B9AF3"), 2))
+        cell = size / max(1, source.width())
+        highlight = max(1.0, cell * ratio)
+        center = QRectF(target).center()
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        center = QRectF(
-            target.x() + half * self._zoom,
-            target.y() + half * self._zoom,
-            self._zoom,
-            self._zoom,
+        painter.setPen(QPen(QColor("#2B9AF3"), 2))
+        painter.drawRect(
+            QRectF(
+                center.x() - highlight / 2.0,
+                center.y() - highlight / 2.0,
+                highlight,
+                highlight,
+            )
         )
-        painter.drawRect(center)
 
     def _paint_color_badge(
         self,
@@ -267,8 +313,10 @@ class ColorPickerOverlay(QWidget):
     def paintEvent(self, event) -> None:
         del event
         painter = QPainter(self)
-        painter.drawImage(self.rect(), self._image)
+        if not self._frame.paint_desktop(painter, smooth=True):
+            painter.drawImage(self.rect(), self._image)
         if not self.rect().contains(self._cursor):
+            painter.end()
             return
 
         painter.setPen(QPen(QColor(43, 154, 243, 220), 1))

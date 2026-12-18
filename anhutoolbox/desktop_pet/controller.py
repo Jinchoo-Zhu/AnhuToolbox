@@ -534,7 +534,7 @@ class DesktopPetController(QObject):
             (panel.classic_enabled_changed, app._on_classic_enabled_changed),
             (panel.bongo_enabled_changed, app._on_bongo_enabled_changed),
             (panel.pet_count_changed, app._on_pet_count_changed),
-            (panel.launch_plugin_requested, app._launch_plugin),
+            (panel.launch_plugin_requested, self._launch_plugin_from_panel),
             (panel.settings_saved, settings_saved),
         )
         for signal, slot in connections:
@@ -546,6 +546,14 @@ class DesktopPetController(QObject):
         if app is None or app is not self._pet_app:
             return
         app._apply_settings()
+
+    def _launch_plugin_from_panel(self, pid):
+        """Close the modal settings center before opening a plugin window."""
+        center = getattr(self.window, "_settings_center_dialog", None)
+        if center is not None and center.isVisible():
+            center.accept()
+        if self._pet_app is not None:
+            self._pet_app._launch_plugin(pid)
 
     def sync_embedded_settings(self, panel):
         """Keep an open embedded pet panel attached to the live pet."""
@@ -595,12 +603,13 @@ class DesktopPetController(QObject):
         enabled = bool(enabled)
         self._flush_embedded_settings()
         cfg.set("desktop_pet.enabled", enabled)
-        cfg.save()
+        saved = bool(cfg.save())
         if enabled:
             self._start_pet()
         else:
             self._stop_pet()
         self._sync_menu()
+        return saved
 
     def _flush_embedded_settings(self):
         panel = self._embedded_settings_panel
