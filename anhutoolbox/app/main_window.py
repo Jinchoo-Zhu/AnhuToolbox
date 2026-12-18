@@ -13,7 +13,7 @@ from PySide6.QtCore import QProcess, Qt, QTimer, Signal, Slot
 import serial, serial.tools.list_ports
 
 from .sidebar import Sidebar
-from ..ui.panels import PresetPanel
+from ..ui.panels import PresetPanel, MAX_INTERVAL_MS
 from ..communication.workers import SerialReadWorker, TCPServerWorker, TCPClientWorker
 from ..communication.protocol_workers import MQTTWorker, WebSocketWorker
 from ..communication.protocol_pages import HTTPPage, MQTTPage, WebSocketPage
@@ -24,6 +24,7 @@ from ..communication.mqtt_broker import (
 from ..core.process_metrics import ProcessMetrics
 from ..core.process_guard import close_child_processes
 from ..ui.stream_views import StreamModeWorkspace
+from ..waveform.presets import VIEW_MODE_WAVEFORM
 from ..toolbox.pages import (
     TimestampTool, QRTool, BarcodeTool, JsonTool, BaseTool, RegexTool,
     DiffTool, SortTool, EncodeTool, ChecksumTool, AmountTool,
@@ -1451,6 +1452,9 @@ class MainWindow(QMainWindow):
             workspace.active_changed.connect(
                 lambda index, key=mode:
                 self._on_stream_workspace_active_changed(key, index))
+            workspace.layout_changed.connect(
+                lambda layout, active, key=mode:
+                self._on_stream_auto_layout_changed(key, layout, active))
             workspace.preset_toggled.connect(
                 lambda index, checked, key=mode:
                 self._on_stream_preset_toggled(key, index, checked))
@@ -1537,6 +1541,101 @@ class MainWindow(QMainWindow):
         page.log_panel.file_error.connect(
             lambda message, m=mode, i=index:
             self._on_stream_error(m, i, message))
+        worker = self._stream_worker_for(mode, index)
+        if worker is not None:
+            worker.set_rx_tap(
+                lambda data, source="", p=page:
+                p.feed_waveform(data, source))
+            self._sync_stream_worker_log_mode(mode, index)
+        page.view_mode_changed.connect(
+            lambda _mode, m=mode, i=index:
+            self._on_stream_view_mode_changed(m, i))
+        page.waveform_config_changed.connect(
+            lambda m=mode, i=index:
+            self._on_stream_waveform_config_changed(m, i))
+        if mode == "tcpserver":
+            self._update_tcp_server_sources(index)
+
+    def _sync_stream_worker_log_mode(self, mode, index):
+        worker = self._stream_worker_for(mode, index)
+        if worker is None:
+            return
+        enabled = True
+        workspace = self._stream_workspaces.get(mode)
+        if workspace is not None and index in workspace._pages:
+            enabled = (
+                workspace._pages[index].view_mode() != VIEW_MODE_WAVEFORM)
+        worker.set_log_enabled(enabled)
+
+    def _on_stream_view_mode_changed(self, mode, index):
+        self._sync_stream_worker_log_mode(mode, index)
+        if (
+            self.sidebar.current_mode == mode
+            and self._stream_workspaces[mode].active_index == index
+        ):
+            self._update_stream_layout_lock(mode)
+            self._update_stats()
+            self._update_stream_info_bar(
+                mode, index, self._stream_worker_for(mode, index))
+        self._project_autosave_soon()
+
+    def _on_stream_auto_layout_changed(self, mode, _layout, _active):
+        """Keep sidebar/state in sync when waveform focuses a single pane."""
+        workspace = self._stream_workspaces.get(mode)
+        if workspace is None:
+            return
+        old_index = self._stream_active_indices.get(mode, 0)
+        new_index = workspace.active_index
+        if new_index != old_index:
+            self._capture_stream_window(mode, old_index)
+        state = self._stream_workspace_state[mode]
+        state["layout"] = workspace.layout_mode
+        state["active_window"] = new_index + 1
+        self._stream_active_indices[mode] = new_index
+        if self.sidebar.current_mode == mode:
+            self.sidebar.set_stream_workspace_controls(
+                mode, workspace.layout_mode, new_index + 1)
+            if new_index != old_index:
+                config = _profile_dict(
+                    state["windows"][new_index].get("config"))
+                if config:
+                    self.sidebar.set_stream_window_config(mode, config)
+            self._update_stream_layout_lock(mode)
+            self._update_stats()
+            self._update_stream_info_bar(
+                mode, new_index, self._stream_worker_for(mode, new_index))
+        self._sync_stream_aliases()
+        self._project_autosave_soon()
+
+    def _update_stream_layout_lock(self, mode):
+        workspace = self._stream_workspaces.get(mode)
+        if workspace is None:
+            return
+        page = workspace.page(workspace.active_index)
+        locked = (
+            workspace.layout_mode == "single"
+            and page.view_mode() == VIEW_MODE_WAVEFORM
+        )
+        self.sidebar.set_stream_layout_locked(
+            mode, locked, "波形视图仅支持单窗口布局")
+
+    def _on_stream_waveform_config_changed(self, mode, index):
+        self._sync_stream_worker_log_mode(mode, index)
+        self._project_autosave_soon()
+
+    def _update_tcp_server_sources(self, index):
+        mode = "tcpserver"
+        workspace = self._stream_workspaces.get(mode)
+        if workspace is None or int(index) not in workspace._pages:
+            return
+        worker = self._stream_worker_for(mode, index)
+        sources = []
+        if worker is not None and worker.isRunning():
+            try:
+                sources = list(worker.client_sources)
+            except Exception:
+                sources = []
+        workspace._pages[int(index)].set_waveform_sources(sources)
 
     def _capture_stream_window(self, mode=None, index=None):
         if mode is None:
@@ -1581,7 +1680,10 @@ class MainWindow(QMainWindow):
             page,
             _profile_dict(stream.get("send")),
             _profile_dict(stream.get("log")),
+            _profile_dict(stream.get("waveform")),
+            preserve_waveform=True,
         )
+        self._sync_stream_worker_log_mode(mode, index)
         self.preset_panel.stop_loops()
         self._has_dtr_rts = bool(window.get("has_dtr_rts", False))
         preset_visible = bool(self._preset_visible_preference)
@@ -1610,7 +1712,10 @@ class MainWindow(QMainWindow):
             page,
             _profile_dict(stream.get("send")),
             _profile_dict(stream.get("log")),
+            _profile_dict(stream.get("waveform")),
+            preserve_waveform=True,
         )
+        self._sync_stream_worker_log_mode(mode, index)
         worker = self._stream_worker_for(mode, index)
         workspace.set_status(
             index, "已连接" if worker.isRunning() else "未连接")
@@ -1621,11 +1726,15 @@ class MainWindow(QMainWindow):
         layout = str(state.get("layout", "single")).lower()
         if layout not in workspace.LAYOUT_COUNTS:
             layout = "single"
-        active = max(
-            0, min(
-                workspace.LAYOUT_COUNTS[layout] - 1,
-                int(state.get("active_window", 1)) - 1,
-            ))
+        if layout == "single":
+            active = max(
+                0, min(3, int(state.get("active_window", 1)) - 1))
+        else:
+            active = max(
+                0, min(
+                    workspace.LAYOUT_COUNTS[layout] - 1,
+                    int(state.get("active_window", 1)) - 1,
+                ))
         workspace.set_layout(
             layout, active=active, emit=False)
         self._stream_active_indices[mode] = workspace.active_index
@@ -1635,6 +1744,7 @@ class MainWindow(QMainWindow):
             if index != workspace.active_index:
                 self._apply_stream_page_state(mode, index)
         self._apply_stream_window_state(mode, workspace.active_index)
+        self._update_stream_layout_lock(mode)
         self._sync_stream_aliases()
         worker = self._stream_worker_for(mode, workspace.active_index)
         running = self._stream_worker_running(worker)
@@ -1677,7 +1787,7 @@ class MainWindow(QMainWindow):
         if mode not in self._stream_workspaces:
             return
         workspace = self._stream_workspaces[mode]
-        current = self.sidebar.stream_active_window(mode) - 1
+        current = workspace.active_index
         count = workspace.LAYOUT_COUNTS.get(str(layout), 1)
         hidden_running = [
             index for index in range(count, 4)
@@ -2215,6 +2325,7 @@ class MainWindow(QMainWindow):
                 "timestamp": log.chk_timestamp.isChecked(),
                 "timeout": log.sp_timeout.value(),
             },
+            "waveform": page.waveform_config(),
         }
 
     def _snapshot_ui(self):
@@ -2346,14 +2457,17 @@ class MainWindow(QMainWindow):
             self.sidebar.set_project_warning("")
 
     @staticmethod
-    def _apply_stream_config(page, send_data, log_data):
+    def _apply_stream_config(
+            page, send_data, log_data, waveform_data=None, *,
+            preserve_waveform=False):
         send = page.send_bar
         log = page.log_panel
         d = _profile_dict(send_data)
         send.chk_crlf.setChecked(_profile_bool(d.get("crlf", True), True))
         send.chk_hex.setChecked(_profile_bool(d.get("hex_send", False), False))
         send.sp_interval.setValue(
-            _profile_int(d.get("interval", 1000), 1000, 5, 99999))
+            _profile_int(
+                d.get("interval", 1000), 1000, 5, MAX_INTERVAL_MS))
         checksum = str(d.get("checksum", "ModbusCRC16") or "ModbusCRC16")
         index = send.cb_checksum.findText(checksum)
         if index >= 0:
@@ -2374,9 +2488,14 @@ class MainWindow(QMainWindow):
             _profile_bool(g.get("timestamp", True), True))
         log.sp_timeout.setValue(
             _profile_int(g.get("timeout", 0), 0, 0, 9999))
+        page.apply_waveform_config(
+            _profile_dict(waveform_data),
+            reset_session=not preserve_waveform)
 
     def _load_stream_workspace_state(self, profile):
         self._reset_stream_workspace_state()
+        for workspace in self._stream_workspaces.values():
+            workspace.reset_waveform_focus()
         saved = _profile_dict(profile.get("stream_workspaces"))
         legacy_streams = _profile_dict(profile.get("streams"))
         legacy_send = _profile_dict(profile.get("send"))
@@ -2391,9 +2510,10 @@ class MainWindow(QMainWindow):
                     layout = "single"
                 count = self._stream_workspaces[mode].LAYOUT_COUNTS[layout]
                 state["layout"] = layout
+                max_window = 4 if layout == "single" else count
                 state["active_window"] = max(
                     1, min(
-                        count,
+                        max_window,
                         _profile_int(
                             source.get("active_window", 1), 1, 1, 4),
                     ))
@@ -2446,7 +2566,9 @@ class MainWindow(QMainWindow):
                     page,
                     _profile_dict(stream.get("send")),
                     _profile_dict(stream.get("log")),
+                    _profile_dict(stream.get("waveform")),
                 )
+                self._sync_stream_worker_log_mode(mode, index)
         for mode in ("serial", "tcpserver", "tcpclient"):
             if mode == self.sidebar.current_mode:
                 continue
@@ -2895,6 +3017,7 @@ class MainWindow(QMainWindow):
         timeout_s = self.sidebar.sp_client_timeout.value()
         if worker.isRunning():
             worker.stop()
+        self._update_tcp_server_sources(index)
         worker.set_client_timeout(timeout_s)
         worker.configure(port)
         worker.start()
@@ -3428,6 +3551,7 @@ class MainWindow(QMainWindow):
             index, "已启动 · 待连接")
         self._refresh_stream_connection_ui(
             "tcpserver", index)
+        self._update_tcp_server_sources(index)
         self.status_bar.showMessage(
             "窗口{} TCP服务器监听端口 {}".format(
                 index + 1, port), 3000)
@@ -3450,6 +3574,7 @@ class MainWindow(QMainWindow):
             index, "启动失败")
         self._refresh_stream_connection_ui(
             "tcpserver", index, "启动失败")
+        self._update_tcp_server_sources(index)
         self.status_bar.showMessage(
             "窗口{} TCP服务器启动失败: {}".format(
                 index + 1, message), 8000)
@@ -3498,6 +3623,7 @@ class MainWindow(QMainWindow):
         self._stream_workspaces["tcpserver"].set_status(
             index, "已启动 · 已连接")
         self._refresh_stream_connection_ui("tcpserver", index)
+        self._update_tcp_server_sources(index)
 
     def _on_stream_tcp_server_client_disconnected(
             self, index, host="", port=0):
@@ -3507,6 +3633,7 @@ class MainWindow(QMainWindow):
             if worker.client_addresses else "已启动 · 待连接")
         self._stream_workspaces["tcpserver"].set_status(index, status)
         self._refresh_stream_connection_ui("tcpserver", index)
+        self._update_tcp_server_sources(index)
 
     @Slot(int)
     def _on_tcp_server_started(self, port=0):
@@ -3551,6 +3678,8 @@ class MainWindow(QMainWindow):
                 pass
         if worker.isRunning():
             return False
+        if mode == "tcpserver":
+            self._update_tcp_server_sources(index)
         self._stream_workspaces[mode].set_status(index, "未连接")
         self._refresh_stream_connection_ui(mode, index, "未连接")
         return stopped is not False
@@ -3844,6 +3973,8 @@ class MainWindow(QMainWindow):
                     pass
             self._stream_workspaces[mode].set_status(
                 index, "未连接")
+            if mode == "tcpserver":
+                self._update_tcp_server_sources(index)
         self._stream_pages = {
             mode: workspace.active_page
             for mode, workspace in self._stream_workspaces.items()

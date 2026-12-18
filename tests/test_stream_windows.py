@@ -72,6 +72,27 @@ class StreamWindowTests(unittest.TestCase):
                 workspace.deleteLater()
                 APP.processEvents()
 
+    def test_send_interval_spinbox_shows_six_digits(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = self._window(temp)
+            try:
+                send = window.send_bar
+                spin = send.sp_interval
+                self.assertGreaterEqual(spin.maximum(), 999999)
+                spin.setValue(999999)
+                APP.processEvents()
+                self.assertEqual(spin.value(), 999999)
+                self.assertEqual(spin.text(), "999999")
+                self.assertGreaterEqual(
+                    spin.lineEdit().width(),
+                    spin.fontMetrics().horizontalAdvance("999999"))
+                page = window._stream_workspaces["serial"].page(0)
+                MainWindow._apply_stream_config(
+                    page, {"interval": 999999}, {})
+                self.assertEqual(spin.value(), 999999)
+            finally:
+                self._close(window)
+
     def test_dual_and_quad_layouts_keep_independent_page_state(self):
         with tempfile.TemporaryDirectory() as temp:
             window = self._window(temp)

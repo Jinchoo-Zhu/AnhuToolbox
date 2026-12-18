@@ -582,6 +582,7 @@ class LogPanel(QWidget):
 # 避免"界面填不进 5ms 以下, 但配置文件里塞了 1 就真按 1ms 跑"的不一致。
 # (5ms 是实测能稳定成帧的下限: 再小会被 Qt 定时器分辨率 + 串口线时吃掉)
 MIN_INTERVAL_MS = 5
+MAX_INTERVAL_MS = 999999
 
 # 定时器"提前量容忍"(ms): Qt 的单次定时器偶尔会早零点几毫秒醒来, 只差这一点点
 # 就当成到点直接发, 免得白醒一次再补一次定时(每次白醒要多吃约 1ms 的误差)。
@@ -791,14 +792,17 @@ class SendBar(QWidget):
         self.chk_repeat.toggled.connect(self._on_repeat)
         r3.addWidget(self.chk_repeat)
         r3.addWidget(QLabel("间隔(ms):"))
-        self.sp_interval = IntervalSpinBox(MIN_INTERVAL_MS, 99999)
+        self.sp_interval = IntervalSpinBox(MIN_INTERVAL_MS, MAX_INTERVAL_MS)
         self.sp_interval.setValue(1000)
         self.sp_interval.setSingleStep(MIN_INTERVAL_MS)
         self.sp_interval.setToolTip(
             "定时发送的间隔(ms), 最小 {}ms\n".format(MIN_INTERVAL_MS) +
             "填得比 {}ms 小会提示并自动改回 {}ms\n".format(MIN_INTERVAL_MS, MIN_INTERVAL_MS) +
             "实际能跑多快还取决于串口波特率和从机响应速度")
-        self.sp_interval.setEnabled(False); self.sp_interval.setFixedWidth(70)
+        self.sp_interval.setEnabled(False)
+        six_digit_width = self.sp_interval.fontMetrics().horizontalAdvance(
+            str(MAX_INTERVAL_MS))
+        self.sp_interval.setFixedWidth(max(96, six_digit_width + 48))
         # 运行中改间隔立刻生效; 以前改完要重新勾一次「定时发送」才起作用
         self.sp_interval.valueChanged.connect(self.update_interval)
         r3.addWidget(self.sp_interval)

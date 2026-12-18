@@ -3,6 +3,7 @@ pyserial==3.5
 qrcode==8.2
 python-barcode==0.16.1
 pillow==12.3.0
+numpy==2.5.5
 rapidocr==3.10.1
 onnxruntime==1.32.0
 paho-mqtt==2.2.0

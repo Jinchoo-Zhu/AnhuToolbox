@@ -23,6 +23,24 @@ FRAME_MAX_BYTES = 512
 FRAME_MAX_HOLD_S = 0.05
 
 
+def _dispatch_rx(worker, data: bytes, source: str = ""):
+    """Forward a received frame to the optional tap and the log signal.
+
+    The tap runs synchronously in the reader thread (used by the waveform
+    session for low-latency parsing).  Failures in the tap must never kill
+    the read loop.  ``data_received`` is emitted only while logging is
+    enabled so waveform-only view mode can avoid building huge log buffers.
+    """
+    tap = getattr(worker, "_rx_tap", None)
+    if tap is not None:
+        try:
+            tap(data, source)
+        except Exception:
+            pass
+    if getattr(worker, "_log_enabled", True):
+        worker.data_received.emit(data)
+
+
 def _send_all(sock, data, timeout=5.0):
     """在非阻塞 socket 上发送完整数据，避免 sendall 抛 BlockingIOError
     被误判成断线（导致数据截断、连接被断开）。"""
@@ -58,6 +76,14 @@ class SerialReadWorker(QThread):
         self._running = False
         self._stopping = False
         self._stop_event = threading.Event()
+        self._rx_tap = None
+        self._log_enabled = True
+
+    def set_rx_tap(self, callback):
+        self._rx_tap = callback if callable(callback) else None
+
+    def set_log_enabled(self, enabled):
+        self._log_enabled = bool(enabled)
 
     def set_serial(self, ser: serial.Serial | None):
         # 保留外部设置的 timeout (作为无数据时的最大等待, 保证线程可退出)
@@ -148,7 +174,7 @@ class SerialReadWorker(QThread):
                 try:
                     data = self._read_frame(ser)
                     if data:
-                        self.data_received.emit(data)
+                        _dispatch_rx(self, data, "")
                 except serial.SerialException as e:
                     self._running = False
                     self.error_occurred.emit(str(e))
@@ -199,6 +225,14 @@ class TCPServerWorker(QThread):
         # 是否正在主动关闭服务器. 该期间内清理客户端不发 client_* / log_message,
         # 否则会覆盖主线程已经设置好的"未连接"状态文字和状态栏消息.
         self._stopping = False
+        self._rx_tap = None
+        self._log_enabled = True
+
+    def set_rx_tap(self, callback):
+        self._rx_tap = callback if callable(callback) else None
+
+    def set_log_enabled(self, enabled):
+        self._log_enabled = bool(enabled)
 
     def configure(self, port: int):
         self._port = port
@@ -214,6 +248,13 @@ class TCPServerWorker(QThread):
     @property
     def client_addresses(self):
         return list(self._client_addrs.values())
+
+    @property
+    def client_sources(self):
+        return [
+            "{}:{}".format(addr[0], addr[1])
+            for addr in self._client_addrs.values()
+        ]
 
     def send(self, data: bytes):
         dead = []
@@ -283,7 +324,12 @@ class TCPServerWorker(QThread):
                             if first:
                                 frame, alive = self._read_client_frame(c, first)
                                 if frame:
-                                    self.data_received.emit(frame)
+                                    source = ""
+                                    addr = self._client_addrs.get(id(c))
+                                    if addr is not None:
+                                        source = "{}:{}".format(
+                                            addr[0], addr[1])
+                                    _dispatch_rx(self, frame, source)
                                 if not alive:
                                     self._remove_client(c)
                                 else:
@@ -447,6 +493,14 @@ class TCPClientWorker(QThread):
         self._retry_interval_s = 1.0
         # "尚未连接"提示限频时间戳: 重复发送/循环 tick 高频触发时不刷屏
         self._last_notify_s = 0.0
+        self._rx_tap = None
+        self._log_enabled = True
+
+    def set_rx_tap(self, callback):
+        self._rx_tap = callback if callable(callback) else None
+
+    def set_log_enabled(self, enabled):
+        self._log_enabled = bool(enabled)
 
     def configure(self, host: str, port: int, local_port: int = 0):
         self._host = host
@@ -550,7 +604,7 @@ class TCPClientWorker(QThread):
                     if first:
                         frame, alive = self._read_frame(first)
                         if frame:
-                            self.data_received.emit(frame)
+                            _dispatch_rx(self, frame, "")
                         if not alive:
                             self.log_message.emit("Remote disconnected")
                             self.disconnected.emit()

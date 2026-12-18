@@ -23,6 +23,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
+from anhutoolbox.core.version import __version__
 from anhutoolbox.screenshot.cli import (
     CliUsageError,
     EXIT_CANCELLED,
@@ -229,7 +230,8 @@ class CliOutputStreamTests(unittest.TestCase):
             code = run_cli(["version"])
             installer.assert_called_once()
         self.assertEqual(code, EXIT_OK)
-        self.assertEqual(installed[0].getvalue(), "AnhuToolbox 1.2.2\n")
+        self.assertEqual(
+            installed[0].getvalue(), f"AnhuToolbox {__version__}\n")
 
     def test_existing_capture_streams_are_not_replaced(self) -> None:
         output = io.StringIO()
@@ -521,7 +523,10 @@ class ScreenshotCliTests(unittest.TestCase):
         with redirect_stdout(out):
             code = run_cli(["version", "--json"])
         self.assertEqual(code, EXIT_OK)
-        self.assertEqual(json.loads(out.getvalue()), {"ok": True, "version": "1.2.2"})
+        self.assertEqual(
+            json.loads(out.getvalue()),
+            {"ok": True, "version": __version__},
+        )
 
     def test_main_entry_point_handles_version_before_building_gui(self) -> None:
         project_root = Path(__file__).resolve().parents[1]
@@ -541,7 +546,7 @@ class ScreenshotCliTests(unittest.TestCase):
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertEqual(
             json.loads(process.stdout),
-            {"ok": True, "version": "1.2.2"},
+            {"ok": True, "version": __version__},
         )
 
     def test_rect_parser_validates_shape(self) -> None:
@@ -809,7 +814,7 @@ class CommandServiceTests(unittest.TestCase):
         window = _FakeWindow()
         status = handle_window_command(window, "status", {})
         self.assertTrue(status["running"])
-        self.assertEqual(status["version"], "1.2.2")
+        self.assertEqual(status["version"], __version__)
         self.assertEqual(status["pins"], 0)
 
         handle_window_command(window, "capture", {})
@@ -1000,7 +1005,8 @@ class CommandServiceTests(unittest.TestCase):
             )
             self.assertTrue(response["ok"])
             self.assertEqual(response["id"], "status-1")
-            self.assertEqual(response["data"]["version"], "1.2.2")
+            self.assertEqual(
+                response["data"]["version"], __version__)
         finally:
             service.close()
 

@@ -1149,6 +1149,14 @@ class Sidebar(QWidget):
         window_label.setVisible(visible)
         window_combo.setVisible(visible)
 
+    def set_stream_layout_locked(self, mode, locked, tooltip=""):
+        layout_combo = self._stream_layout_combos.get(mode)
+        if layout_combo is None:
+            return
+        locked = bool(locked)
+        layout_combo.setEnabled(not locked)
+        layout_combo.setToolTip(str(tooltip) if locked else "")
+
     def stream_layout(self, mode):
         combo = self._stream_layout_combos.get(mode)
         return combo.currentData() if combo is not None else "single"
