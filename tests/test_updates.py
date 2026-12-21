@@ -299,8 +299,15 @@ class UpdateTests(unittest.TestCase):
         dialog.background_requested.connect(lambda: backgrounded.append(1))
         try:
             self.assertEqual(dialog.background_button.text(), "后台更新")
+            self.assertIn(
+                "#0078D4", dialog.background_button.styleSheet())
             dialog.show()
             APP.processEvents()
+            dialog.background_button.clearFocus()
+            APP.processEvents()
+            image = dialog.background_button.grab().toImage()
+            color = image.pixelColor(4, image.height() // 2)
+            self.assertGreater(color.blue(), color.red())
             dialog.background_button.click()
             APP.processEvents()
             self.assertTrue(dialog.isHidden())

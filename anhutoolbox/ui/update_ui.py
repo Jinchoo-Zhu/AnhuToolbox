@@ -105,6 +105,16 @@ class UpdateDownloadDialog(QDialog):
         buttons.addStretch()
         self.background_button = QPushButton("后台更新")
         self.background_button.setToolTip("隐藏下载窗口，继续在后台下载")
+        # 明确使用主按钮样式：不要依赖对话框 :default 状态，
+        # 否则窗口失去焦点后会退回普通灰色按钮。
+        self.background_button.setStyleSheet(
+            "QPushButton{background:#0078D4;color:#FFFFFF;"
+            "border:1px solid #005A9E;font-weight:600;}"
+            "QPushButton:hover{background:#106EBE;border-color:#106EBE;}"
+            "QPushButton:pressed{background:#005A9E;border-color:#005A9E;}"
+            "QPushButton:disabled{background:#B8D9F5;color:#FFFFFF;"
+            "border-color:#B8D9F5;}"
+        )
         self.background_button.clicked.connect(self._move_to_background)
         buttons.addWidget(self.background_button)
         self.cancel_button = QPushButton("取消")
