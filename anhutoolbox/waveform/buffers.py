@@ -123,6 +123,22 @@ class WaveformBuffer:
     def latest_values(self) -> list[float]:
         return list(self.last_values)
 
+    def sample_at(self, index: int):
+        """Return (timestamp, values) for one absolute frame index."""
+        if self._length <= 0 or self.channel_count <= 0:
+            return None
+        index = int(index)
+        if index < self.base_index or index >= self._total:
+            return None
+        offset = index - self.base_index
+        return (
+            float(self._times[offset]),
+            [
+                float(self._values[channel, offset])
+                for channel in range(self.channel_count)
+            ],
+        )
+
     def snapshot(self):
         """Full stored range copy for export (no decimation)."""
 

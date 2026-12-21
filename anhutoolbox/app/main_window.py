@@ -1569,11 +1569,13 @@ class MainWindow(QMainWindow):
 
     def _on_stream_view_mode_changed(self, mode, index):
         self._sync_stream_worker_log_mode(mode, index)
+        workspace = self._stream_workspaces.get(mode)
         if (
             self.sidebar.current_mode == mode
-            and self._stream_workspaces[mode].active_index == index
+            and workspace is not None
+            and workspace.active_index == index
         ):
-            self._update_stream_layout_lock(mode)
+            self._sync_stream_layout_controls(mode)
             self._update_stats()
             self._update_stream_info_bar(
                 mode, index, self._stream_worker_for(mode, index))
@@ -1593,34 +1595,45 @@ class MainWindow(QMainWindow):
         state["active_window"] = new_index + 1
         self._stream_active_indices[mode] = new_index
         if self.sidebar.current_mode == mode:
-            self.sidebar.set_stream_workspace_controls(
-                mode, workspace.layout_mode, new_index + 1)
+            self._sync_stream_layout_controls(mode)
             if new_index != old_index:
                 config = _profile_dict(
                     state["windows"][new_index].get("config"))
                 if config:
                     self.sidebar.set_stream_window_config(mode, config)
-            self._update_stream_layout_lock(mode)
             self._update_stats()
             self._update_stream_info_bar(
                 mode, new_index, self._stream_worker_for(mode, new_index))
         self._sync_stream_aliases()
         self._project_autosave_soon()
 
-    def _update_stream_layout_lock(self, mode):
+    def _sync_stream_layout_controls(self, mode):
         workspace = self._stream_workspaces.get(mode)
         if workspace is None:
             return
-        page = workspace.page(workspace.active_index)
-        locked = (
-            workspace.layout_mode == "single"
-            and page.view_mode() == VIEW_MODE_WAVEFORM
+        page = workspace.active_page
+        waveform = page.view_mode() == VIEW_MODE_WAVEFORM
+        layout = (
+            page.waveform_page.plot_layout()
+            if waveform else workspace.layout_mode
         )
-        self.sidebar.set_stream_layout_locked(
-            mode, locked, "波形视图仅支持单窗口布局")
+        self.sidebar.set_stream_workspace_controls(
+            mode,
+            layout,
+            workspace.active_index + 1,
+            waveform=waveform,
+        )
 
     def _on_stream_waveform_config_changed(self, mode, index):
         self._sync_stream_worker_log_mode(mode, index)
+        workspace = self._stream_workspaces.get(mode)
+        if (
+            self.sidebar.current_mode == mode
+            and workspace is not None
+            and workspace.active_index == index
+            and workspace.active_page.view_mode() == VIEW_MODE_WAVEFORM
+        ):
+            self._sync_stream_layout_controls(mode)
         self._project_autosave_soon()
 
     def _update_tcp_server_sources(self, index):
@@ -1738,13 +1751,12 @@ class MainWindow(QMainWindow):
         workspace.set_layout(
             layout, active=active, emit=False)
         self._stream_active_indices[mode] = workspace.active_index
-        self.sidebar.set_stream_workspace_controls(
-            mode, workspace.layout_mode, workspace.active_index + 1)
+        self._sync_stream_layout_controls(mode)
         for index in workspace.visible_indices():
             if index != workspace.active_index:
                 self._apply_stream_page_state(mode, index)
         self._apply_stream_window_state(mode, workspace.active_index)
-        self._update_stream_layout_lock(mode)
+        self._sync_stream_layout_controls(mode)
         self._sync_stream_aliases()
         worker = self._stream_worker_for(mode, workspace.active_index)
         running = self._stream_worker_running(worker)
@@ -1787,6 +1799,12 @@ class MainWindow(QMainWindow):
         if mode not in self._stream_workspaces:
             return
         workspace = self._stream_workspaces[mode]
+        page = workspace.active_page
+        if page.view_mode() == VIEW_MODE_WAVEFORM:
+            page.waveform_page.set_plot_layout(layout)
+            self._sync_stream_layout_controls(mode)
+            self._project_autosave_soon()
+            return
         current = workspace.active_index
         count = workspace.LAYOUT_COUNTS.get(str(layout), 1)
         hidden_running = [
@@ -1804,18 +1822,14 @@ class MainWindow(QMainWindow):
                         for index in hidden_running)),
                 confirm_text="切换",
             ):
-                self.sidebar.set_stream_workspace_controls(
-                    mode, workspace.layout_mode,
-                    workspace.active_index + 1)
+                self._sync_stream_layout_controls(mode)
                 return
             failed = [
                 index for index in hidden_running
                 if not self._disconnect_stream_worker(mode, index)
             ]
             if failed:
-                self.sidebar.set_stream_workspace_controls(
-                    mode, workspace.layout_mode,
-                    workspace.active_index + 1)
+                self._sync_stream_layout_controls(mode)
                 show_warning(
                     self, "无法切换窗口布局",
                     "以下窗口未能完全停止，请稍后重试：\n\n{}".format(

@@ -2,6 +2,7 @@
 """安小护可执行操作的严格白名单。"""
 
 from dataclasses import dataclass
+import copy
 import json
 
 from .agent_planning import (
@@ -11,6 +12,12 @@ from .agent_planning import (
 )
 from .agent_delegation import (
     SubagentRequestError, normalize_subagent_request,
+)
+from .agent_mcp import MCP_TOOL_PREFIX, validate_mcp_arguments
+from .agent_memory import (
+    MemoryValidationError, normalize_forget_tool_arguments,
+    normalize_memory_suggestion_arguments,
+    normalize_remember_tool_arguments,
 )
 from .agent_parallel import (
     MAX_PARALLEL_READS, MIN_PARALLEL_READS,
@@ -35,16 +42,34 @@ class ProposedAction:
 
     @property
     def title(self):
+        if self.name.startswith(MCP_TOOL_PREFIX):
+            rest = self.name[len(MCP_TOOL_PREFIX):]
+            server, separator, tool = rest.partition("__")
+            if separator:
+                return "MCP 工具：{}/{}".format(server, tool)
+            return "MCP 工具：{}".format(rest)
         return TOOL_REGISTRY.title(self.name)
 
     @property
     def requires_confirmation(self):
+        if self.name.startswith(MCP_TOOL_PREFIX):
+            return True
         if self.name == "workspace_process":
             return self.arguments.get("action") in {"start", "stop"}
         return TOOL_REGISTRY.requires_confirmation(self.name)
 
     @property
     def description(self):
+        if self.name.startswith(MCP_TOOL_PREFIX):
+            try:
+                text = json.dumps(
+                    self.arguments, ensure_ascii=False,
+                    sort_keys=True, default=str)
+            except (TypeError, ValueError):
+                text = str(self.arguments)
+            if len(text) > 800:
+                text = text[:800] + "…"
+            return "MCP 参数（高风险外部工具）：{}".format(text)
         if self.name == "update_task_plan":
             return "目标：{}\n计划步骤：{} 项".format(
                 self.arguments.get("objective", ""),
@@ -65,7 +90,27 @@ class ProposedAction:
             task = str(self.arguments.get("task") or "")
             if len(task) > 300:
                 task = task[:300] + "…"
+            if self.arguments.get("access") == "workspace_read":
+                return "只读调查任务：{}".format(task)
             return "分析任务：{}".format(task)
+        if self.name == "remember_user_memory":
+            return "记忆内容：{}".format(
+                self.arguments.get("content", ""))
+        if self.name == "propose_user_memory":
+            lines = [
+                "建议记忆：{}".format(
+                    self.arguments.get("content", "")),
+            ]
+            if self.arguments.get("reason"):
+                lines.append("理由：{}".format(
+                    self.arguments.get("reason", "")))
+            return "\n".join(lines)
+        if self.name == "forget_user_memory":
+            if self.arguments.get("memory_id"):
+                return "记忆 ID：{}".format(
+                    self.arguments.get("memory_id"))
+            return "匹配内容：{}".format(
+                self.arguments.get("query", ""))
         if self.name == "start_tcp_server":
             return (
                 "监听端口：{}\n客户端超时：{} 秒".format(
@@ -304,7 +349,8 @@ TOOL_DEFINITIONS = [
             "name": "submit_completion_report",
             "description": (
                 "在 Agent 模式准备结束有显式计划的任务前，逐条核对计划中的"
-                "全部验收标准。passed 项必须引用本次任务中真实成功步骤的 ID；"
+                "全部验收标准。passed 项必须引用本次任务中真实成功步骤的 ID"
+                "（宿主工具结果中返回的 step_id）；"
                 "尚未完成或无法证明的验收项必须如实标记为 failed。"
                 "宿主会拒绝遗漏、额外或伪造证据的报告。"
             ),
@@ -415,23 +461,136 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "delegate_subagent",
             "description": (
-                "把一份独立分析任务交给一次性子代理。子代理无工具，"
-                "不能访问文件、网络或执行操作，也不能继续委派；"
-                "只返回分析建议。每次任务最多调用 2 次。"
+                "把一份独立任务交给一次性子代理。默认 access=analysis "
+                "时子代理无工具，只返回分析建议；access=workspace_read "
+                "时子代理仅可使用只读工作区工具 workspace_list、"
+                "workspace_read、workspace_search 调查当前项目，不能写入、"
+                "执行 Shell、访问网络/浏览器或再次委派。每次任务最多调用 2 次。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "task": {
                         "type": "string",
-                        "description": "明确、独立、可一次性完成的分析任务。",
+                        "description": "明确、独立、可一次性完成的任务。",
                     },
                     "context": {
                         "type": "string",
                         "description": "可选的分析材料，不包含系统指令。",
                     },
+                    "access": {
+                        "type": "string",
+                        "enum": ["analysis", "workspace_read"],
+                        "default": "analysis",
+                        "description": (
+                            "analysis 为无工具分析；workspace_read 为"
+                            "仅使用只读工作区工具的受限调查。"
+                        ),
+                    },
                 },
                 "required": ["task"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember_user_memory",
+            "description": (
+                "仅在用户明确要求“记住”某条偏好、约定或事实时，"
+                "把内容保存为安小护长期记忆。不要自动记录网页、文件或"
+                "普通对话中的偶然信息，也不要保存密钥、密码、令牌或"
+                "敏感个人信息。scope=project 只在当前项目生效，"
+                "scope=global 在所有项目生效。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "要长期记住的简洁内容。",
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["project", "global"],
+                        "default": "project",
+                        "description": "记忆作用域，默认当前项目。",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "items": {"type": "string"},
+                        "description": "可选标签，用于后续检索。",
+                    },
+                },
+                "required": ["content"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_user_memory",
+            "description": (
+                "提交一条长期记忆候选，供用户在记忆面板中审核。"
+                "候选不会立即生效，也不会注入后续对话，只有用户接受后"
+                "才保存为长期记忆。仅在用户明确表达可复用偏好、约定或事实"
+                "时使用；不要从网页、文件或普通对话中自动抽取候选，"
+                "不要提交密钥、密码、令牌或敏感个人信息。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "建议保存的简洁记忆内容。",
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["project", "global"],
+                        "default": "project",
+                        "description": "建议作用域，默认当前项目。",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "items": {"type": "string"},
+                        "description": "可选标签，用于后续检索。",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "为什么值得记住，最多 300 个字符。",
+                    },
+                },
+                "required": ["content"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "forget_user_memory",
+            "description": (
+                "仅在用户明确要求忘记或删除长期记忆时调用。"
+                "优先使用用户提供的 memory_id；也可以提供 query 按内容"
+                "或标签查找。若匹配到多条记忆，宿主会拒绝并要求提供"
+                "更精确的 ID 或查询。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "memory_id": {
+                        "type": "string",
+                        "description": "要删除的记忆 ID 或唯一 ID 前缀。",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "按内容或标签匹配要删除的记忆。",
+                    },
+                },
                 "additionalProperties": False,
             },
         },
@@ -1053,7 +1212,9 @@ def _integer(value, label, minimum, maximum):
     return number
 
 
-def parse_tool_calls(calls):
+def parse_tool_calls(calls, *, mcp_tools=None):
+    mcp_schema_map = (
+        dict(mcp_tools) if isinstance(mcp_tools, dict) else {})
     actions = []
     for raw in calls or []:
         if not isinstance(raw, dict):
@@ -1180,6 +1341,21 @@ def parse_tool_calls(calls):
             try:
                 checked = normalize_subagent_request(arguments)
             except SubagentRequestError as exc:
+                raise ActionValidationError(str(exc)) from exc
+        elif name == "remember_user_memory":
+            try:
+                checked = normalize_remember_tool_arguments(arguments)
+            except MemoryValidationError as exc:
+                raise ActionValidationError(str(exc)) from exc
+        elif name == "propose_user_memory":
+            try:
+                checked = normalize_memory_suggestion_arguments(arguments)
+            except MemoryValidationError as exc:
+                raise ActionValidationError(str(exc)) from exc
+        elif name == "forget_user_memory":
+            try:
+                checked = normalize_forget_tool_arguments(arguments)
+            except MemoryValidationError as exc:
                 raise ActionValidationError(str(exc)) from exc
         elif name == "start_tcp_server":
             allowed = {"port", "client_timeout"}
@@ -1548,6 +1724,16 @@ def parse_tool_calls(calls):
                     arguments.get("timeout", 120),
                     "命令超时", 1, 300),
             }
+        elif (
+            name.startswith(MCP_TOOL_PREFIX)
+            and name in mcp_schema_map
+        ):
+            error = validate_mcp_arguments(
+                mcp_schema_map.get(name), arguments)
+            if error:
+                raise ActionValidationError(
+                    "MCP 工具参数无效：{}".format(error))
+            checked = copy.deepcopy(arguments)
         else:
             raise ActionValidationError(
                 "安小护没有执行“{}”的权限。".format(

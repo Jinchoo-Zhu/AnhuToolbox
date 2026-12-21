@@ -13,21 +13,22 @@ from dataclasses import replace
 from datetime import datetime
 
 from PySide6.QtCore import (
-    QFileInfo, QPoint, QProcess, QRectF, QSize, QThread, QTimer, Qt,
-    QUrl, Signal,
+    Property, QEasingCurve, QEvent, QFileInfo, QPoint, QPointF, QProcess,
+    QPropertyAnimation, QRectF, QSize, QThread, QTimer, Qt, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QKeySequence,
-    QPainter, QPainterPath, QPen, QPixmap, QTextBlockFormat, QTextCharFormat,
-    QTextCursor, QTextDocument, QTextFrameFormat, QTextLength, QTextTable,
+    QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon,
+    QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QTextBlockFormat,
+    QTextCharFormat, QTextCursor, QTextDocument, QTextFrameFormat,
+    QTextLength, QTextTable,
 )
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
     QFileDialog, QFileIconProvider, QFormLayout, QFrame, QGridLayout,
     QHBoxLayout,
     QLabel, QLineEdit, QStyle,
     QLayout, QMenu, QPlainTextEdit, QPushButton, QScrollArea,
-    QSizePolicy, QSlider, QSpinBox,
+    QSizePolicy, QSlider, QSpinBox, QStyledItemDelegate,
     QTextBrowser, QToolButton,
     QVBoxLayout, QWidget,
 )
@@ -41,12 +42,9 @@ from ..app.ai_profiles import (
 )
 from ..ui.dialogs import ask_yes_no, get_text, show_information, show_warning
 from ..core.path_actions import reveal_path
-from ..ui.styles import prepare_menu
+from ..ui.styles import _find_assets_dir, prepare_menu
 from ..ui.ui_tokens import (
-    COLOR_BORDER, COLOR_PRIMARY,
-    COLOR_PRIMARY_SOFT, COLOR_SURFACE,
-    COLOR_SURFACE_HOVER, COLOR_SURFACE_SUBTLE, COLOR_TEXT,
-    COLOR_TEXT_MUTED, COLOR_TEXT_SECONDARY, CONTROL_HEIGHT,
+    COLOR_TEXT_SECONDARY, CONTROL_HEIGHT,
 )
 from .actions import (
     ActionValidationError, parse_tool_calls, tool_definitions,
@@ -57,28 +55,58 @@ from .agent_models import (
     AgentStepStatus, AgentVerificationStatus,
 )
 from .agent_policy import (
+    AUTONOMY_AUTONOMOUS,
+    AUTONOMY_DESCRIPTIONS,
+    AUTONOMY_LABELS,
+    AUTONOMY_LEVELS,
+    AUTONOMY_STANDARD,
     INTERACTION_MODE_AGENT,
     INTERACTION_MODE_LABELS,
     INTERACTION_MODE_PLAN,
     INTERACTION_MODES,
     PERMISSION_SCOPE_FULL,
     PERMISSION_SCOPE_LABELS,
+    PERMISSION_SCOPE_READONLY,
     PERMISSION_SCOPE_WORKSPACE,
     PERMISSION_SCOPES,
+    TOOL_RISK_DESCRIPTIONS,
+    TOOL_RISK_LABELS,
+    TOOL_RISKS,
     AgentPolicyError,
     allowed_tool_names,
+    approval_required,
     ensure_tool_allowed,
     interaction_mode as settings_interaction_mode,
+    is_mcp_tool_name,
+    normalize_autonomy,
     normalize_interaction_mode,
     normalize_permission_scope,
     permission_scope as settings_permission_scope,
+    tool_risk,
 )
 from .agent_delegation import (
     MAX_DELEGATIONS_PER_RUN, MAX_SUBAGENT_RESPONSE_CHARS,
-    SUBAGENT_SYSTEM_PROMPT, SubagentRequestError,
-    build_subagent_history, normalize_subagent_request,
+    MAX_SUBAGENT_TOOL_CALLS, MAX_SUBAGENT_TOOL_CALLS_PER_TURN,
+    MAX_SUBAGENT_TOOL_ROUNDS, SUBAGENT_ACCESS_ANALYSIS,
+    SUBAGENT_ACCESS_WORKSPACE_READ, SUBAGENT_READ_TOOL_NAMES,
+    SubagentRequestError,
+    build_subagent_history, limit_subagent_observation,
+    normalize_subagent_request, subagent_access,
+    subagent_system_prompt, subagent_tool_call_message,
+    subagent_tool_result_message,
 )
 from .agent_context import build_workspace_context
+from .agent_memory import (
+    DEFAULT_PROMPT_MEMORY_CHARS, DEFAULT_PROMPT_MEMORY_LIMIT,
+    MEMORY_SCOPE_GLOBAL, MEMORY_SCOPE_PROJECT, MemoryValidationError,
+    find_memories_to_forget, format_memory_context, memory_scope_label,
+    memory_suggestion_to_dict, memory_to_dict,
+    parse_remember_command,
+)
+from .agent_mcp import McpManager, McpToolCallWorker
+from .mcp_ui import McpServersDialog
+from .agent_plugins import AnxiaohuPluginManager, PluginError
+from .plugin_ui import PluginsDialog
 from .agent_orchestrator import AgentOrchestrator
 from .agent_parallel import ParallelReadWorker
 from .agent_planning import (
@@ -98,6 +126,7 @@ from .agent_review import (
 )
 from .agent_runtime import (
     AgentRuntimeError,
+    execute_readonly_workspace,
     file_revision,
     normalize_workspace_root,
     resolve_workspace_path,
@@ -111,6 +140,7 @@ from .client import (
     AIChatConfig, AIChatWorker, ModelListWorker, build_system_prompt,
     estimate_tokens,
 )
+from .memory_ui import MemoryDialog
 from .store import AIChatStore
 from .tool_registry import TOOL_REGISTRY, ToolExecutor
 
@@ -128,6 +158,9 @@ _MAX_SEMANTIC_REVIEW_RETRIES = 2
 _MAX_SEMANTIC_REVIEW_REPAIRS = 2
 _WRITE_GUARD_KEY = "_anhu_expected_file_sha256"
 _USER_BUBBLE_COMFORTABLE_RATIO = 0.72
+_MESSAGE_COLUMN_RATIO = 0.80
+_MESSAGE_COLUMN_MIN = 640
+_MESSAGE_COLUMN_MAX = 1280
 _CHAT_BODY_PIXEL_SIZE = 14
 _USER_BUBBLE_LINE_HEIGHT_PERCENT = 150
 _USER_BUBBLE_TOP_PADDING = 10
@@ -148,6 +181,295 @@ _CHAT_FONT_FAMILIES = [
     "Microsoft YaHei UI",
     "Segoe UI",
 ]
+_CHAT_CANVAS = "#FAF9F6"
+_CHAT_TEXT = "#242321"
+_CHAT_TEXT_SECONDARY = "#5D5A54"
+_CHAT_TEXT_MUTED = "#7D7A73"
+_CHAT_BORDER = "#E5E1D8"
+_CHAT_BORDER_STRONG = "#D5D0C5"
+_CHAT_HOVER = "#F1EFE9"
+_CHAT_USER_BUBBLE = "#F0EEE8"
+_CHAT_ACCENT = "#B4572F"
+_CHAT_CODE_BG = "#1E1D1A"
+_CHAT_CODE_BORDER = "#33302A"
+_MODEL_ARROW = os.path.join(
+    _find_assets_dir(), "down_arrow.png").replace("\\", "/")
+_SETTINGS_UP_ARROW = os.path.join(
+    _find_assets_dir(), "up_arrow.png").replace("\\", "/")
+_SETTINGS_CHECK_LIGHT = os.path.join(
+    _find_assets_dir(), "checkbox_check_light.svg").replace("\\", "/")
+_MODEL_HEADER_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+_MODEL_POPUP_VIEW_STYLE = f"""
+QListView#aiModelListView {{
+    background: #FFFFFF;
+    border: 1px solid {_CHAT_BORDER_STRONG};
+    border-radius: 10px;
+    padding: 4px;
+    outline: 0;
+}}
+"""
+_AI_SETTINGS_STYLE = f"""
+QDialog#aiSettingsDialog {{
+    background: {_CHAT_CANVAS};
+}}
+QDialog#aiSettingsDialog QLabel {{
+    background: transparent;
+    color: {_CHAT_TEXT_SECONDARY};
+    font-size: 13px;
+}}
+QLabel#aiSettingsTitle {{
+    color: {_CHAT_TEXT};
+    font-size: 22px;
+    font-weight: 700;
+}}
+QLabel#aiSettingsSectionTitle {{
+    color: {_CHAT_TEXT};
+    font-size: 14px;
+    font-weight: 600;
+    padding: 0 0 2px 0;
+}}
+QLabel#aiSettingsFieldHint,
+QLabel#maxTokensHint,
+QLabel#contextWindowHint {{
+    color: {_CHAT_TEXT_MUTED};
+    font-size: 11px;
+}}
+QLabel#aiProfileLabel {{
+    color: {_CHAT_TEXT};
+    font-size: 13px;
+    font-weight: 600;
+}}
+QFrame#aiSettingsCard,
+QFrame#aiSettingsProfileRow {{
+    background: #FFFFFF;
+    border: 1px solid {_CHAT_BORDER};
+    border-radius: 12px;
+}}
+QDialog#aiSettingsDialog QLineEdit,
+QDialog#aiSettingsDialog QComboBox,
+QDialog#aiSettingsDialog QSpinBox {{
+    background: #FFFFFF;
+    color: {_CHAT_TEXT};
+    border: 1px solid {_CHAT_BORDER_STRONG};
+    border-radius: 8px;
+    padding: 0 10px;
+    font-size: 13px;
+    selection-background-color: {_CHAT_HOVER};
+    selection-color: {_CHAT_TEXT};
+}}
+QDialog#aiSettingsDialog QLineEdit:hover,
+QDialog#aiSettingsDialog QComboBox:hover,
+QDialog#aiSettingsDialog QSpinBox:hover {{
+    border-color: #BDB7AA;
+}}
+QDialog#aiSettingsDialog QLineEdit:focus,
+QDialog#aiSettingsDialog QComboBox:focus,
+QDialog#aiSettingsDialog QSpinBox:focus {{
+    border-color: {_CHAT_ACCENT};
+}}
+QDialog#aiSettingsDialog QLineEdit:disabled,
+QDialog#aiSettingsDialog QComboBox:disabled,
+QDialog#aiSettingsDialog QSpinBox:disabled {{
+    background: #F7F5EF;
+    color: #A7A299;
+    border-color: #E8E4DA;
+}}
+QDialog#aiSettingsDialog QLineEdit:read-only {{
+    background: #FAF9F6;
+    color: {_CHAT_TEXT_SECONDARY};
+}}
+QDialog#aiSettingsDialog QComboBox {{
+    combobox-popup: 0;
+    padding: 0 32px 0 10px;
+}}
+QDialog#aiSettingsDialog QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 28px;
+    border: none;
+    background: transparent;
+}}
+QDialog#aiSettingsDialog QComboBox::down-arrow {{
+    image: url({_MODEL_ARROW});
+    width: 12px;
+    height: 8px;
+}}
+QDialog#aiSettingsDialog QComboBox QAbstractItemView {{
+    background: #FFFFFF;
+    color: {_CHAT_TEXT};
+    border: 1px solid {_CHAT_BORDER_STRONG};
+    border-radius: 8px;
+    padding: 4px;
+    outline: 0;
+    selection-background-color: {_CHAT_HOVER};
+    selection-color: {_CHAT_TEXT};
+}}
+QDialog#aiSettingsDialog QComboBox QAbstractItemView::item {{
+    min-height: 30px;
+    padding: 2px 8px;
+    border-radius: 6px;
+}}
+QDialog#aiSettingsDialog QSpinBox {{
+    padding: 0 26px 0 10px;
+}}
+QDialog#aiSettingsDialog QSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 24px;
+    height: 15px;
+    border: none;
+    border-left: 1px solid #EDE9E0;
+    border-top-right-radius: 8px;
+    background: #FAF9F6;
+}}
+QDialog#aiSettingsDialog QSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 24px;
+    height: 15px;
+    border: none;
+    border-left: 1px solid #EDE9E0;
+    border-bottom-right-radius: 8px;
+    background: #FAF9F6;
+}}
+QDialog#aiSettingsDialog QSpinBox::up-button:hover,
+QDialog#aiSettingsDialog QSpinBox::down-button:hover {{
+    background: {_CHAT_HOVER};
+}}
+QDialog#aiSettingsDialog QSpinBox::up-arrow {{
+    image: url({_SETTINGS_UP_ARROW});
+    width: 9px;
+    height: 6px;
+}}
+QDialog#aiSettingsDialog QSpinBox::down-arrow {{
+    image: url({_MODEL_ARROW});
+    width: 9px;
+    height: 6px;
+}}
+QDialog#aiSettingsDialog QCheckBox {{
+    color: {_CHAT_TEXT_SECONDARY};
+    spacing: 8px;
+    font-size: 13px;
+}}
+QDialog#aiSettingsDialog QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #C9C3B7;
+    background: #FFFFFF;
+}}
+QDialog#aiSettingsDialog QCheckBox::indicator:hover {{
+    border-color: {_CHAT_ACCENT};
+}}
+QDialog#aiSettingsDialog QCheckBox::indicator:checked {{
+    background: {_CHAT_ACCENT};
+    border-color: {_CHAT_ACCENT};
+    image: url({_SETTINGS_CHECK_LIGHT});
+}}
+QDialog#aiSettingsDialog QCheckBox::indicator:disabled {{
+    background: #F7F5EF;
+    border-color: #E1DDD3;
+}}
+QDialog#aiSettingsDialog QPushButton {{
+    background: #FFFFFF;
+    color: {_CHAT_TEXT};
+    border: 1px solid {_CHAT_BORDER_STRONG};
+    border-radius: 8px;
+    padding: 0 16px;
+    min-height: 32px;
+    font-size: 13px;
+    font-weight: 500;
+}}
+QDialog#aiSettingsDialog QPushButton:hover {{
+    background: #F7F5EF;
+    border-color: #BDB7AA;
+}}
+QDialog#aiSettingsDialog QPushButton:pressed {{
+    background: {_CHAT_HOVER};
+}}
+QDialog#aiSettingsDialog QPushButton:disabled {{
+    background: #F7F5EF;
+    color: #A7A299;
+    border-color: #E8E4DA;
+}}
+QDialog#aiSettingsDialog QPushButton#aiSettingsPrimaryButton {{
+    background: {_CHAT_TEXT};
+    color: #FFFFFF;
+    border: 1px solid {_CHAT_TEXT};
+    min-width: 88px;
+    font-weight: 600;
+}}
+QDialog#aiSettingsDialog QPushButton#aiSettingsPrimaryButton:hover {{
+    background: #3A3732;
+    border-color: #3A3732;
+}}
+QDialog#aiSettingsDialog QPushButton#aiSettingsPrimaryButton:pressed {{
+    background: #12110F;
+}}
+QDialog#aiSettingsDialog QPushButton#aiSettingsPrimaryButton:disabled {{
+    background: #C9C3B7;
+    border-color: #C9C3B7;
+    color: #FFFFFF;
+}}
+QDialog#aiSettingsDialog QPushButton#aiSettingsAdvancedButton {{
+    background: transparent;
+    border: none;
+    color: {_CHAT_ACCENT};
+    padding: 2px 6px;
+    min-height: 26px;
+    text-align: left;
+    font-weight: 600;
+}}
+QDialog#aiSettingsDialog QPushButton#aiSettingsAdvancedButton:hover {{
+    background: #F7F1EC;
+}}
+QDialog#aiSettingsDialog QPushButton#aiProfileButton {{
+    background: transparent;
+    border: none;
+    min-width: 0;
+    max-width: 36px;
+    min-height: 36px;
+    max-height: 36px;
+    padding: 0;
+}}
+QDialog#aiSettingsDialog QScrollArea#aiSettingsScroll {{
+    background: transparent;
+    border: none;
+}}
+QDialog#aiSettingsDialog QScrollArea#aiSettingsScroll > QWidget > QWidget {{
+    background: transparent;
+}}
+QDialog#aiSettingsDialog QScrollArea#aiSettingsScroll QScrollBar:vertical {{
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+    border: none;
+}}
+QDialog#aiSettingsDialog QScrollArea#aiSettingsScroll QScrollBar::handle:vertical {{
+    background: {_CHAT_BORDER_STRONG};
+    min-height: 32px;
+    margin: 0 2px;
+    border-radius: 3px;
+}}
+QDialog#aiSettingsDialog QScrollArea#aiSettingsScroll QScrollBar::handle:vertical:hover {{
+    background: {_CHAT_TEXT_MUTED};
+}}
+QDialog#aiSettingsDialog QScrollArea#aiSettingsScroll QScrollBar::add-line:vertical,
+QDialog#aiSettingsDialog QScrollArea#aiSettingsScroll QScrollBar::sub-line:vertical {{
+    height: 0;
+    background: transparent;
+}}
+"""
+_PERMISSION_SCOPE_TITLES = {
+    PERMISSION_SCOPE_READONLY: "仅可查看",
+    PERMISSION_SCOPE_WORKSPACE: "工作区内修改",
+    PERMISSION_SCOPE_FULL: "完全权限",
+}
+_PERMISSION_SCOPE_DESCRIPTIONS = {
+    PERMISSION_SCOPE_READONLY: "只能读取和分析，不执行修改",
+    PERMISSION_SCOPE_WORKSPACE: "文件和路径限制在当前项目文件夹",
+    PERMISSION_SCOPE_FULL: "允许工作区外路径和 PowerShell",
+}
 _EFFORT_LABELS = {
     "low": "Low",
     "medium": "Medium",
@@ -155,34 +477,6 @@ _EFFORT_LABELS = {
     "max": "Max",
 }
 _EFFORT_OFF_LABEL = "默认"
-_PROFILE_BUTTON_STYLE = """
-QPushButton#aiProfileButton {
-    background: transparent;
-    border: 1px solid #D0D5DD;
-    border-radius: 6px;
-    color: #344054;
-    min-width: 36px;
-    max-width: 36px;
-    min-height: 36px;
-    max-height: 36px;
-    padding: 0;
-    font-size: 14px;
-}
-QPushButton#aiProfileButton:hover {
-    background: #F2F4F7;
-    border-color: #98A2B3;
-}
-QPushButton#aiProfileButton:pressed {
-    background: #EAECF0;
-}
-QPushButton#aiProfileButton:focus {
-    border-color: #D0D5DD;
-}
-QPushButton#aiProfileButton:disabled {
-    color: #B8C0CC;
-    border-color: #E4E7EC;
-}
-"""
 _MODEL_DISPLAY_NAMES = {
     "deepseek-flash": "DeepSeek V4.1 Flash",
     "deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
@@ -229,6 +523,20 @@ class _SessionRuntime:
         self.subagent_action = None
         self.subagent_trace = None
         self.subagent_request = {}
+        self.subagent_history = []
+        self.subagent_tools = []
+        self.subagent_tool_names = ()
+        self.subagent_tool_rounds = 0
+        self.subagent_tool_calls = 0
+        self.subagent_pending_calls = []
+        self.subagent_workspace = ""
+        self.subagent_permission_scope = PERMISSION_SCOPE_WORKSPACE
+        self.subagent_system_prompt = ""
+        self.subagent_access = SUBAGENT_ACCESS_ANALYSIS
+        self.subagent_tool_audit = []
+        self.mcp_worker = None
+        self.mcp_action = None
+        self.mcp_trace = None
         self.post_send_attachment_worker = None
         self.post_send_attachment_context = None
         self.post_send_attachment_trace = None
@@ -353,6 +661,18 @@ def _dsh_icon_pixmap(kind, size=16, color="#5F6368"):
             QPoint(int(inset), int(half)),
             QPoint(int(size - inset), int(half)),
         )
+    elif kind == "memory":
+        painter.drawRoundedRect(
+            QRectF(inset, inset * 1.2, size - 2 * inset,
+                   size - 2.4 * inset),
+            2,
+            2,
+        )
+        for fraction in (0.34, 0.52, 0.70):
+            painter.drawLine(
+                QPoint(int(size * 0.30), int(size * fraction)),
+                QPoint(int(size * 0.72), int(size * fraction)),
+            )
     else:
         painter.drawEllipse(QRectF(inset, inset, size - 2 * inset, size - 2 * inset))
     painter.end()
@@ -396,6 +716,26 @@ _DSH_SLASH_COMMANDS = (
         "icon": "export",
     },
     {
+        "key": "remember", "category": "指令", "title": "记住",
+        "alias": "remember", "description": "把偏好或约定保存为长期记忆",
+        "icon": "memory",
+    },
+    {
+        "key": "forget", "category": "指令", "title": "忘记",
+        "alias": "forget", "description": "查看并删除长期记忆",
+        "icon": "memory",
+    },
+    {
+        "key": "mcp", "category": "指令", "title": "MCP",
+        "alias": "mcp", "description": "管理 MCP 外部工具服务器",
+        "icon": "model",
+    },
+    {
+        "key": "plugins", "category": "指令", "title": "插件",
+        "alias": "plugins", "description": "管理本地声明式插件",
+        "icon": "model",
+    },
+    {
         "key": "run", "category": "acp", "title": "任务记录",
         "alias": "run", "description": "查看步骤、审批和恢复点",
         "icon": "plan",
@@ -409,7 +749,7 @@ _DSH_SLASH_COMMANDS = (
 
 
 def _chat_markdown_html(text):
-    """按 DSH 的阅读节奏渲染 Markdown，同时保留链接和选择能力。"""
+    """按桌面 Agent 的克制的阅读节奏渲染 Markdown，并保留链接和选择能力。"""
     document = QTextDocument()
     document.setDocumentMargin(0)
     base_font = QFont()
@@ -498,14 +838,21 @@ def _chat_markdown_html(text):
                 cell_format.setBottomBorder(1)
                 cell_format.setBottomBorderStyle(
                     QTextFrameFormat.BorderStyle.BorderStyle_Solid)
-                cell_format.setBottomBorderBrush(QColor("#E5E7EB"))
+                cell_format.setBottomBorderBrush(QColor("#E4E0D7"))
                 cell.setFormat(cell_format)
-    html = document.toHtml().replace(
+    rendered = document.toHtml()
+    rendered = rendered.replace(
+        "font-family:'monospace';",
+        "font-family:'Cascadia Mono','Consolas','Microsoft YaHei UI'; "
+        "color:#9A4A2A;",
+    )
+    rendered = rendered.replace("#0000ff", _CHAT_ACCENT)
+    rendered = rendered.replace(
         "<ul", '<ul style="list-style-type:circle;"')
-    return html.replace(
+    return rendered.replace(
         "<hr />",
         '<hr style="height:1px; border:0; '
-        'background-color:#E5E7EB;" />',
+        'background-color:#E4E0D7;" />',
     )
 
 
@@ -633,11 +980,11 @@ def _split_assistant_content(text):
 
 _AI_PAGE_STYLE = f"""
 QWidget#aiChatPage {{
-    background: {COLOR_SURFACE};
+    background: {_CHAT_CANVAS};
 }}
 QPushButton#aiToolButton {{
     background: transparent;
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     border: 1px solid transparent;
     border-radius: 7px;
     min-height: 30px;
@@ -645,48 +992,88 @@ QPushButton#aiToolButton {{
     font-size: 12px;
 }}
 QPushButton#aiToolButton:hover {{
-    color: {COLOR_TEXT};
+    color: {_CHAT_TEXT};
     border-color: transparent;
-    background: {COLOR_SURFACE_HOVER};
+    background: {_CHAT_HOVER};
 }}
 QWidget#aiChatMain {{
-    background: {COLOR_SURFACE};
+    background: {_CHAT_CANVAS};
 }}
 QWidget#aiChatHeader {{
-    background: {COLOR_SURFACE};
-    border-bottom: none;
+    background: {_CHAT_CANVAS};
+    border-bottom: 1px solid #ECE8DF;
+}}
+QLabel#aiEmptyEyebrow {{
+    color: {_CHAT_ACCENT};
+    font-size: 13px;
+    font-weight: 600;
+    background: transparent;
 }}
 QLabel#aiEmptyPrompt {{
-    color: {COLOR_TEXT};
-    font-size: 24px;
-    font-weight: 500;
+    color: {_CHAT_TEXT};
+    font-size: 26px;
+    font-weight: 600;
+    background: transparent;
+}}
+QLabel#aiEmptyHint {{
+    color: {_CHAT_TEXT_MUTED};
+    font-size: 13px;
     background: transparent;
 }}
 QLabel#aiChatTitle {{
-    color: {COLOR_TEXT};
+    color: {_CHAT_TEXT};
     font-size: 14px;
     font-weight: 600;
 }}
 QLabel#aiChatStatus {{
-    color: {COLOR_TEXT_MUTED};
-    font-size: 12px;
+    color: {_CHAT_TEXT_MUTED};
+    font-size: 11px;
 }}
 QScrollArea#aiMessageScroll {{
-    background: {COLOR_SURFACE};
+    background: {_CHAT_CANVAS};
     border: none;
+}}
+QScrollArea#aiMessageScroll QScrollBar:vertical {{
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+    border: none;
+}}
+QScrollArea#aiMessageScroll QScrollBar::handle:vertical {{
+    background: {_CHAT_BORDER_STRONG};
+    min-height: 32px;
+    margin: 0 2px;
+    border-radius: 3px;
+}}
+QScrollArea#aiMessageScroll QScrollBar::handle:vertical:hover {{
+    background: {_CHAT_TEXT_MUTED};
+}}
+QScrollArea#aiMessageScroll QScrollBar::add-line:vertical,
+QScrollArea#aiMessageScroll QScrollBar::sub-line:vertical {{
+    height: 0;
+    background: transparent;
 }}
 QWidget#aiMessageHost {{
-    background: {COLOR_SURFACE};
+    background: {_CHAT_CANVAS};
 }}
 QFrame#aiUserMessage {{
-    background: #F2F3F5;
+    background: {_CHAT_USER_BUBBLE};
     border: none;
-    border-radius: 18px;
+    border-radius: 16px;
 }}
 QFrame#aiAssistantMessage {{
     background: transparent;
     border: none;
     border-radius: 0;
+}}
+QWidget#aiAssistantHeader {{
+    background: transparent;
+}}
+QLabel#aiAssistantMark {{
+    color: {_CHAT_ACCENT};
+    font-size: 13px;
+    font-weight: 700;
+    background: transparent;
 }}
 QLabel#aiUserRole {{
     color: #0067B8;
@@ -694,39 +1081,42 @@ QLabel#aiUserRole {{
     font-weight: 700;
 }}
 QLabel#aiAssistantRole {{
-    color: {COLOR_PRIMARY};
-    font-size: 11px;
-    font-weight: 700;
+    color: {_CHAT_TEXT_SECONDARY};
+    font-size: 12px;
+    font-weight: 600;
 }}
 QLabel#aiMessageText {{
-    color: #202124;
+    color: {_CHAT_TEXT};
     font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI";
     font-size: {_CHAT_BODY_PIXEL_SIZE}px;
     font-weight: 400;
     background: transparent;
 }}
-QPushButton#aiCopyButton {{
+QWidget#aiUserMessageItem {{
     background: transparent;
-    color: {COLOR_TEXT_MUTED};
-    border: none;
-    border-radius: 3px;
-    padding: 2px 6px;
+}}
+QWidget#aiUserMessageActions {{
+    background: transparent;
+}}
+QLabel#aiMessageTime {{
+    color: #8B877E;
     font-size: 11px;
 }}
-QPushButton#aiCopyButton:hover {{
-    background: {COLOR_SURFACE_HOVER};
-    color: {COLOR_PRIMARY};
+QPushButton#aiMessageActionButton {{
+    background: transparent;
+    border: none;
+    padding: 0;
 }}
 QFrame#aiCodeBlock {{
-    background: #F7F8FA;
-    border: 1px solid #E3E6E9;
-    border-radius: 12px;
+    background: {_CHAT_CODE_BG};
+    border: 1px solid {_CHAT_CODE_BORDER};
+    border-radius: 10px;
 }}
 QWidget#aiCodeBlockHeader {{
     background: transparent;
 }}
 QLabel#aiCodeBlockLanguage {{
-    color: #5F6368;
+    color: #A29D92;
     font-size: 11px;
     font-weight: 600;
     background: transparent;
@@ -735,46 +1125,74 @@ QToolButton#aiCodeBlockCopy,
 QToolButton#aiCodeBlockToggle {{
     background: transparent;
     border: none;
-    border-radius: 7px;
-    color: #62676D;
+    border-radius: 5px;
+    color: #B3AEA3;
     min-height: 24px;
     padding: 0 7px;
     font-size: 11px;
 }}
 QToolButton#aiCodeBlockCopy:hover,
 QToolButton#aiCodeBlockToggle:hover {{
-    background: #ECEEF1;
-    color: #202124;
+    background: #302D27;
+    color: #F4F1E9;
 }}
 QPlainTextEdit#aiCodeBlockBody {{
-    background: #F7F8FA;
+    background: {_CHAT_CODE_BG};
     border: none;
-    border-top: 1px solid #E7E9EC;
+    border-top: 1px solid {_CHAT_CODE_BORDER};
     border-radius: 0;
-    color: #2F3338;
+    color: #E8E4D9;
     padding: 10px 12px;
-    selection-background-color: #CFE3FF;
+    selection-background-color: #554A3D;
     font-size: 12px;
 }}
+QPlainTextEdit#aiCodeBlockBody QScrollBar:vertical {{
+    background: {_CHAT_CODE_BG};
+    width: 8px;
+    margin: 0;
+}}
+QPlainTextEdit#aiCodeBlockBody QScrollBar::handle:vertical {{
+    background: #4A463D;
+    min-height: 24px;
+    border-radius: 4px;
+}}
+QPlainTextEdit#aiCodeBlockBody QScrollBar::add-line:vertical,
+QPlainTextEdit#aiCodeBlockBody QScrollBar::sub-line:vertical {{
+    height: 0;
+}}
+QPlainTextEdit#aiCodeBlockBody QScrollBar:horizontal {{
+    background: {_CHAT_CODE_BG};
+    height: 8px;
+    margin: 0;
+}}
+QPlainTextEdit#aiCodeBlockBody QScrollBar::handle:horizontal {{
+    background: #4A463D;
+    min-width: 24px;
+    border-radius: 4px;
+}}
+QPlainTextEdit#aiCodeBlockBody QScrollBar::add-line:horizontal,
+QPlainTextEdit#aiCodeBlockBody QScrollBar::sub-line:horizontal {{
+    width: 0;
+}}
 QFrame#aiEditSummaryCard {{
-    background: {COLOR_SURFACE};
-    border: 1px solid #E3E6E9;
-    border-radius: 14px;
+    background: #F4F2EB;
+    border: 1px solid {_CHAT_BORDER};
+    border-radius: 12px;
 }}
 QLabel#aiEditSummaryMark {{
-    color: #3F444A;
-    font-size: 15px;
-    font-weight: 600;
+    color: {_CHAT_ACCENT};
+    font-size: 14px;
+    font-weight: 700;
     background: transparent;
 }}
 QLabel#aiEditSummaryTitle {{
-    color: #202124;
-    font-size: 14px;
+    color: {_CHAT_TEXT};
+    font-size: 13px;
     font-weight: 600;
     background: transparent;
 }}
 QLabel#aiEditSummaryStats {{
-    color: #5F6368;
+    color: {_CHAT_TEXT_MUTED};
     font-size: 12px;
     background: transparent;
 }}
@@ -782,7 +1200,7 @@ QPushButton#aiEditSummaryChevron {{
     background: transparent;
     border: none;
     border-radius: 11px;
-    color: #666B71;
+    color: {_CHAT_TEXT_MUTED};
     min-width: 24px;
     max-width: 24px;
     min-height: 24px;
@@ -791,21 +1209,21 @@ QPushButton#aiEditSummaryChevron {{
     font-size: 14px;
 }}
 QPushButton#aiEditSummaryChevron:hover {{
-    background: #F1F2F4;
-    color: #202124;
+    background: #E9E5DC;
+    color: {_CHAT_TEXT};
 }}
 QPushButton#aiEditSummaryView {{
     background: transparent;
     border: none;
-    border-radius: 8px;
-    color: #3B67D1;
+    border-radius: 7px;
+    color: {_CHAT_ACCENT};
     min-height: 28px;
     padding: 0 8px;
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
 }}
 QPushButton#aiEditSummaryView:hover {{
-    background: #F2F5FC;
+    background: #E9E5DC;
 }}
 QWidget#aiEditSummaryFiles {{
     background: transparent;
@@ -813,27 +1231,27 @@ QWidget#aiEditSummaryFiles {{
 QFrame#aiEditSummaryFileRow {{
     background: transparent;
     border: none;
-    border-top: 1px solid #EEF0F2;
+    border-top: 1px solid #E5E1D8;
 }}
 QLabel#aiEditSummaryFileIcon {{
-    color: #666B71;
+    color: {_CHAT_TEXT_MUTED};
     font-size: 13px;
 }}
 QLabel#aiEditSummaryFilePath {{
-    color: #30343A;
+    color: #3B3934;
     font-size: 12px;
     background: transparent;
 }}
 QLabel#aiEditSummaryFileStats {{
-    color: #5F6368;
+    color: {_CHAT_TEXT_MUTED};
     font-size: 11px;
     background: transparent;
 }}
 QTextBrowser#aiDiffViewer {{
-    background: #FBFBFC;
-    border: 1px solid #E3E6E9;
+    background: #FCFBF8;
+    border: 1px solid {_CHAT_BORDER};
     border-radius: 10px;
-    color: #2F3338;
+    color: {_CHAT_TEXT};
     padding: 8px;
 }}
 QFrame#aiToolTrace {{
@@ -841,12 +1259,22 @@ QFrame#aiToolTrace {{
     border: none;
 }}
 QLabel#aiToolTraceMark {{
-    color: #5F6368;
-    font-size: 14px;
+    color: {_CHAT_TEXT_MUTED};
+    font-size: 11px;
     font-weight: 600;
 }}
+QLabel#aiToolTraceMark[status="running"] {{
+    color: {_CHAT_ACCENT};
+}}
+QLabel#aiToolTraceMark[status="error"] {{
+    color: #B42318;
+}}
+QLabel#aiToolTraceMark[status="done"] {{
+    color: #657B63;
+}}
 QLabel#aiToolTraceText {{
-    color: #5F6368;
+    color: {_CHAT_TEXT_SECONDARY};
+    font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI";
     font-size: 12px;
     background: transparent;
 }}
@@ -854,15 +1282,15 @@ QLabel#aiToolTraceText[status="error"] {{
     color: #B42318;
 }}
 QLabel#aiToolTraceText[status="done"] {{
-    color: #3C4043;
+    color: #4C4943;
 }}
 QFrame#planQuestionCard {{
-    background: {COLOR_SURFACE};
-    border: 1px solid #E5E7EA;
-    border-radius: 14px;
+    background: #FFFFFF;
+    border: 1px solid {_CHAT_BORDER};
+    border-radius: 12px;
 }}
 QLabel#planQuestionTitle {{
-    color: #202124;
+    color: {_CHAT_TEXT};
     font-size: 14px;
     font-weight: 600;
 }}
@@ -870,7 +1298,7 @@ QPushButton#planQuestionClose {{
     background: transparent;
     border: none;
     border-radius: 12px;
-    color: #6B7076;
+    color: {_CHAT_TEXT_MUTED};
     min-width: 24px;
     max-width: 24px;
     min-height: 24px;
@@ -879,32 +1307,32 @@ QPushButton#planQuestionClose {{
     font-size: 15px;
 }}
 QPushButton#planQuestionClose:hover {{
-    background: #F1F2F4;
-    color: #202124;
+    background: {_CHAT_HOVER};
+    color: {_CHAT_TEXT};
 }}
 QPushButton#planQuestionOption {{
     background: transparent;
     border: none;
-    border-radius: 10px;
+    border-radius: 9px;
     text-align: left;
 }}
 QPushButton#planQuestionOption:hover {{
-    background: #F7F7F8;
+    background: #F7F5EF;
 }}
 QPushButton#planQuestionOption[recommended="true"] {{
-    background: #F1F2F4;
+    background: #F1EEE6;
 }}
 QPushButton#planQuestionOption[answered="true"] {{
-    background: #ECEEF1;
+    background: #EBE7DD;
 }}
 QPushButton#planQuestionOption:disabled {{
-    color: #202124;
+    color: {_CHAT_TEXT};
 }}
 QLabel#planQuestionNumber {{
     background: #FFFFFF;
-    border: 1px solid #E7E8EB;
+    border: 1px solid {_CHAT_BORDER};
     border-radius: 6px;
-    color: #5F6368;
+    color: {_CHAT_TEXT_MUTED};
     min-width: 22px;
     max-width: 22px;
     min-height: 22px;
@@ -913,20 +1341,20 @@ QLabel#planQuestionNumber {{
     font-weight: 600;
 }}
 QLabel#planQuestionOptionTitle {{
-    color: #202124;
+    color: {_CHAT_TEXT};
     font-size: 14px;
     font-weight: 500;
 }}
 QLabel#planQuestionOptionDescription {{
-    color: #777C82;
+    color: {_CHAT_TEXT_MUTED};
     font-size: 12px;
 }}
 QLabel#planQuestionArrow {{
-    color: #777C82;
+    color: {_CHAT_ACCENT};
     font-size: 18px;
 }}
 QFrame#planQuestionDivider {{
-    background: #ECEEF0;
+    background: #EAE6DD;
     border: none;
     min-height: 1px;
     max-height: 1px;
@@ -934,27 +1362,28 @@ QFrame#planQuestionDivider {{
 QLineEdit#planQuestionCustom {{
     background: transparent;
     border: none;
-    color: #202124;
+    color: {_CHAT_TEXT};
     font-size: 13px;
     padding: 2px 4px;
 }}
 QLineEdit#planQuestionCustom:disabled {{
-    color: #777C82;
+    color: {_CHAT_TEXT_MUTED};
 }}
 QPushButton#planQuestionSkip {{
-    background: {COLOR_SURFACE};
-    border: 1px solid #E3E5E8;
+    background: #FFFFFF;
+    border: 1px solid {_CHAT_BORDER_STRONG};
     border-radius: 15px;
-    color: #33373C;
+    color: {_CHAT_TEXT_SECONDARY};
     min-height: 30px;
     padding: 0 14px;
     font-size: 13px;
 }}
 QPushButton#planQuestionSkip:hover {{
-    background: #F4F5F6;
+    background: {_CHAT_HOVER};
+    color: {_CHAT_TEXT};
 }}
 QLabel#planQuestionStatus {{
-    color: #777C82;
+    color: {_CHAT_TEXT_MUTED};
     font-size: 12px;
     padding: 2px 2px 0 2px;
 }}
@@ -973,9 +1402,9 @@ QPushButton#planQuestionSummaryToggle:hover {{
 }}
 QLabel#planQuestionSummaryIcon {{
     background: transparent;
-    border: 1px solid #C7CBD0;
+    border: 1px solid #C9C4B8;
     border-radius: 9px;
-    color: #6B7076;
+    color: {_CHAT_TEXT_MUTED};
     min-width: 18px;
     max-width: 18px;
     min-height: 18px;
@@ -984,22 +1413,22 @@ QLabel#planQuestionSummaryIcon {{
     font-weight: 600;
 }}
 QLabel#planQuestionSummaryTitle {{
-    color: #6B7076;
+    color: {_CHAT_TEXT_MUTED};
     font-size: 13px;
     background: transparent;
 }}
 QLabel#planQuestionSummaryArrow {{
-    color: #6B7076;
+    color: {_CHAT_TEXT_MUTED};
     font-size: 14px;
     background: transparent;
 }}
 QLabel#planQuestionSummaryQuestion {{
-    color: #6B7076;
+    color: {_CHAT_TEXT_MUTED};
     font-size: 13px;
     background: transparent;
 }}
 QLabel#planQuestionSummaryAnswer {{
-    color: #202124;
+    color: {_CHAT_TEXT};
     font-size: 14px;
     font-weight: 500;
     background: transparent;
@@ -1011,18 +1440,18 @@ QFrame#aiDownloadCard {{
 QPushButton#aiDownloadFileName {{
     background: transparent;
     border: none;
-    color: #1A73E8;
+    color: {_CHAT_ACCENT};
     font-size: 13px;
     font-weight: 600;
     padding: 0;
     text-align: left;
 }}
 QPushButton#aiDownloadFileName:hover {{
-    color: #174EA6;
+    color: #8F4222;
     text-decoration: underline;
 }}
 QLabel#aiDownloadFileDetail {{
-    color: #5F6368;
+    color: {_CHAT_TEXT_MUTED};
     font-size: 11px;
     background: transparent;
 }}
@@ -1030,17 +1459,18 @@ QPushButton#aiDownloadMore {{
     background: transparent;
     border: none;
     border-radius: 12px;
-    color: #5F6368;
+    color: {_CHAT_TEXT_MUTED};
     min-width: 24px;
     max-width: 24px;
     min-height: 24px;
     max-height: 24px;
 }}
 QPushButton#aiDownloadMore:hover {{
-    background: #E8EAED;
+    background: {_CHAT_HOVER};
+    color: {_CHAT_TEXT};
 }}
 QFrame#aiComposerFrame {{
-    background: {COLOR_SURFACE};
+    background: {_CHAT_CANVAS};
     border-top: none;
 }}
 QWidget#aiComposerShell {{
@@ -1052,32 +1482,32 @@ QLabel#aiContextIcon {{
 QComboBox#aiWorkspaceSelector {{
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 14px;
-    color: {COLOR_TEXT_SECONDARY};
+    border-radius: 12px;
+    color: {_CHAT_TEXT_SECONDARY};
     min-height: 28px;
     padding: 0 22px 0 7px;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 500;
 }}
 QComboBox#aiWorkspaceSelector:hover {{
     border-color: transparent;
-    background: {COLOR_SURFACE_HOVER};
-    color: {COLOR_TEXT};
+    background: {_CHAT_HOVER};
+    color: {_CHAT_TEXT};
 }}
 QComboBox#aiWorkspaceSelector:disabled {{
-    color: {COLOR_TEXT_MUTED};
-    background: {COLOR_SURFACE_SUBTLE};
+    color: {_CHAT_TEXT_MUTED};
+    background: #F3F1EB;
 }}
 QLabel#aiContextText {{
-    color: {COLOR_TEXT_SECONDARY};
-    font-size: 13px;
+    color: {_CHAT_TEXT_SECONDARY};
+    font-size: 12px;
     font-weight: 500;
     background: transparent;
 }}
 QFrame#aiComposerBox {{
-    background: {COLOR_SURFACE};
-    border: 1px solid #E4E7EA;
-    border-radius: 20px;
+    background: #FFFFFF;
+    border: 1px solid {_CHAT_BORDER_STRONG};
+    border-radius: 16px;
 }}
 QFrame#aiComposerBox QPlainTextEdit#aiComposer {{
     background: transparent;
@@ -1089,8 +1519,8 @@ QFrame#aiComposerBox QPlainTextEdit#aiComposer:focus {{
     border: none;
 }}
 QPushButton#aiAttachButton {{
-    background: #F2F3F5;
-    color: {COLOR_TEXT_SECONDARY};
+    background: {_CHAT_HOVER};
+    color: {_CHAT_TEXT_SECONDARY};
     border: none;
     border-radius: 14px;
     min-width: 28px;
@@ -1101,11 +1531,11 @@ QPushButton#aiAttachButton {{
     padding: 0;
 }}
 QPushButton#aiAttachButton:hover {{
-    background: #E9EBEE;
-    color: {COLOR_TEXT};
+    background: #E8E4DA;
+    color: {_CHAT_TEXT};
 }}
 QPushButton#aiAttachButton:disabled {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
 }}
 QScrollArea#aiAttachmentScroll {{
     background: transparent;
@@ -1115,27 +1545,27 @@ QWidget#aiAttachmentBar {{
     background: transparent;
 }}
 QFrame#aiAttachmentChip {{
-    background: {COLOR_SURFACE_SUBTLE};
-    border: 1px solid {COLOR_BORDER};
+    background: #F6F4EE;
+    border: 1px solid {_CHAT_BORDER};
     border-radius: 6px;
 }}
 QLabel#aiAttachmentName {{
-    color: {COLOR_TEXT_SECONDARY};
+    color: {_CHAT_TEXT_SECONDARY};
     font-size: 12px;
     font-weight: 600;
 }}
 QLabel#aiAttachmentType {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     font-size: 10px;
 }}
 QLabel#aiAttachmentThumb {{
-    background: {COLOR_SURFACE};
-    border: 1px solid {COLOR_BORDER};
+    background: #FFFFFF;
+    border: 1px solid {_CHAT_BORDER};
     border-radius: 5px;
 }}
 QPushButton#aiAttachmentRemove {{
     background: transparent;
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     border: none;
     font-size: 14px;
     padding: 0;
@@ -1146,18 +1576,18 @@ QPushButton#aiAttachmentRemove:hover {{
     color: #C42B1C;
 }}
 QToolButton#aiAttachmentPreview {{
-    background: {COLOR_SURFACE};
-    border: 1px solid {COLOR_BORDER};
+    background: #FFFFFF;
+    border: 1px solid {_CHAT_BORDER};
     border-radius: 7px;
     padding: 0;
 }}
 QToolButton#aiAttachmentPreview:hover {{
-    border-color: {COLOR_PRIMARY};
-    background: {COLOR_PRIMARY_SOFT};
+    border-color: {_CHAT_ACCENT};
+    background: #F7F1EC;
 }}
 QFrame#aiMessageAttachment {{
-    background: {COLOR_SURFACE};
-    border: 1px solid {COLOR_BORDER};
+    background: #F6F4EE;
+    border: 1px solid {_CHAT_BORDER};
     border-radius: 10px;
 }}
 QWidget#aiMessageAttachmentStrip {{
@@ -1165,7 +1595,7 @@ QWidget#aiMessageAttachmentStrip {{
 }}
 QPushButton#aiAttachmentNameButton {{
     background: transparent;
-    color: {COLOR_TEXT};
+    color: {_CHAT_TEXT};
     border: none;
     padding: 0;
     text-align: left;
@@ -1173,7 +1603,7 @@ QPushButton#aiAttachmentNameButton {{
     font-weight: 600;
 }}
 QPushButton#aiAttachmentNameButton:hover {{
-    color: {COLOR_PRIMARY};
+    color: {_CHAT_ACCENT};
 }}
 QDialog#aiImagePreview {{
     background: #202124;
@@ -1188,19 +1618,43 @@ QLabel#aiImagePreviewName {{
 }}
 QPlainTextEdit#aiComposer {{
     background: transparent;
-    color: {COLOR_TEXT};
+    color: {_CHAT_TEXT};
     border: none;
     border-radius: 0;
     padding: 6px 8px;
-    selection-background-color: #C9E4FA;
+    selection-background-color: #E8D7CC;
     font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI";
     font-size: 14px;
 }}
 QPlainTextEdit#aiComposer:focus {{
     border: none;
 }}
+QPlainTextEdit#aiComposer QScrollBar:vertical {{
+    background: transparent;
+    width: 9px;
+    margin: 2px 0;
+    border: none;
+}}
+QPlainTextEdit#aiComposer QScrollBar::handle:vertical {{
+    background: {_CHAT_BORDER_STRONG};
+    min-height: 28px;
+    margin: 0 2px;
+    border-radius: 3px;
+}}
+QPlainTextEdit#aiComposer QScrollBar::handle:vertical:hover {{
+    background: #BDB7AA;
+}}
+QPlainTextEdit#aiComposer QScrollBar::add-line:vertical,
+QPlainTextEdit#aiComposer QScrollBar::sub-line:vertical {{
+    height: 0;
+    background: transparent;
+}}
+QPlainTextEdit#aiComposer QScrollBar::add-page:vertical,
+QPlainTextEdit#aiComposer QScrollBar::sub-page:vertical {{
+    background: transparent;
+}}
 QPushButton#aiSendButton {{
-    background: {COLOR_PRIMARY};
+    background: {_CHAT_TEXT};
     color: #FFFFFF;
     border: none;
     border-radius: 17px;
@@ -1213,112 +1667,128 @@ QPushButton#aiSendButton {{
     font-weight: 700;
 }}
 QPushButton#aiSendButton:hover {{
-    background: #106EBE;
+    background: #3B3833;
+}}
+QPushButton#aiSendButton:pressed {{
+    background: #11110F;
 }}
 QPushButton#aiSendButton:disabled {{
-    background: #D8DEE7;
+    background: #DAD6CC;
     color: #FFFFFF;
 }}
 QPushButton#aiStopButton {{
-    background: {COLOR_SURFACE};
-    color: #C42B1C;
-    border: 1px solid #E9D3D0;
+    background: transparent;
+    color: #8F3A2A;
+    border: 1px solid #E3D0C8;
     border-radius: 14px;
     min-height: 28px;
     padding: 0 10px;
     font-size: 12px;
 }}
 QPushButton#aiStopButton:hover {{
-    background: #FDF3F2;
+    background: #F7EFEB;
 }}
 QLabel#aiComposerHint {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     font-size: 11px;
 }}
 QComboBox#aiModelSelector {{
     background: transparent;
     border: none;
-    border-radius: 14px;
-    color: {COLOR_TEXT_MUTED};
+    border-radius: 12px;
+    color: {_CHAT_TEXT_MUTED};
     min-height: 28px;
-    padding: 0 22px 0 8px;
-    font-size: 13px;
+    padding: 0 10px 0 10px;
+    font-size: 12px;
     font-weight: 500;
+    combobox-popup: 0;
 }}
-QComboBox#aiModelSelector:hover {{
-    background: {COLOR_SURFACE_HOVER};
-    color: {COLOR_TEXT};
+QComboBox#aiModelSelector:hover,
+QComboBox#aiModelSelector:on {{
+    background: {_CHAT_HOVER};
+    color: {_CHAT_TEXT};
+}}
+QComboBox#aiModelSelector::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 16px;
+    border: none;
+}}
+QComboBox#aiModelSelector::down-arrow {{
+    image: url({_MODEL_ARROW});
+    width: 12px;
+    height: 8px;
 }}
 QComboBox#aiModelSelector:disabled {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
 }}
 QPushButton#aiEffortButton {{
     background: transparent;
     border: none;
-    border-radius: 14px;
-    color: {COLOR_TEXT_MUTED};
+    border-radius: 12px;
+    color: {_CHAT_TEXT_MUTED};
     min-height: 28px;
     padding: 0 8px;
-    font-size: 13px;
+    font-size: 12px;
 }}
 QPushButton#aiEffortButton:hover {{
-    background: {COLOR_SURFACE_HOVER};
-    color: {COLOR_TEXT};
+    background: {_CHAT_HOVER};
+    color: {_CHAT_TEXT};
 }}
 QPushButton#aiEffortButton:disabled {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
 }}
 QLabel#aiSessionSettingLabel {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     font-size: 11px;
 }}
 QComboBox#aiSessionSettingCombo {{
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 14px;
-    color: {COLOR_TEXT_MUTED};
+    border-radius: 12px;
+    color: {_CHAT_TEXT_MUTED};
     min-height: 28px;
     padding: 0 20px 0 8px;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 500;
 }}
 QComboBox#aiSessionSettingCombo:hover {{
     border-color: transparent;
-    background: {COLOR_SURFACE_HOVER};
-    color: {COLOR_TEXT};
+    background: {_CHAT_HOVER};
+    color: {_CHAT_TEXT};
 }}
 QComboBox#aiSessionSettingCombo:disabled {{
-    color: {COLOR_TEXT_MUTED};
-    background: {COLOR_SURFACE_SUBTLE};
+    color: {_CHAT_TEXT_MUTED};
+    background: #F3F1EB;
 }}
 QLineEdit#aiSessionFolderPath {{
     background: transparent;
     border: none;
-    color: {COLOR_TEXT_SECONDARY};
-    font-size: 13px;
+    color: {_CHAT_TEXT_SECONDARY};
+    font-size: 12px;
     font-weight: 500;
     padding: 0 2px;
 }}
 QPushButton#aiSessionFolderButton {{
     background: transparent;
     border: none;
-    border-radius: 12px;
-    color: {COLOR_TEXT_MUTED};
+    border-radius: 10px;
+    color: {_CHAT_TEXT_MUTED};
     min-height: 24px;
     padding: 0 7px;
     font-size: 12px;
 }}
 QPushButton#aiSessionFolderButton:hover {{
-    color: {COLOR_TEXT};
-    background: {COLOR_SURFACE_HOVER};
+    color: {_CHAT_TEXT};
+    background: {_CHAT_HOVER};
 }}
 QFrame#dshChoicePopup {{
-    background: {COLOR_SURFACE};
-    border: 1px solid #E2E5E9;
-    border-radius: 12px;
+    background: #FFFFFF;
+    border: 1px solid {_CHAT_BORDER_STRONG};
+    border-radius: 10px;
 }}
 QLabel#dshChoiceTitle {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     font-size: 11px;
     font-weight: 600;
     padding: 4px 8px 2px 8px;
@@ -1326,36 +1796,31 @@ QLabel#dshChoiceTitle {{
 QPushButton#dshChoiceRow {{
     background: transparent;
     border: none;
-    border-radius: 8px;
+    border-radius: 7px;
     text-align: left;
 }}
 QPushButton#dshChoiceRow:hover {{
-    background: #F4F5F6;
+    background: #F7F5EF;
 }}
 QPushButton#dshChoiceRow[selected="true"] {{
-    background: #F1F2F4;
+    background: #F1EEE6;
 }}
 QLabel#dshChoiceLabel {{
-    color: {COLOR_TEXT};
+    color: {_CHAT_TEXT};
     font-size: 13px;
     font-weight: 500;
 }}
 QLabel#dshChoiceDescription {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     font-size: 11px;
 }}
-QLabel#dshChoiceCheck {{
-    color: #202124;
-    font-size: 13px;
-    font-weight: 700;
-}}
 QFrame#dshSlashPopup {{
-    background: {COLOR_SURFACE};
-    border: 1px solid #E2E5E9;
-    border-radius: 13px;
+    background: #FFFFFF;
+    border: 1px solid {_CHAT_BORDER_STRONG};
+    border-radius: 10px;
 }}
 QLabel#dshSlashCategory {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     font-size: 11px;
     font-weight: 600;
     padding: 7px 9px 3px 9px;
@@ -1363,27 +1828,28 @@ QLabel#dshSlashCategory {{
 QPushButton#dshSlashRow {{
     background: transparent;
     border: none;
-    border-radius: 8px;
+    border-radius: 7px;
     text-align: left;
 }}
 QPushButton#dshSlashRow:hover {{
-    background: #F4F5F6;
+    background: #F7F5EF;
 }}
 QLabel#dshSlashTitle {{
-    color: {COLOR_TEXT};
+    color: {_CHAT_TEXT};
     font-size: 13px;
     font-weight: 500;
 }}
 QLabel#dshSlashAlias {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
+    font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI";
     font-size: 12px;
 }}
 QLabel#dshSlashDescription {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     font-size: 12px;
 }}
 QLabel#dshSlashEmpty {{
-    color: {COLOR_TEXT_MUTED};
+    color: {_CHAT_TEXT_MUTED};
     font-size: 12px;
     padding: 16px;
 }}
@@ -1395,24 +1861,45 @@ class ChatInput(QPlainTextEdit):
     files_dropped = Signal(list)
     image_pasted = Signal(object)
 
+    _MIN_HEIGHT = 44
+    _MAX_HEIGHT = 260
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self._adjusting_height = False
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.textChanged.connect(self._sync_editor_height)
-        self.setFixedHeight(44)
+        self.setFixedHeight(self._MIN_HEIGHT)
 
     def _sync_editor_height(self):
         if self._adjusting_height:
             return
-        document_size = self.document().documentLayout().documentSize()
+        document = self.document()
+        layout = document.documentLayout()
         line_spacing = max(1, self.fontMetrics().lineSpacing())
-        content_height = int(document_size.height() + 0.999)
+        content_height = 0.0
+        block = document.begin()
+        while block.isValid():
+            content_height += layout.blockBoundingRect(block).height()
+            block = block.next()
+        # QPlainTextDocumentLayout.documentSize() 在部分 PySide6 版本中
+        # 返回的是行数而不是像素高度，这里按每个文本块的实际包围盒高度计算。
         if content_height <= 1:
             content_height = (
-                max(1, self.document().blockCount()) * line_spacing)
+                max(1, document.blockCount()) * line_spacing)
         content_height = max(line_spacing, content_height)
-        target = max(44, min(132, content_height + 14))
+        # 文档边距上下各 4px，加上 QSS 的上下内边距 6px + 6px。
+        target = max(
+            self._MIN_HEIGHT,
+            min(
+                self._MAX_HEIGHT,
+                int(content_height + 0.999) + 20,
+            ),
+        )
         if self.height() == target:
             self.updateGeometry()
             return
@@ -1420,8 +1907,26 @@ class ChatInput(QPlainTextEdit):
         try:
             self.setFixedHeight(target)
             self.updateGeometry()
+            self._invalidate_parent_layouts()
         finally:
             self._adjusting_height = False
+
+    def _invalidate_parent_layouts(self):
+        """输入框高度变化后立即让外层输入区重新计算布局。"""
+        parents = []
+        parent = self.parentWidget()
+        while parent is not None:
+            parents.append(parent)
+            parent = parent.parentWidget()
+        for widget in parents:
+            layout = widget.layout()
+            if layout is not None:
+                layout.invalidate()
+            widget.updateGeometry()
+        for widget in parents:
+            layout = widget.layout()
+            if layout is not None:
+                layout.activate()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1489,55 +1994,537 @@ class ChatInput(QPlainTextEdit):
 
 
 class ToggleSwitch(QCheckBox):
-    """紧凑无文字开关。"""
+    """暖纸色圆角开关，带悬停反馈和滑块过渡动画。"""
+
+    _WIDTH = 44
+    _HEIGHT = 26
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(42, 24)
+        self.setFixedSize(self._WIDTH, self._HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setAccessibleName("开关")
+        self._thumb_progress = 1.0 if self.isChecked() else 0.0
+        self._thumb_animation = QPropertyAnimation(
+            self, b"thumb_progress", self)
+        self._thumb_animation.setDuration(150)
+        self._thumb_animation.setEasingCurve(
+            QEasingCurve.Type.OutCubic)
+        self.toggled.connect(self._animate_thumb)
+
+    def _get_thumb_progress(self):
+        return self._thumb_progress
+
+    def _set_thumb_progress(self, value):
+        self._thumb_progress = float(value)
+        self.update()
+
+    thumb_progress = Property(
+        float, _get_thumb_progress, _set_thumb_progress)
+
+    def _animate_thumb(self, checked):
+        target = 1.0 if checked else 0.0
+        if not self.isVisible():
+            self._thumb_animation.stop()
+            self._set_thumb_progress(target)
+            return
+        self._thumb_animation.stop()
+        self._thumb_animation.setStartValue(self._thumb_progress)
+        self._thumb_animation.setEndValue(target)
+        self._thumb_animation.start()
 
     def hitButton(self, pos):
         # QCheckBox 默认只把指示器/文字区域当作点击区；这里让整个开关都能点。
         return self.rect().contains(pos)
 
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.update()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (
+                QEvent.Type.EnabledChange,
+                QEvent.Type.PaletteChange):
+            self.update()
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(
             QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
         enabled = self.isEnabled()
         checked = self.isChecked()
+        hovered = enabled and self.underMouse()
         if not enabled:
-            track_color = QColor("#E5E5E5")
+            if checked:
+                track_fill = QColor("#D9B5A4")
+                track_border = QColor("#D1AB99")
+            else:
+                track_fill = QColor("#EFECE5")
+                track_border = QColor("#E6E2D9")
+        elif checked:
+            track_fill = QColor(
+                "#BE6038" if hovered else "#B4572F")
+            track_border = QColor("#A94E28")
         else:
-            track_color = QColor(
-                "#1F1F1F" if checked else "#C8CED6")
-        painter.setBrush(track_color)
-        painter.drawRoundedRect(QRectF(0, 2, 42, 20), 10, 10)
+            track_fill = QColor(
+                "#DED9CE" if hovered else "#E7E3DA")
+            track_border = QColor(
+                "#CFC8BA" if hovered else "#DDD8CE")
+
+        track_rect = QRectF(1.0, 2.0, 42.0, 22.0)
+        painter.setBrush(track_fill)
+        painter.setPen(QPen(track_border, 1.0))
+        painter.drawRoundedRect(track_rect, 11.0, 11.0)
+
+        if self.hasFocus():
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(180, 87, 47, 90), 1.2))
+            painter.drawRoundedRect(
+                track_rect.adjusted(-0.5, -0.5, 0.5, 0.5),
+                11.5, 11.5)
+
+        knob_size = 18.0
+        knob_y = 4.0
+        knob_x = 3.0 + 20.0 * self._thumb_progress
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 18, 15, 24))
+        painter.drawEllipse(QRectF(
+            knob_x, knob_y + 1.0, knob_size, knob_size))
+        painter.setPen(QPen(QColor(24, 22, 18, 28), 1.0))
         painter.setBrush(QColor(
-            "#FFFFFF" if enabled else "#F5F5F5"))
+            "#FFFFFF" if enabled else "#FAF9F6"))
         painter.drawEllipse(
-            QRectF(24 if checked else 2, 3, 18, 18))
+            QRectF(knob_x, knob_y, knob_size, knob_size))
+
+
+class ProfileIconButton(QPushButton):
+    """模型配置的圆形图标按钮：新建/删除。"""
+
+    def __init__(self, kind="add", parent=None):
+        super().__init__(parent)
+        self._kind = "remove" if kind == "remove" else "add"
+        self.setFixedSize(36, 36)
+        self.setAutoDefault(False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setAccessibleName(
+            "删除模型配置" if self._kind == "remove"
+            else "新建模型配置")
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.update()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(
+            QPainter.RenderHint.Antialiasing, True)
+        enabled = self.isEnabled()
+        hovered = enabled and self.underMouse()
+        pressed = enabled and self.isDown()
+        if not enabled:
+            fill = "#FAF9F6"
+            border = "#ECE8DF"
+            icon = "#C9C3B7"
+        elif self._kind == "remove":
+            if pressed:
+                fill = "#F5E7E2"
+                border = "#DDB8AD"
+                icon = "#9B1C13"
+            elif hovered:
+                fill = "#FBF3F0"
+                border = "#E8C5C0"
+                icon = "#B42318"
+            else:
+                fill = "#F7F5EF"
+                border = "#E5E1D8"
+                icon = "#5D5A54"
+        elif pressed:
+            fill = "#ECE8DF"
+            border = "#C9C3B7"
+            icon = "#242321"
+        elif hovered:
+            fill = "#FFFFFF"
+            border = "#D5D0C5"
+            icon = "#242321"
+        else:
+            fill = "#F7F5EF"
+            border = "#E5E1D8"
+            icon = "#5D5A54"
+
+        circle_size = min(self.width(), self.height()) - 1.0
+        circle = QRectF(
+            (self.width() - circle_size) / 2.0,
+            (self.height() - circle_size) / 2.0,
+            circle_size,
+            circle_size,
+        )
+        painter.setBrush(QColor(fill))
+        painter.setPen(QPen(QColor(border), 1.0))
+        painter.drawEllipse(circle)
+        if self.hasFocus():
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(180, 87, 47, 90), 1.2))
+            painter.drawEllipse(circle.adjusted(2.0, 2.0, -2.0, -2.0))
+
+        pen = QPen(
+            QColor(icon), 1.8, Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        center_x = self.width() / 2.0
+        center_y = self.height() / 2.0
+        half = 5.0
+        painter.drawLine(
+            QPointF(center_x - half, center_y),
+            QPointF(center_x + half, center_y),
+        )
+        if self._kind == "add":
+            painter.drawLine(
+                QPointF(center_x, center_y - half),
+                QPointF(center_x, center_y + half),
+            )
+
+
+class SendArrowButton(QPushButton):
+    """带正常/悬停/按下/禁用四态箭头的发送按钮。"""
+
+    _STATE_FILES = {
+        "normal": "ai_send_normal.svg",
+        "hover": "ai_send_hover.svg",
+        "pressed": "ai_send_pressed.svg",
+        "disabled": "ai_send_disabled.svg",
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pressed_state = False
+        self._hovered = False
+        self._icon_state = ""
+        self.setIconSize(QSize(18, 18))
+        assets_dir = _find_assets_dir()
+        self._state_icons = {}
+        for state, filename in self._STATE_FILES.items():
+            path = os.path.join(assets_dir, filename)
+            icon = QIcon(path)
+            for mode in (
+                    QIcon.Mode.Normal,
+                    QIcon.Mode.Active,
+                    QIcon.Mode.Disabled,
+                    QIcon.Mode.Selected):
+                icon.addFile(path, QSize(), mode, QIcon.State.Off)
+            self._state_icons[state] = icon
+        self._sync_icon()
+
+    def _state_key(self):
+        if not self.isEnabled():
+            return "disabled"
+        if self._pressed_state or self.isDown():
+            return "pressed"
+        if self._hovered:
+            return "hover"
+        return "normal"
+
+    def _sync_icon(self):
+        state = self._state_key()
+        if state != self._icon_state:
+            self.setIcon(self._state_icons[state])
+            self._icon_state = state
+
+    def enterEvent(self, event):
+        self._hovered = True
+        super().enterEvent(event)
+        self._sync_icon()
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        super().leaveEvent(event)
+        self._sync_icon()
+
+    def mousePressEvent(self, event):
+        self._pressed_state = True
+        super().mousePressEvent(event)
+        self._sync_icon()
+
+    def mouseReleaseEvent(self, event):
+        self._pressed_state = False
+        super().mouseReleaseEvent(event)
+        self._sync_icon()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self._sync_icon()
+
+
+def _paint_choice_check(painter, cx, cy):
+    pen = QPen(QColor(_CHAT_ACCENT), 1.8)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    check = QPainterPath()
+    check.moveTo(cx - 4.5, cy)
+    check.lineTo(cx - 1.0, cy + 3.5)
+    check.lineTo(cx + 5.0, cy - 4.0)
+    painter.drawPath(check)
+
+
+class SelectionCheck(QWidget):
+    """自绘统一选中勾，供弹出选择菜单复用。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._checked = False
+        self.setObjectName("dshChoiceCheck")
+        self.setFixedWidth(16)
+        self.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Expanding,
+        )
+
+    def setChecked(self, checked):
+        checked = bool(checked)
+        if self._checked == checked:
+            return
+        self._checked = checked
+        self.update()
+
+    def isChecked(self):
+        return self._checked
+
+    def paintEvent(self, event):
+        if not self._checked:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        _paint_choice_check(
+            painter,
+            self.width() / 2,
+            self.height() / 2 + 0.5,
+        )
+        painter.end()
+
+
+class ModelSelectorItemDelegate(QStyledItemDelegate):
+    """模型下拉项：暖纸色圆角高亮、分组标题与选中勾。"""
+
+    def __init__(self, combo, parent=None):
+        super().__init__(parent)
+        self._combo = combo
+
+    def sizeHint(self, option, index):
+        if index.data(_MODEL_HEADER_ROLE):
+            return QSize(0, 34)
+        return QSize(0, 36)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = option.rect
+        if index.data(_MODEL_HEADER_ROLE):
+            font = QFont(option.font)
+            font.setPixelSize(11)
+            font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(font)
+            painter.setPen(QColor("#8C877D"))
+            painter.drawText(
+                rect.adjusted(12, 8, -12, -3),
+                Qt.AlignmentFlag.AlignVCenter
+                | Qt.AlignmentFlag.AlignLeft,
+                str(index.data(Qt.ItemDataRole.DisplayRole) or ""),
+            )
+            painter.restore()
+            return
+        selected = bool(
+            option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(
+            option.state & QStyle.StateFlag.State_MouseOver)
+        is_current = (
+            self._combo.currentIndex() >= 0
+            and index.row() == self._combo.currentIndex()
+        )
+        row = rect.adjusted(4, 2, -4, -2)
+        if selected or hovered:
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(row), 8, 8)
+            painter.fillPath(
+                path,
+                QColor("#F1EEE6" if selected else "#F7F5EF"),
+            )
+        elif is_current:
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(row), 8, 8)
+            painter.fillPath(path, QColor("#F7F5EF"))
+        font = QFont(option.font)
+        font.setPixelSize(13)
+        font.setWeight(
+            QFont.Weight.Medium
+            if is_current else QFont.Weight.Normal
+        )
+        painter.setFont(font)
+        foreground = index.data(Qt.ItemDataRole.ForegroundRole)
+        if is_current or foreground is None:
+            color = QColor(_CHAT_TEXT)
+        elif isinstance(foreground, QColor):
+            color = QColor(foreground)
+        elif hasattr(foreground, "color"):
+            color = QColor(foreground.color())
+        else:
+            color = QColor(_CHAT_TEXT)
+        painter.setPen(color)
+        text_rect = row.adjusted(12, 0, -34, 0)
+        text = painter.fontMetrics().elidedText(
+            str(index.data(Qt.ItemDataRole.DisplayRole) or ""),
+            Qt.TextElideMode.ElideRight,
+            max(0, text_rect.width()),
+        )
+        painter.drawText(
+            text_rect,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            text,
+        )
+        if is_current:
+            _paint_choice_check(
+                painter,
+                row.right() - 17,
+                row.center().y() + 0.5,
+            )
+        painter.restore()
 
 
 class AdaptiveComboBox(QComboBox):
-    """弹出列表按最长条目自适应宽度，避免配置标题被省略。"""
+    """模型选择框：收起态贴合文本，弹出列表按最长条目自适应宽度。"""
+
+    _POPUP_EXTRA_WIDTH = 72
+    _COLLAPSED_EXTRA_WIDTH = 38
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents)
+        view = self.view()
+        view.setObjectName("aiModelListView")
+        view.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel)
+        view.setMouseTracking(True)
+        view.viewport().setAttribute(
+            Qt.WidgetAttribute.WA_Hover, True)
+        view.setStyleSheet(_MODEL_POPUP_VIEW_STYLE)
+        view.setItemDelegate(
+            ModelSelectorItemDelegate(self, view))
+        self._configure_popup_container(view.window())
+        self.currentTextChanged.connect(self.updateGeometry)
+
+    def _configure_popup_container(self, popup):
+        if popup is None or popup is self:
+            return
+        # 必须在首次显示前设置无边框/无阴影/透明，否则 Windows 上会残留
+        # 原生方形阴影和黑色圆角杂边。
+        popup.setObjectName("aiModelPopupContainer")
+        popup.setWindowFlags(
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint)
+        popup.setAttribute(
+            Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        popup.setAttribute(
+            Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        popup.setStyleSheet(
+            "QFrame#aiModelPopupContainer {"
+            " background: transparent; border: none; }"
+        )
+
+    def _display_text(self):
+        if self.currentIndex() >= 0:
+            return self.currentText()
+        return self.placeholderText()
+
+    def _collapsed_width(self):
+        text = self._display_text()
+        width = self.fontMetrics().horizontalAdvance(text)
+        width += self._COLLAPSED_EXTRA_WIDTH
+        width = max(width, 64)
+        max_width = self.maximumWidth()
+        if 0 < max_width < 16777215:
+            width = min(width, max_width)
+        return int(width)
+
+    def _scroll_current_to_top(self):
+        row = self.currentIndex()
+        if row < 0:
+            return
+        index = self.model().index(row, 0)
+        if not index.isValid():
+            return
+        self.view().scrollTo(
+            index, QAbstractItemView.ScrollHint.PositionAtTop)
+
+    def sizeHint(self):
+        base = super().sizeHint()
+        return QSize(self._collapsed_width(), base.height())
+
+    def minimumSizeHint(self):
+        base = super().minimumSizeHint()
+        return QSize(
+            min(64, self._collapsed_width()),
+            base.height(),
+        )
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.FontChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.Polish,
+        ):
+            self.updateGeometry()
 
     def _popup_width(self):
         model = self.model()
-        default_metrics = QFontMetrics(self.view().font())
+        default_font = QFont(self.view().font())
         width = 0
-        for index in range(self.count()):
-            item = model.item(index) if model is not None else None
-            metrics = (
-                QFontMetrics(item.font())
-                if item is not None else default_metrics
-            )
+        for row in range(self.count()):
+            item = model.item(row) if model is not None else None
+            is_header = bool(
+                item.data(_MODEL_HEADER_ROLE)
+                if item is not None else False)
+            if is_header:
+                metrics_font = QFont(default_font)
+                metrics_font.setPixelSize(11)
+                metrics_font.setWeight(QFont.Weight.DemiBold)
+            else:
+                metrics_font = QFont(
+                    item.font() if item is not None else default_font)
+                metrics_font.setPixelSize(13)
+            metrics = QFontMetrics(metrics_font)
             width = max(
                 width,
-                metrics.horizontalAdvance(self.itemText(index)),
+                metrics.horizontalAdvance(self.itemText(row)),
             )
-        width += 48
+        width += self._POPUP_EXTRA_WIDTH
         screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
             width = min(
@@ -1548,13 +2535,25 @@ class AdaptiveComboBox(QComboBox):
 
     def showPopup(self):
         width = self._popup_width()
-        self.view().setMinimumWidth(width)
+        view = self.view()
+        popup = view.window()
+        if (
+            popup is not None
+            and not popup.testAttribute(
+                Qt.WidgetAttribute.WA_TranslucentBackground)
+        ):
+            self._configure_popup_container(popup)
+        view.doItemsLayout()
+        # 视图首次显示前重新应用样式，避免 Qt 按旧行高裁掉最后一行。
+        view.setStyleSheet(_MODEL_POPUP_VIEW_STYLE)
+        view.setMinimumWidth(width)
         super().showPopup()
-        popup = self.view().window()
+        popup = view.window()
         if popup is not None:
             popup.setMinimumWidth(width)
             if popup.width() < width:
                 popup.resize(width, popup.height())
+        self._scroll_current_to_top()
 
 
 class AgentChoiceComboBox(QComboBox):
@@ -1576,6 +2575,7 @@ class AgentChoiceComboBox(QComboBox):
 
 class DshChoicePopup(QFrame):
     choice_selected = Signal(str)
+    WIDTH = 280
 
     def __init__(self, parent=None):
         super().__init__(
@@ -1586,7 +2586,7 @@ class DshChoicePopup(QFrame):
         )
         self.setAttribute(
             Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedWidth(280)
+        self.setFixedWidth(self.WIDTH)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -1634,29 +2634,52 @@ class DshChoicePopup(QFrame):
             label.setObjectName("dshChoiceLabel")
             text_col.addWidget(label)
             description = str(choice.get("description") or "")
+            desc_label = None
             if description:
                 desc_label = QLabel(description)
                 desc_label.setObjectName("dshChoiceDescription")
                 desc_label.setWordWrap(True)
                 text_col.addWidget(desc_label)
             row.addLayout(text_col, 1)
-            check = QLabel(
-                "✓" if key == str(current_key or "") else "")
-            check.setObjectName("dshChoiceCheck")
-            check.setFixedWidth(16)
-            check.setAlignment(Qt.AlignmentFlag.AlignRight
-                               | Qt.AlignmentFlag.AlignVCenter)
+            check = SelectionCheck()
+            check.setChecked(key == str(current_key or ""))
             row.addWidget(check)
             for child in button.findChildren(
                     QLabel, options=Qt.FindChildOption.FindDirectChildrenOnly):
                 child.setAttribute(
                     Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            label.ensurePolished()
+            text_width = max(
+                120,
+                self.WIDTH - 10 - 16 - 18 - 16 - 14,
+            )
+            title_height = max(
+                label.sizeHint().height(),
+                label.fontMetrics().height(),
+            )
+            if desc_label is not None:
+                desc_label.ensurePolished()
+                desc_label.setFixedWidth(text_width)
+                desc_height = desc_label.heightForWidth(text_width)
+                if desc_height <= 0:
+                    desc_height = desc_label.fontMetrics().height()
+                desc_height = max(
+                    desc_height + 2,
+                    desc_label.fontMetrics().height(),
+                )
+                desc_label.setFixedHeight(desc_height)
+                button.setFixedHeight(max(
+                    54,
+                    8 + title_height + desc_height,
+                ))
+            else:
+                button.setMinimumHeight(36)
             button.clicked.connect(
                 lambda checked=False, value=key: self._choose(value))
             self._layout.addWidget(button)
         card_height = max(
             self._layout.sizeHint().height(),
-            self._layout.totalHeightForWidth(280),
+            self._layout.totalHeightForWidth(self.WIDTH),
         )
         self._card.setFixedHeight(card_height)
         self.setFixedHeight(card_height)
@@ -1712,8 +2735,16 @@ class DshSlashPopup(QFrame):
         self._layout.setSpacing(2)
         self._query = ""
         self._has_matches = False
+        self._extra_commands = []
         self.hide()
         self.refresh("")
+
+    def set_extra_commands(self, commands):
+        self._extra_commands = [
+            dict(command) for command in (commands or [])
+            if isinstance(command, dict)
+        ]
+        self.refresh(self._query)
 
     def _clear_rows(self):
         while self._layout.count():
@@ -1740,7 +2771,8 @@ class DshSlashPopup(QFrame):
         self._clear_rows()
         last_category = ""
         self._has_matches = False
-        for command in _DSH_SLASH_COMMANDS:
+        for command in tuple(_DSH_SLASH_COMMANDS) + tuple(
+                self._extra_commands):
             if not self._matches(command, query):
                 continue
             category = str(command.get("category") or "")
@@ -2243,7 +3275,7 @@ class PlanQuestionChevron(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(
             QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor("#667085"))
+        pen = QPen(QColor("#8B877E"))
         pen.setWidthF(1.5)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -2367,32 +3399,32 @@ class EffortPopup(QFrame):
         self.setFixedWidth(300)
         self.setStyleSheet(f"""
             QFrame#effortPopup {{
-                background: {COLOR_SURFACE};
-                border: 1px solid {COLOR_BORDER};
+                background: #FFFFFF;
+                border: 1px solid {_CHAT_BORDER_STRONG};
                 border-radius: 10px;
             }}
             QLabel#effortValue {{
-                color: {COLOR_PRIMARY};
+                color: {_CHAT_ACCENT};
                 font-size: 18px;
                 font-weight: 700;
             }}
             QLabel#effortModel {{
-                color: {COLOR_TEXT_SECONDARY};
+                color: {_CHAT_TEXT_SECONDARY};
                 font-size: 12px;
             }}
             QLabel#effortHint {{
-                color: {COLOR_TEXT_MUTED};
+                color: {_CHAT_TEXT_MUTED};
                 font-size: 10px;
             }}
             QSlider::groove:horizontal {{
                 height: 8px;
                 border-radius: 4px;
-                background: #E4EDF7;
+                background: #EDE9E0;
             }}
             QSlider::sub-page:horizontal {{
                 height: 8px;
                 border-radius: 4px;
-                background: {COLOR_PRIMARY};
+                background: {_CHAT_ACCENT};
             }}
             QSlider::handle:horizontal {{
                 width: 20px;
@@ -2400,7 +3432,7 @@ class EffortPopup(QFrame):
                 margin: -6px 0;
                 border-radius: 10px;
                 background: #FFFFFF;
-                border: 2px solid {COLOR_PRIMARY};
+                border: 2px solid {_CHAT_ACCENT};
             }}
             QSlider {{
                 min-height: 28px;
@@ -2496,8 +3528,8 @@ class CollapsibleCodeBlock(QFrame):
         self.header = QWidget(self)
         self.header.setObjectName("aiCodeBlockHeader")
         header_layout = QHBoxLayout(self.header)
-        header_layout.setContentsMargins(11, 5, 6, 5)
-        header_layout.setSpacing(6)
+        header_layout.setContentsMargins(10, 4, 5, 4)
+        header_layout.setSpacing(4)
         self.language_label = QLabel(language_text, self.header)
         self.language_label.setObjectName("aiCodeBlockLanguage")
         header_layout.addWidget(self.language_label)
@@ -2853,10 +3885,248 @@ class MessageTextLabel(QLabel):
         self.setSelection(0, len(self.text()))
 
 
+def _relative_time_text(timestamp):
+    try:
+        created = float(timestamp or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if created <= 0:
+        return ""
+    delta = max(0.0, datetime.now().timestamp() - created)
+    if delta < 60:
+        return "刚刚"
+    if delta < 3600:
+        return "{} 分钟前".format(int(delta // 60))
+    if delta < 86400:
+        return "{} 小时前".format(int(delta // 3600))
+    if delta < 7 * 86400:
+        return "{} 天前".format(int(delta // 86400))
+    return datetime.fromtimestamp(created).strftime("%Y-%m-%d")
+
+
+class MessageActionButton(QPushButton):
+    """消息底部操作按钮：统一线性图标，悬停时显示浅暖底。"""
+
+    def __init__(self, kind, tooltip="", text="", parent=None):
+        super().__init__(parent)
+        self.kind = str(kind or "copy")
+        self._hovered = False
+        self._copied = False
+        self.setObjectName("aiMessageActionButton")
+        self.setFixedSize(24, 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(str(tooltip or ""))
+        self.setAccessibleName(str(tooltip or ""))
+        if text:
+            self.setText(text)
+
+    def set_copied(self, copied):
+        copied = bool(copied)
+        if self._copied == copied:
+            return
+        self._copied = copied
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        hovered = self._hovered or self.isDown()
+        if hovered:
+            background = QPainterPath()
+            background.addRoundedRect(
+                QRectF(1, 1, self.width() - 2, self.height() - 2),
+                6,
+                6,
+            )
+            painter.fillPath(background, QColor(_CHAT_HOVER))
+        if self._copied:
+            _paint_choice_check(
+                painter,
+                self.width() / 2,
+                self.height() / 2 + 0.5,
+            )
+            painter.end()
+            return
+        color = QColor(_CHAT_TEXT if hovered else "#8B877E")
+        painter.save()
+        painter.translate(4, 4)
+        scale = 16.0 / 24.0
+        painter.scale(scale, scale)
+        pen = QPen(color, 2.2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        if self.kind == "edit":
+            pencil = QPainterPath()
+            pencil.moveTo(5, 16)
+            pencil.lineTo(4.2, 19.8)
+            pencil.lineTo(8, 19)
+            pencil.lineTo(17.5, 9.5)
+            pencil.lineTo(14.5, 6.5)
+            pencil.closeSubpath()
+            painter.drawPath(pencil)
+            painter.drawLine(QPoint(13.5, 7.5), QPoint(16.5, 10.5))
+        elif self.kind == "retry":
+            painter.drawArc(QRectF(5, 5, 14, 14), 70 * 16, 285 * 16)
+            arrow = QPainterPath()
+            arrow.moveTo(19, 8)
+            arrow.lineTo(19, 4)
+            arrow.lineTo(15, 4)
+            arrow.moveTo(19, 4)
+            arrow.lineTo(15.9, 7.1)
+            painter.drawPath(arrow)
+        else:
+            front = QPainterPath()
+            front.addRoundedRect(QRectF(8, 8, 11, 11), 2.2, 2.2)
+            back = QPainterPath()
+            back.moveTo(16, 8)
+            back.lineTo(16, 6)
+            back.quadTo(16, 4, 14, 4)
+            back.lineTo(6, 4)
+            back.quadTo(4, 4, 4, 6)
+            back.lineTo(4, 14)
+            back.quadTo(4, 16, 6, 16)
+            back.lineTo(8, 16)
+            painter.drawPath(back)
+            painter.drawPath(front)
+        painter.restore()
+        painter.end()
+
+
+class UserMessageItem(QWidget):
+    """用户消息容器：悬停时在气泡下方显示时间与操作按钮。"""
+
+    def __init__(self, bubble, parent=None):
+        super().__init__(parent)
+        self.bubble = bubble
+        self.setObjectName("aiUserMessageItem")
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        bubble.setParent(self)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addWidget(
+            bubble, 0, Qt.AlignmentFlag.AlignRight)
+        self.actions = QWidget(self)
+        self.actions.setObjectName("aiUserMessageActions")
+        # 操作区始终保留固定高度，只在悬停时显示内部控件，避免消息列表
+        # 因下方控件显隐而上下跳动。
+        self.actions.setFixedHeight(24)
+        action_layout = QHBoxLayout(self.actions)
+        action_layout.setContentsMargins(0, 0, 0, 0)
+        action_layout.setSpacing(2)
+        action_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        time_text = _relative_time_text(
+            getattr(bubble, "created_at", 0.0))
+        self.time_label = QLabel(time_text, self.actions)
+        self.time_label.setObjectName("aiMessageTime")
+        if time_text:
+            action_layout.addWidget(self.time_label)
+            action_layout.addSpacing(4)
+        self.retry_button = MessageActionButton(
+            "retry", "重新发送", parent=self.actions)
+        self.edit_button = MessageActionButton(
+            "edit", "编辑消息", parent=self.actions)
+        self.copy_button = MessageActionButton(
+            "copy", "复制", text="复制", parent=self.actions)
+        action_layout.addWidget(self.retry_button)
+        action_layout.addWidget(self.edit_button)
+        action_layout.addWidget(self.copy_button)
+        layout.addWidget(
+            self.actions, 0, Qt.AlignmentFlag.AlignRight)
+        self._action_widgets = (
+            self.time_label,
+            self.retry_button,
+            self.edit_button,
+            self.copy_button,
+        )
+        self._actions_revealed = False
+        for widget in self._action_widgets:
+            widget.hide()
+        for target in (
+            self,
+            bubble,
+            bubble.text_label,
+            self.actions,
+        ):
+            target.installEventFilter(self)
+        self.retry_button.clicked.connect(
+            lambda checked=False: self.bubble.retry_requested.emit(
+                self.bubble.content))
+        self.edit_button.clicked.connect(
+            lambda checked=False: self.bubble.edit_requested.emit(
+                self.bubble.content))
+        self.copy_button.clicked.connect(self._copy)
+        self._copy_timer = QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.setInterval(1200)
+        self._copy_timer.timeout.connect(self._restore_copy)
+
+    def _copy(self):
+        self.bubble.copy_content()
+        self.copy_button.set_copied(True)
+        self.copy_button.setToolTip("已复制")
+        self.copy_button.setText("已复制")
+        self._copy_timer.start()
+
+    def _restore_copy(self):
+        try:
+            self.copy_button.set_copied(False)
+            self.copy_button.setToolTip("复制")
+            self.copy_button.setText("复制")
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, watched, event):
+        if event.type() in (
+            QEvent.Type.Enter,
+            QEvent.Type.HoverEnter,
+            QEvent.Type.MouseMove,
+        ):
+            self._sync_hover_state()
+        elif event.type() in (
+            QEvent.Type.Leave,
+            QEvent.Type.HoverLeave,
+        ):
+            QTimer.singleShot(0, self._sync_hover_state)
+        return super().eventFilter(watched, event)
+
+    def _sync_hover_state(self):
+        try:
+            position = self.mapFromGlobal(QCursor.pos())
+        except RuntimeError:
+            return
+        self.set_hovered(self.rect().contains(position))
+
+    def set_hovered(self, hovered):
+        hovered = bool(hovered)
+        if self._actions_revealed == hovered:
+            return
+        self._actions_revealed = hovered
+        for widget in self._action_widgets:
+            widget.setVisible(hovered)
+
+
 class MessageBubble(QFrame):
-    def __init__(self, role, content, parent=None):
+    edit_requested = Signal(str)
+    retry_requested = Signal(str)
+
+    def __init__(
+            self, role, content, parent=None, created_at=0.0):
         super().__init__(parent)
         self.role = role
+        self.created_at = float(created_at or 0.0)
         self._content = str(content or "")
         self._syncing_height = False
         self._streaming = False
@@ -2870,7 +4140,8 @@ class MessageBubble(QFrame):
 
         layout = QVBoxLayout(self)
         if assistant:
-            layout.setContentsMargins(2, 2, 2, 10)
+            layout.setContentsMargins(2, 1, 2, 2)
+            layout.setSpacing(4)
         else:
             # Rich-text line boxes keep their trailing leading below the
             # glyphs. Compensate outside the label so one-line and final-line
@@ -2881,19 +4152,27 @@ class MessageBubble(QFrame):
                 14,
                 _USER_BUBBLE_BOTTOM_PADDING,
             )
-        layout.setSpacing(0)
+            layout.setSpacing(0)
+        self._assistant_header = None
         self.role_label = QLabel(
             ASSISTANT_NAME if assistant else "你")
         self.role_label.setObjectName(
             "aiAssistantRole" if assistant else "aiUserRole")
         self.role_label.hide()
         if assistant:
-            self.copy_button = QPushButton("复制")
-            self.copy_button.setObjectName("aiCopyButton")
-            self.copy_button.setCursor(
-                Qt.CursorShape.PointingHandCursor)
-            self.copy_button.clicked.connect(self.copy_content)
-            self.copy_button.hide()
+            self._assistant_header = QWidget(self)
+            self._assistant_header.setObjectName("aiAssistantHeader")
+            header_layout = QHBoxLayout(self._assistant_header)
+            header_layout.setContentsMargins(0, 0, 0, 0)
+            header_layout.setSpacing(6)
+            self.mark_label = QLabel("✳", self._assistant_header)
+            self.mark_label.setObjectName("aiAssistantMark")
+            header_layout.addWidget(self.mark_label)
+            self.role_label.setParent(self._assistant_header)
+            self.role_label.show()
+            header_layout.addWidget(self.role_label)
+            header_layout.addStretch(1)
+            layout.addWidget(self._assistant_header)
 
         self._content_host = QWidget(self)
         self._content_host.setObjectName("aiMessageContent")
@@ -2905,6 +4184,31 @@ class MessageBubble(QFrame):
         self.text_labels = []
         self.text_label = self._create_text_label()
         layout.addWidget(self._content_host)
+        if assistant:
+            self._assistant_actions = QWidget(self)
+            self._assistant_actions.setObjectName("aiMessageActions")
+            actions_layout = QHBoxLayout(self._assistant_actions)
+            actions_layout.setContentsMargins(0, 0, 0, 0)
+            actions_layout.setSpacing(4)
+            self.copy_button = MessageActionButton(
+                "copy",
+                "复制这条回复",
+                text="复制",
+                parent=self._assistant_actions,
+            )
+            self.copy_button.setObjectName("aiCopyButton")
+            self.copy_button.setToolTip("复制这条回复")
+            self.copy_button.clicked.connect(
+                self._copy_content_with_feedback)
+            self.copy_button.hide()
+            actions_layout.addWidget(self.copy_button)
+            actions_layout.addStretch(1)
+            layout.addWidget(self._assistant_actions)
+            self._copy_reset_timer = QTimer(self)
+            self._copy_reset_timer.setSingleShot(True)
+            self._copy_reset_timer.setInterval(1200)
+            self._copy_reset_timer.timeout.connect(
+                self._restore_copy_label)
         self.set_content(content)
 
     def _create_text_label(self):
@@ -2971,7 +4275,8 @@ class MessageBubble(QFrame):
             default=0,
         )
         margins = self.layout().contentsMargins()
-        text_headroom = max(12, metrics.averageCharWidth() * 2)
+        # 仅保留 2px 取整余量，避免短气泡右侧多出一段空白。
+        text_headroom = 2
         target_width = (
             natural_width + margins.left() + margins.right()
             + self.frameWidth() * 2
@@ -3070,10 +4375,13 @@ class MessageBubble(QFrame):
 
     def set_content(self, content):
         self._content = str(content or "")
+        if self.role == "assistant":
+            self.copy_button.setText("复制")
         if self._streaming:
             self._apply_streaming_text()
         else:
             self._apply_content_text()
+        self._sync_copy_button()
         self._apply_width_limit()
 
     @property
@@ -3086,6 +4394,7 @@ class MessageBubble(QFrame):
             self._apply_streaming_text()
         else:
             self._apply_content_text()
+        self._sync_copy_button()
         self._apply_width_limit()
 
     def set_streaming(self, streaming):
@@ -3099,6 +4408,34 @@ class MessageBubble(QFrame):
         else:
             self._apply_content_text()
             self._apply_width_limit()
+        self._sync_copy_button()
+
+    def _sync_copy_button(self):
+        if self.role != "assistant":
+            return
+        visible = (
+            not self._streaming and bool(self._content.strip()))
+        self.copy_button.setVisible(visible)
+        actions = getattr(self, "_assistant_actions", None)
+        if actions is not None:
+            actions.setVisible(visible)
+
+    def _copy_content_with_feedback(self):
+        self.copy_content()
+        if hasattr(self.copy_button, "set_copied"):
+            self.copy_button.set_copied(True)
+        self.copy_button.setToolTip("已复制")
+        self.copy_button.setText("已复制")
+        self._copy_reset_timer.start()
+
+    def _restore_copy_label(self):
+        try:
+            if hasattr(self.copy_button, "set_copied"):
+                self.copy_button.set_copied(False)
+            self.copy_button.setToolTip("复制这条回复")
+            self.copy_button.setText("复制")
+        except RuntimeError:
+            pass
 
     def copy_content(self):
         QApplication.clipboard().setText(self._content)
@@ -3409,7 +4746,7 @@ class AttachmentCard(QFrame):
 
 
 class ToolTrace(QFrame):
-    """轻量工具执行行，不占聊天气泡。"""
+    """轻量的工具执行行，类似 Codex/Claude 的工具活动记录。"""
 
     def __init__(self, text, parent=None):
         super().__init__(parent)
@@ -3418,11 +4755,12 @@ class ToolTrace(QFrame):
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Preferred)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 1, 2, 1)
-        layout.setSpacing(7)
-        self.mark_label = QLabel("›")
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(8)
+        self.mark_label = QLabel("●")
         self.mark_label.setObjectName("aiToolTraceMark")
-        self.mark_label.setFixedWidth(10)
+        self.mark_label.setFixedWidth(12)
+        self.mark_label.setProperty("status", "running")
         layout.addWidget(
             self.mark_label, 0, Qt.AlignmentFlag.AlignTop)
         self.text_label = QLabel(str(text or ""))
@@ -3435,10 +4773,15 @@ class ToolTrace(QFrame):
         layout.addWidget(self.text_label, 1)
 
     def set_text(self, text, status="running"):
+        status = str(status or "running")
         self.text_label.setText(str(text or ""))
-        self.text_label.setProperty("status", str(status or "running"))
-        self.text_label.style().unpolish(self.text_label)
-        self.text_label.style().polish(self.text_label)
+        self.text_label.setProperty("status", status)
+        self.mark_label.setText(
+            {"done": "✓", "error": "✕"}.get(status, "●"))
+        self.mark_label.setProperty("status", status)
+        for widget in (self.mark_label, self.text_label):
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
 
     @property
     def text(self):
@@ -3611,53 +4954,47 @@ class AIChatSettingsDialog(QDialog):
         self._active_profile_id = str(
             self._settings.get("ai_active_profile") or "")
 
+        self.setObjectName("aiSettingsDialog")
+        self.setStyleSheet(_AI_SETTINGS_STYLE)
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 8, 16)
-        root.setSpacing(12)
+        root.setContentsMargins(24, 20, 24, 18)
+        root.setSpacing(14)
         title = QLabel("模型设置")
-        title.setStyleSheet(
-            "font-size:18px;font-weight:700;color:#1F2937;")
+        title.setObjectName("aiSettingsTitle")
         root.addWidget(title)
-        hint = QLabel(
-            "安小护与桌宠共用当前激活的模型配置和 Windows DPAPI 密钥。"
-            "API Key 只保存在本机。")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#5F6B7A;font-size:12px;")
-        root.addWidget(hint)
 
-        profile_row = QHBoxLayout()
-        profile_row.setContentsMargins(0, 0, 12, 0)
-        profile_row.setSpacing(6)
+        profile_card = QFrame()
+        profile_card.setObjectName("aiSettingsProfileRow")
+        profile_card_lo = QVBoxLayout(profile_card)
+        profile_card_lo.setContentsMargins(14, 10, 14, 10)
+        profile_card_lo.setSpacing(8)
         profile_label = QLabel("模型配置")
-        profile_label.setStyleSheet(
-            "color:#1F2937;font-size:13px;font-weight:600;")
-        profile_row.addWidget(profile_label)
+        profile_label.setObjectName("aiProfileLabel")
+        profile_card_lo.addWidget(profile_label)
+        profile_row = QHBoxLayout()
+        profile_row.setContentsMargins(0, 0, 0, 0)
+        profile_row.setSpacing(8)
         self.profile_combo = QComboBox()
-        self.profile_combo.setMinimumHeight(CONTROL_HEIGHT)
+        self.profile_combo.setMinimumHeight(36)
         self.profile_combo.currentIndexChanged.connect(
             self._on_profile_changed)
         profile_row.addWidget(self.profile_combo, 1)
-        self.add_profile_button = QPushButton("＋")
+        self.add_profile_button = ProfileIconButton("add")
         self.add_profile_button.setObjectName("aiProfileButton")
-        self.add_profile_button.setFixedSize(36, 36)
-        self.add_profile_button.setAutoDefault(False)
-        self.add_profile_button.setStyleSheet(_PROFILE_BUTTON_STYLE)
         self.add_profile_button.setToolTip("新建模型配置")
         self.add_profile_button.clicked.connect(self._add_profile)
         profile_row.addWidget(
             self.add_profile_button, 0,
             Qt.AlignmentFlag.AlignVCenter)
-        self.delete_profile_button = QPushButton("−")
+        self.delete_profile_button = ProfileIconButton("remove")
         self.delete_profile_button.setObjectName("aiProfileButton")
-        self.delete_profile_button.setFixedSize(36, 36)
-        self.delete_profile_button.setAutoDefault(False)
-        self.delete_profile_button.setStyleSheet(_PROFILE_BUTTON_STYLE)
         self.delete_profile_button.setToolTip("删除当前模型配置")
         self.delete_profile_button.clicked.connect(self._delete_profile)
         profile_row.addWidget(
             self.delete_profile_button, 0,
             Qt.AlignmentFlag.AlignVCenter)
-        root.addLayout(profile_row)
+        profile_card_lo.addLayout(profile_row)
+        root.addWidget(profile_card)
 
         scroll = QScrollArea()
         scroll.setObjectName("aiSettingsScroll")
@@ -3673,14 +5010,45 @@ class AIChatSettingsDialog(QDialog):
         body = QWidget()
         body.setAutoFillBackground(False)
         body_lo = QVBoxLayout(body)
-        body_lo.setContentsMargins(0, 0, 12, 0)
+        body_lo.setContentsMargins(0, 0, 4, 0)
         body_lo.setSpacing(12)
         scroll.viewport().setAutoFillBackground(False)
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
 
-        form = QFormLayout()
-        form.setSpacing(9)
+        def make_card(title_text, spacing=10):
+            card = QFrame()
+            card.setObjectName("aiSettingsCard")
+            card_lo = QVBoxLayout(card)
+            card_lo.setContentsMargins(18, 16, 18, 16)
+            card_lo.setSpacing(spacing)
+            if title_text:
+                section_title = QLabel(title_text)
+                section_title.setObjectName("aiSettingsSectionTitle")
+                card_lo.addWidget(section_title)
+            return card, card_lo
+
+        def make_form():
+            form = QFormLayout()
+            form.setContentsMargins(0, 4, 0, 0)
+            form.setHorizontalSpacing(16)
+            form.setVerticalSpacing(10)
+            form.setLabelAlignment(
+                Qt.AlignmentFlag.AlignLeft
+                | Qt.AlignmentFlag.AlignVCenter)
+            form.setFieldGrowthPolicy(
+                QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+            return form
+
+        def make_hint(text, object_name=""):
+            hint = QLabel(text)
+            hint.setObjectName(
+                object_name or "aiSettingsFieldHint")
+            hint.setWordWrap(True)
+            return hint
+
+        connection_card, connection_lo = make_card("模型连接")
+        form = make_form()
         self.profile_name = QLineEdit()
         self.profile_name.setPlaceholderText("例如：DeepSeek 官方")
         form.addRow("配置名称", self.profile_name)
@@ -3716,104 +5084,52 @@ class AIChatSettingsDialog(QDialog):
         self.model.lineEdit().setPlaceholderText("deepseek-chat")
         self.fetch_models_button = QPushButton("获取模型列表")
         self.fetch_models_button.setMinimumHeight(CONTROL_HEIGHT)
+        self.fetch_models_button.setAutoDefault(False)
         self.fetch_models_button.clicked.connect(self.fetch_models)
         model_lo.addWidget(self.model, 1)
         model_lo.addWidget(self.fetch_models_button)
         form.addRow("模型名称", model_row)
+        connection_lo.addLayout(form)
+        body_lo.addWidget(connection_card)
 
-        self.max_tokens = QSpinBox()
-        self.max_tokens.setRange(256, 32768)
-        self.max_tokens.setSingleStep(256)
-        form.addRow("最大输出 token 数", self.max_tokens)
+        capability_card, capability_lo = make_card("模型能力")
+        capability_form = make_form()
 
-        self.temperature = QDoubleSpinBox()
-        self.temperature.setRange(0.0, 2.0)
-        self.temperature.setSingleStep(0.1)
-        self.temperature.setDecimals(1)
-        self.temperature.setToolTip(
-            "控制回复的随机性：越低越稳定、收敛，越高越发散、有创意。")
-        form.addRow("Temperature（随机性）", self.temperature)
-        temperature_hint = QLabel(
-            "0 更稳定，数值越高越发散；日常建议 0.5–0.8。")
-        temperature_hint.setObjectName("temperatureHint")
-        temperature_hint.setWordWrap(True)
-        temperature_hint.setStyleSheet(
-            "color:#8A96A3;font-size:10px;"
-            "padding:0 0 2px 0;")
-        form.addRow(temperature_hint)
-
-        self.context_window = QSpinBox()
-        self.context_window.setRange(1, 1024)
-        self.context_window.setSuffix(" K")
-        self.context_window.setToolTip(
-            "上下文窗口按 token 估算，例如 128 K。")
-        form.addRow("上下文窗口", self.context_window)
-        context_hint = QLabel(
-            "例如 128 K；越大越记得多，但请求更慢、"
-            "消耗更多 token。")
-        context_hint.setObjectName("contextWindowHint")
-        context_hint.setWordWrap(True)
-        context_hint.setStyleSheet(
-            "color:#8A96A3;font-size:10px;"
-            "padding:0 0 2px 0;")
-        form.addRow(context_hint)
-
-        agent_title = QLabel("安小护代理")
-        agent_title.setStyleSheet(
-            "color:#5F6B7A;font-size:12px;font-weight:600;"
-            "padding-top:8px;")
-        body_lo.addWidget(agent_title)
-        agent_form = QFormLayout()
-        agent_form.setSpacing(9)
-        self.browser_persist_session = QCheckBox(
-            "记住安小护浏览器的登录状态")
-        self.browser_persist_session.setToolTip(
-            "开启后 Cookie 和网页缓存保存在本机；"
-            "公共电脑建议关闭。")
-        agent_form.addRow("", self.browser_persist_session)
-        body_lo.addLayout(agent_form)
-        self._load_agent_fields()
-        body_lo.addLayout(form)
-
-        type_title = QLabel("输入类型")
-        type_title.setStyleSheet(
-            "color:#5F6B7A;font-size:12px;font-weight:600;")
-        body_lo.addWidget(type_title)
-        type_row = QHBoxLayout()
+        type_row_widget = QWidget()
+        type_row = QHBoxLayout(type_row_widget)
+        type_row.setContentsMargins(0, 0, 0, 0)
         type_row.setSpacing(18)
         self.input_text = QCheckBox("文本")
         self.input_image = QCheckBox("图片")
         type_row.addWidget(self.input_text)
         type_row.addWidget(self.input_image)
         type_row.addStretch(1)
-        body_lo.addLayout(type_row)
+        capability_form.addRow("输入类型", type_row_widget)
 
-        reasoning_row = QHBoxLayout()
         reasoning_title = QLabel("推理等级")
-        reasoning_title.setStyleSheet(
-            "color:#5F6B7A;font-size:12px;font-weight:600;")
         reasoning_title.setToolTip(
             "关闭后不向 API 发送 reasoning_effort，"
             "底部强度选择也会停用。")
-        reasoning_row.addWidget(reasoning_title)
+        reasoning_control = QWidget()
+        reasoning_row = QHBoxLayout(reasoning_control)
+        reasoning_row.setContentsMargins(0, 0, 0, 0)
         reasoning_row.addStretch(1)
         self.reasoning_enabled = ToggleSwitch()
         self.reasoning_enabled.setToolTip("开启或关闭推理等级参数")
         reasoning_row.addWidget(self.reasoning_enabled)
-        body_lo.addLayout(reasoning_row)
+        capability_form.addRow(reasoning_title, reasoning_control)
 
         self.reasoning_map_box = QWidget()
         map_lo = QGridLayout(self.reasoning_map_box)
         map_lo.setContentsMargins(0, 2, 0, 0)
         map_lo.setHorizontalSpacing(10)
-        map_lo.setVerticalSpacing(5)
+        map_lo.setVerticalSpacing(6)
         map_lo.setColumnStretch(0, 1)
         map_lo.setColumnStretch(1, 1)
         level_head = QLabel("档位")
         value_head = QLabel("API 参数值")
         for label in (level_head, value_head):
-            label.setStyleSheet(
-                "color:#8A96A3;font-size:11px;")
+            label.setObjectName("aiSettingsFieldHint")
         map_lo.addWidget(level_head, 0, 0)
         map_lo.addWidget(value_head, 0, 1)
         self.reasoning_value_edits = {}
@@ -3837,23 +5153,85 @@ class AIChatSettingsDialog(QDialog):
                 self.reasoning_value_edits[level] = value_edit
             map_lo.addWidget(level_edit, row, 0)
             map_lo.addWidget(value_edit, row, 1)
-        body_lo.addWidget(self.reasoning_map_box)
+        capability_form.addRow("", self.reasoning_map_box)
+        capability_lo.addLayout(capability_form)
         self.reasoning_enabled.toggled.connect(
             self._update_reasoning_controls)
+        body_lo.addWidget(capability_card)
+
+        agent_card, agent_lo = make_card("安小护代理")
+        self.browser_persist_session = QCheckBox(
+            "记住安小护浏览器的登录状态")
+        self.browser_persist_session.setToolTip(
+            "开启后 Cookie 和网页缓存保存在本机；"
+            "公共电脑建议关闭。")
+        agent_lo.addWidget(self.browser_persist_session)
+        self._load_agent_fields()
+        body_lo.addWidget(agent_card)
+
+        advanced_card, advanced_lo = make_card("", spacing=4)
+        self.advanced_toggle = QPushButton(
+            "▸ 高级参数（通常无需修改）")
+        self.advanced_toggle.setObjectName("aiSettingsAdvancedButton")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setAutoDefault(False)
+        self.advanced_toggle.setToolTip(
+            "调整最大输出 token 数与上下文窗口，通常保持默认即可。")
+        self.advanced_toggle.clicked.connect(
+            self._set_advanced_expanded)
+        advanced_lo.addWidget(self.advanced_toggle)
+        self._advanced_panel = QWidget()
+        advanced_panel_lo = QVBoxLayout(self._advanced_panel)
+        advanced_panel_lo.setContentsMargins(0, 4, 0, 0)
+        advanced_panel_lo.setSpacing(8)
+        advanced_form = make_form()
+        advanced_form.setContentsMargins(0, 0, 0, 0)
+        self.max_tokens = QSpinBox()
+        self.max_tokens.setRange(256, 32768)
+        self.max_tokens.setSingleStep(256)
+        self.max_tokens.setToolTip(
+            "单次回复的最大输出 token 数；不是输入上限。")
+        advanced_form.addRow("最大输出 token 数", self.max_tokens)
+        self.max_tokens_hint = make_hint(
+            "只限制模型单次回复的长度，不是输入上限；"
+            "日常 4096–8192 即可。",
+            "maxTokensHint",
+        )
+        advanced_form.addRow("", self.max_tokens_hint)
+
+        self.context_window = QSpinBox()
+        self.context_window.setRange(1, 1024)
+        self.context_window.setSuffix(" K")
+        self.context_window.setToolTip(
+            "上下文窗口按 token 估算，例如 128 K。")
+        advanced_form.addRow("上下文窗口", self.context_window)
+        self.context_window_hint = make_hint(
+            "模型一次能记住的上下文长度，例如 128 K；"
+            "越大越消耗 token、响应越慢。",
+            "contextWindowHint",
+        )
+        advanced_form.addRow("", self.context_window_hint)
+        advanced_panel_lo.addLayout(advanced_form)
+        self._advanced_panel.setVisible(False)
+        advanced_lo.addWidget(self._advanced_panel)
+        body_lo.addWidget(advanced_card)
 
         self.model_status = QLabel("")
         self.model_status.setWordWrap(True)
-        self.model_status.setStyleSheet(
-            "color:#5F6B7A;font-size:12px;")
         body_lo.addWidget(self.model_status)
         body_lo.addStretch(1)
 
         footer = QHBoxLayout()
-        footer.setContentsMargins(0, 0, 12, 0)
+        footer.setContentsMargins(0, 2, 0, 0)
+        footer.setSpacing(8)
         footer.addStretch(1)
         cancel = QPushButton("取消")
+        cancel.setAutoDefault(False)
+        cancel.setFixedHeight(34)
         cancel.clicked.connect(self.reject)
         save = QPushButton("保存")
+        save.setObjectName("aiSettingsPrimaryButton")
+        save.setFixedHeight(34)
         save.setDefault(True)
         save.clicked.connect(self.accept)
         footer.addWidget(cancel)
@@ -3866,7 +5244,7 @@ class AIChatSettingsDialog(QDialog):
             max_height = max(
                 560, screen.availableGeometry().height() - 60)
         self.setMaximumHeight(max_height)
-        self.resize(680, min(900, max_height))
+        self.resize(720, min(860, max_height))
 
         for widget in (
             self.provider,
@@ -3874,13 +5252,11 @@ class AIChatSettingsDialog(QDialog):
             self.api_key,
             self.model,
             self.profile_name,
-            self.profile_combo,
             self.max_tokens,
-            self.temperature,
             self.context_window,
         ):
             widget.setFixedHeight(CONTROL_HEIGHT)
-        self.profile_combo.setFixedHeight(38)
+        self.profile_combo.setFixedHeight(36)
 
         self._editing_profile_id = self._active_profile_id
         self._refresh_profile_combo(self._active_profile_id)
@@ -3895,6 +5271,17 @@ class AIChatSettingsDialog(QDialog):
     def _load_agent_fields(self):
         self.browser_persist_session.setChecked(
             bool(self._settings.get("browser_persist_session", False)))
+
+    def _set_advanced_expanded(self, expanded):
+        expanded = bool(expanded)
+        if self.advanced_toggle.isChecked() != expanded:
+            self.advanced_toggle.blockSignals(True)
+            self.advanced_toggle.setChecked(expanded)
+            self.advanced_toggle.blockSignals(False)
+        self._advanced_panel.setVisible(expanded)
+        self.advanced_toggle.setText(
+            "▾ 高级参数（通常无需修改）" if expanded
+            else "▸ 高级参数（通常无需修改）")
 
     @staticmethod
     def _safe_int(value, default):
@@ -3988,8 +5375,6 @@ class AIChatSettingsDialog(QDialog):
                 self.model.setCurrentIndex(index)
             self.max_tokens.setValue(
                 self._safe_int(profile.get("max_tokens"), 4096))
-            self.temperature.setValue(
-                self._safe_float(profile.get("temperature"), 0.5))
             self.context_window.setValue(
                 self._safe_int(
                     profile.get("context_window_k"), 128))
@@ -4041,7 +5426,6 @@ class AIChatSettingsDialog(QDialog):
         ):
             profile["models"].append(profile["model"])
         profile["max_tokens"] = self.max_tokens.value()
-        profile["temperature"] = self.temperature.value()
         profile["context_window_k"] = self.context_window.value()
         profile["input_text"] = self.input_text.isChecked()
         profile["input_image"] = self.input_image.isChecked()
@@ -4134,7 +5518,7 @@ class AIChatSettingsDialog(QDialog):
         label.setText(text)
         label.setStyleSheet(
             "color:{};font-size:12px;".format(
-                "#C42B1C" if error else "#5F6B7A"))
+                "#B42318" if error else _CHAT_TEXT_MUTED))
 
     def fetch_models(self):
         self._stop_model_worker()
@@ -4229,7 +5613,13 @@ class AIChatSettingsDialog(QDialog):
                 if self.model.itemData(index)
             ],
             "ai_max_tokens": self.max_tokens.value(),
-            "ai_temperature": self.temperature.value(),
+            "ai_temperature": self._safe_float(
+                (
+                    self._profile_by_id(self._editing_profile_id)
+                    or {}
+                ).get("temperature"),
+                0.5,
+            ),
             "ai_context_window_k": self.context_window.value(),
             "ai_input_text": self.input_text.isChecked(),
             "ai_input_image": self.input_image.isChecked(),
@@ -4360,6 +5750,27 @@ class AIChatPage(QWidget):
     _subagent_trace = _session_runtime_property("subagent_trace")
     _subagent_request = _session_runtime_property(
         "subagent_request")
+    _subagent_history = _session_runtime_property("subagent_history")
+    _subagent_tools = _session_runtime_property("subagent_tools")
+    _subagent_tool_names = _session_runtime_property(
+        "subagent_tool_names")
+    _subagent_tool_rounds = _session_runtime_property(
+        "subagent_tool_rounds")
+    _subagent_tool_calls = _session_runtime_property(
+        "subagent_tool_calls")
+    _subagent_pending_calls = _session_runtime_property(
+        "subagent_pending_calls")
+    _subagent_workspace = _session_runtime_property("subagent_workspace")
+    _subagent_permission_scope = _session_runtime_property(
+        "subagent_permission_scope")
+    _subagent_system_prompt = _session_runtime_property(
+        "subagent_system_prompt")
+    _subagent_access = _session_runtime_property("subagent_access")
+    _subagent_tool_audit = _session_runtime_property(
+        "subagent_tool_audit")
+    _mcp_worker = _session_runtime_property("mcp_worker")
+    _mcp_action = _session_runtime_property("mcp_action")
+    _mcp_trace = _session_runtime_property("mcp_trace")
     _post_send_attachment_worker = _session_runtime_property(
         "post_send_attachment_worker")
     _post_send_attachment_context = _session_runtime_property(
@@ -4455,6 +5866,9 @@ class AIChatPage(QWidget):
         self._settings = pet_config.load_config()
         self._store = AIChatStore(
             os.path.join(self._data_dir, "ai_chat.db"))
+        self._mcp = McpManager(
+            os.path.join(self._data_dir, "mcp_servers.json"))
+        self._plugins = AnxiaohuPluginManager(self._data_dir)
         self._project_name = self._store.bootstrap_project("默认项目")
         self._store.interrupt_running_agent_runs()
         self._worker = None
@@ -4477,6 +5891,7 @@ class AIChatPage(QWidget):
             "project_folder": default_folder,
             "permission_scope": PERMISSION_SCOPE_WORKSPACE,
             "interaction_mode": INTERACTION_MODE_AGENT,
+            "autonomy": AUTONOMY_STANDARD,
         }
         self._pending_chunks = ""
         self._stream_text = ""
@@ -4503,6 +5918,10 @@ class AIChatPage(QWidget):
         self._subagent_action = None
         self._subagent_trace = None
         self._subagent_request = {}
+        self._reset_subagent_tool_state()
+        self._mcp_worker = None
+        self._mcp_action = None
+        self._mcp_trace = None
         self._attachments = []
         self._attachment_loader = None
         self._attachment_loading = False
@@ -4531,11 +5950,11 @@ class AIChatPage(QWidget):
 
         header = QWidget()
         header.setObjectName("aiChatHeader")
-        header.setFixedHeight(66)
+        header.setFixedHeight(52)
         header_lo = QHBoxLayout(header)
-        header_lo.setContentsMargins(20, 10, 5, 10)
+        header_lo.setContentsMargins(20, 7, 5, 7)
         title_col = QVBoxLayout()
-        title_col.setSpacing(2)
+        title_col.setSpacing(1)
         self._title = QLabel("新对话")
         self._title.setObjectName("aiChatTitle")
         title_col.addWidget(self._title)
@@ -4544,6 +5963,25 @@ class AIChatPage(QWidget):
         title_col.addWidget(self._status)
         header_lo.addLayout(title_col)
         header_lo.addStretch(1)
+        self._header_mcp = QPushButton("MCP")
+        self._header_mcp.setObjectName("aiToolButton")
+        self._header_mcp.setToolTip(
+            "管理 MCP 外部工具服务器")
+        self._header_mcp.clicked.connect(self.open_mcp_dialog)
+        header_lo.addWidget(self._header_mcp)
+        self._header_memory = QPushButton("记忆")
+        self._header_memory.setObjectName("aiToolButton")
+        self._header_memory.setToolTip(
+            "管理安小护长期记忆")
+        self._header_memory.clicked.connect(
+            self.open_memory_dialog)
+        header_lo.addWidget(self._header_memory)
+        self._header_plugins = QPushButton("插件")
+        self._header_plugins.setObjectName("aiToolButton")
+        self._header_plugins.setToolTip(
+            "管理本地声明式插件")
+        self._header_plugins.clicked.connect(self.open_plugins_dialog)
+        header_lo.addWidget(self._header_plugins)
         self._header_timeline = QPushButton("任务记录")
         self._header_timeline.setObjectName("aiToolButton")
         self._header_timeline.setToolTip(
@@ -4579,21 +6017,22 @@ class AIChatPage(QWidget):
         self._message_layout = QVBoxLayout(self._message_host)
         self._message_layout.setSizeConstraint(
             QLayout.SizeConstraint.SetMinAndMaxSize)
-        self._message_layout.setContentsMargins(32, 20, 32, 20)
-        self._message_layout.setSpacing(12)
+        self._message_layout.setContentsMargins(32, 26, 32, 26)
+        self._message_layout.setSpacing(16)
         self._message_layout.addStretch(1)
         self._message_scroll.setWidget(self._message_host)
+        self._message_scroll.viewport().installEventFilter(self)
         main_lo.addWidget(self._message_scroll, 1)
 
         composer_frame = QFrame()
         composer_frame.setObjectName("aiComposerFrame")
         composer_lo = QVBoxLayout(composer_frame)
-        composer_lo.setContentsMargins(20, 4, 20, 12)
+        composer_lo.setContentsMargins(20, 6, 20, 14)
         composer_lo.setSpacing(0)
 
         self._composer_shell = QWidget()
         self._composer_shell.setObjectName("aiComposerShell")
-        self._composer_shell.setMaximumWidth(980)
+        self._composer_shell.setMaximumWidth(900)
         self._composer_shell.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         shell_lo = QVBoxLayout(self._composer_shell)
@@ -4634,9 +6073,9 @@ class AIChatPage(QWidget):
 
         self._composer_box = QFrame()
         self._composer_box.setObjectName("aiComposerBox")
-        self._composer_box.setMinimumHeight(96)
+        self._composer_box.setMinimumHeight(88)
         composer_box_lo = QVBoxLayout(self._composer_box)
-        composer_box_lo.setContentsMargins(8, 6, 8, 7)
+        composer_box_lo.setContentsMargins(10, 8, 10, 8)
         composer_box_lo.setSpacing(2)
 
         self._attachment_scroll = QScrollArea()
@@ -4703,20 +6142,41 @@ class AIChatPage(QWidget):
         self._session_permission.setMaximumWidth(240)
         for key in PERMISSION_SCOPES:
             self._session_permission.addItem(
-                QIcon(_dsh_icon_pixmap("shield", 14)),
-                "工作区内修改"
-                if key == "workspace"
-                else PERMISSION_SCOPE_LABELS.get(key, key),
+                QIcon(_dsh_icon_pixmap(
+                    "feedback"
+                    if key == PERMISSION_SCOPE_READONLY
+                    else "shield",
+                    14,
+                )),
+                _PERMISSION_SCOPE_TITLES.get(
+                    key, PERMISSION_SCOPE_LABELS.get(key, key)),
                 key,
             )
         self._session_permission.setToolTip(
-            "工作区：文件和路径限制在项目文件夹；"
+            "仅可查看：只能读取和分析；"
+            "工作区内修改：文件和路径限制在项目文件夹；"
             "完全权限：允许工作区外路径和 PowerShell")
         self._session_permission.currentIndexChanged.connect(
             self._on_session_permission_changed)
         self._session_permission.popup_requested.connect(
             self._show_permission_popup)
         bottom.addWidget(self._session_permission)
+
+        self._session_autonomy = AgentChoiceComboBox()
+        self._session_autonomy.setObjectName("aiSessionSettingCombo")
+        self._session_autonomy.setMinimumWidth(74)
+        self._session_autonomy.setMaximumWidth(110)
+        for key in AUTONOMY_LEVELS:
+            self._session_autonomy.addItem(
+                AUTONOMY_LABELS.get(key, key), key)
+        self._session_autonomy.setToolTip(
+            "自主等级：谨慎每项操作都确认；标准沿用工具确认规则；"
+            "放开仅保留工作区高风险确认")
+        self._session_autonomy.currentIndexChanged.connect(
+            self._on_session_autonomy_changed)
+        self._session_autonomy.popup_requested.connect(
+            self._show_autonomy_popup)
+        bottom.addWidget(self._session_autonomy)
         self._composer_hint = QLabel(
             "Enter 发送 · Shift+Enter 换行")
         self._composer_hint.setObjectName("aiComposerHint")
@@ -4724,11 +6184,10 @@ class AIChatPage(QWidget):
         bottom.addStretch(1)
         self._model_selector = AdaptiveComboBox()
         self._model_selector.setObjectName("aiModelSelector")
-        self._model_selector.setMinimumWidth(150)
-        self._model_selector.setMaximumWidth(260)
-        self._model_selector.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self._model_selector.setMinimumContentsLength(18)
+        self._model_selector.setMinimumWidth(64)
+        self._model_selector.setMaximumWidth(360)
+        self._model_selector.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._model_selector.setToolTip(
             "选择当前模型；未配置模型的档案可直接点“配置模型…”")
         self._model_selector.currentIndexChanged.connect(
@@ -4741,8 +6200,8 @@ class AIChatPage(QWidget):
         effort_width = max(
             effort_metrics.horizontalAdvance(label)
             for label in ("Low", "Medium", "High", "Max", "默认")
-        ) + 24
-        self._effort_button.setFixedWidth(max(80, effort_width))
+        ) + 16
+        self._effort_button.setFixedWidth(max(56, effort_width))
         self._effort_button.setToolTip("选择推理强度")
         self._effort_button.setCursor(
             Qt.CursorShape.PointingHandCursor)
@@ -4755,7 +6214,7 @@ class AIChatPage(QWidget):
         self._stop_button.hide()
         self._stop_button.clicked.connect(self.stop_generation)
         bottom.addWidget(self._stop_button)
-        self._send_button = QPushButton("↑")
+        self._send_button = SendArrowButton()
         self._send_button.setObjectName("aiSendButton")
         self._send_button.setToolTip("发送")
         self._send_button.setAccessibleName("发送")
@@ -4783,9 +6242,13 @@ class AIChatPage(QWidget):
         self._permission_popup = DshChoicePopup(self)
         self._permission_popup.choice_selected.connect(
             self._choose_session_permission)
+        self._autonomy_popup = DshChoicePopup(self)
+        self._autonomy_popup.choice_selected.connect(
+            self._choose_session_autonomy)
         self._slash_popup = DshSlashPopup(self)
         self._slash_popup.command_requested.connect(
             self._execute_slash_command)
+        self._refresh_plugin_slash_commands()
 
         root.addWidget(main, 1)
         self._refresh_runtime_selectors()
@@ -4849,13 +6312,12 @@ class AIChatPage(QWidget):
                     header_index)
                 if model_item is not None:
                     model_item.setEnabled(False)
+                    model_item.setData(True, _MODEL_HEADER_ROLE)
                     font = model_item.font()
                     font.setBold(True)
                     model_item.setFont(font)
                     model_item.setForeground(
                         QColor(COLOR_TEXT_SECONDARY))
-                    model_item.setBackground(
-                        QColor("#F0F2F5"))
                 for raw_model in models:
                     model_name = str(raw_model or "").strip()
                     if not model_name:
@@ -4873,7 +6335,7 @@ class AIChatPage(QWidget):
                 if not models:
                     action_index = self._model_selector.count()
                     self._model_selector.addItem(
-                        "    配置模型…",
+                        "配置模型…",
                         (
                             "__configure_profile__",
                             str(profile.get("id") or ""),
@@ -4883,12 +6345,14 @@ class AIChatPage(QWidget):
                         action_index)
                     if action_item is not None:
                         action_item.setForeground(
-                            QColor(COLOR_PRIMARY))
+                            QColor(_CHAT_ACCENT))
             if selected_index >= 0:
                 self._model_selector.setCurrentIndex(selected_index)
             else:
                 self._model_selector.setCurrentIndex(-1)
                 self._model_selector.setPlaceholderText("先获取模型")
+            self._model_selector.view().doItemsLayout()
+            self._model_selector.updateGeometry()
             self._refresh_effort_control()
         finally:
             self._updating_runtime_controls = False
@@ -5088,6 +6552,50 @@ class AIChatPage(QWidget):
         if index >= 0 and index != combo.currentIndex():
             combo.setCurrentIndex(index)
 
+    def _show_autonomy_popup(self):
+        if (
+            self._session_controls_locked()
+            or not hasattr(self, "_autonomy_popup")
+        ):
+            return
+        current = normalize_autonomy(
+            self._session_autonomy.currentData())
+        self._autonomy_popup.set_choices(
+            tuple(
+                {
+                    "key": key,
+                    "label": AUTONOMY_LABELS[key],
+                    "description": AUTONOMY_DESCRIPTIONS[key],
+                    "icon": "shield" if key != AUTONOMY_AUTONOMOUS
+                    else "model",
+                }
+                for key in AUTONOMY_LEVELS
+            ),
+            current,
+        )
+        self._autonomy_popup.show_near(self._session_autonomy)
+
+    def _choose_session_autonomy(self, key):
+        if self._session_controls_locked():
+            return
+        level = normalize_autonomy(key)
+        self._set_combo_data(self._session_autonomy, level)
+        self._refresh_autonomy_chip_text()
+
+    def _refresh_autonomy_chip_text(self):
+        if not hasattr(self, "_session_autonomy"):
+            return
+        level = normalize_autonomy(self._session_autonomy.currentData())
+        mode = normalize_interaction_mode(
+            self._session_mode.currentData())
+        suffix = "（Ask/Plan 下仅只读工具生效）" if mode != "agent" else ""
+        self._session_autonomy.setToolTip(
+            "自主等级：{}。{}{}".format(
+                AUTONOMY_LABELS[level],
+                AUTONOMY_DESCRIPTIONS[level],
+                suffix,
+            ))
+
     def _refresh_permission_chip_text(self):
         if not hasattr(self, "_session_permission"):
             return
@@ -5095,25 +6603,28 @@ class AIChatPage(QWidget):
             self._session_mode.currentData())
         scope = normalize_permission_scope(
             self._session_permission.currentData())
-        workspace_index = self._session_permission.findData("workspace")
-        if workspace_index >= 0:
-            self._session_permission.setItemText(
-                workspace_index,
-                "仅可查看" if mode == "ask" else "工作区内修改",
-            )
+        for key, title in _PERMISSION_SCOPE_TITLES.items():
+            index = self._session_permission.findData(key)
+            if index >= 0:
+                self._session_permission.setItemText(index, title)
         self._session_permission.ensurePolished()
         chip_width = min(
             240,
             max(154, self._session_permission.sizeHint().width() + 8),
         )
         self._session_permission.setFixedWidth(chip_width)
-        self._session_permission.setToolTip(
-            "仅可查看：读取工作区内容；"
-            "工作区内修改：允许修改项目文件夹；"
-            "完全权限：允许工作区外路径和 PowerShell"
-            if scope == "workspace"
-            else "完全权限：允许工作区外路径和 PowerShell"
+        tooltip = "{}：{}".format(
+            _PERMISSION_SCOPE_TITLES.get(
+                scope, PERMISSION_SCOPE_LABELS.get(scope, scope)),
+            _PERMISSION_SCOPE_DESCRIPTIONS.get(scope, ""),
         )
+        if (
+            mode != INTERACTION_MODE_AGENT
+            and scope != PERMISSION_SCOPE_READONLY
+        ):
+            tooltip += "（Ask/Plan 模式下仍只使用只读工具）"
+        self._session_permission.setToolTip(tooltip)
+        self._refresh_autonomy_chip_text()
 
     def _show_mode_popup(self):
         if (
@@ -5159,36 +6670,22 @@ class AIChatPage(QWidget):
             or not hasattr(self, "_permission_popup")
         ):
             return
-        mode = normalize_interaction_mode(
-            self._session_mode.currentData())
         scope = normalize_permission_scope(
             self._session_permission.currentData())
-        current_key = (
-            "readonly" if mode == "ask"
-            else scope
-        )
         self._permission_popup.set_choices(
-            (
+            tuple(
                 {
-                    "key": "readonly",
-                    "label": "仅可查看",
-                    "description": "只能读取和分析，不执行修改",
-                    "icon": "feedback",
-                },
-                {
-                    "key": "workspace",
-                    "label": "工作区内修改",
-                    "description": "文件和路径限制在当前项目文件夹",
-                    "icon": "shield",
-                },
-                {
-                    "key": "full",
-                    "label": "完全权限",
-                    "description": "允许工作区外路径和 PowerShell",
-                    "icon": "shield",
-                },
+                    "key": key,
+                    "label": _PERMISSION_SCOPE_TITLES.get(key, key),
+                    "description": _PERMISSION_SCOPE_DESCRIPTIONS.get(
+                        key, ""),
+                    "icon": "feedback"
+                    if key == PERMISSION_SCOPE_READONLY
+                    else "shield",
+                }
+                for key in PERMISSION_SCOPES
             ),
-            current_key,
+            scope,
         )
         self._permission_popup.show_near(
             self._session_permission)
@@ -5234,14 +6731,10 @@ class AIChatPage(QWidget):
     def _choose_session_permission(self, key):
         if self._session_controls_locked():
             return
-        if key == "readonly":
-            self._set_combo_data(self._session_mode, "ask")
-            self._set_combo_data(self._session_permission, "workspace")
-        elif key in ("workspace", "full"):
-            if normalize_interaction_mode(
-                    self._session_mode.currentData()) in ("ask", "plan"):
-                self._set_combo_data(self._session_mode, "agent")
-            self._set_combo_data(self._session_permission, key)
+        scope = normalize_permission_scope(key)
+        if key not in PERMISSION_SCOPES:
+            return
+        self._set_combo_data(self._session_permission, scope)
         self._refresh_permission_chip_text()
         self._sync_send_enabled()
 
@@ -5252,6 +6745,14 @@ class AIChatPage(QWidget):
         text = self._input.toPlainText()
         if text.startswith("/"):
             self._input.clear()
+        binding = self._plugins.command(command)
+        if binding is not None:
+            self._input.setPlainText("/{} ".format(binding.slash_key))
+            cursor = self._input.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self._input.setTextCursor(cursor)
+            self._input.setFocus()
+            return
         if command == "file":
             self._show_attachment_menu()
         elif command == "folder":
@@ -5269,6 +6770,17 @@ class AIChatPage(QWidget):
             QTimer.singleShot(0, self._model_selector.showPopup)
         elif command == "export":
             self._export_current_session()
+        elif command == "remember":
+            self._input.setPlainText("/remember ")
+            cursor = self._input.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self._input.setTextCursor(cursor)
+        elif command == "forget":
+            self.open_memory_dialog()
+        elif command == "mcp":
+            self.open_mcp_dialog()
+        elif command == "plugins":
+            self.open_plugins_dialog()
         elif command == "run":
             self.open_agent_timeline()
         elif command == "browser":
@@ -5620,10 +7132,12 @@ class AIChatPage(QWidget):
             scope = session.permission_scope
             mode = session.interaction_mode
             folder = session.project_folder
+            autonomy = session.autonomy
         else:
             scope = self._draft_session_settings["permission_scope"]
             mode = self._draft_session_settings["interaction_mode"]
             folder = self._draft_session_settings["project_folder"]
+            autonomy = self._draft_session_settings["autonomy"]
         effective_folder = str(folder or "").strip()
         if not effective_folder:
             effective_folder = self._default_workspace
@@ -5649,6 +7163,9 @@ class AIChatPage(QWidget):
             self._session_mode.setCurrentIndex(max(0, mode_index))
             scope_index = self._session_permission.findData(scope)
             self._session_permission.setCurrentIndex(max(0, scope_index))
+            autonomy_index = self._session_autonomy.findData(autonomy)
+            self._session_autonomy.setCurrentIndex(
+                max(0, autonomy_index))
             self._session_folder.setText(folder)
             self._session_folder.setCursorPosition(0)
             self._session_folder.setToolTip(effective_folder)
@@ -5684,6 +7201,18 @@ class AIChatPage(QWidget):
         scope = normalize_permission_scope(
             self._session_permission.currentData())
         self._remember_session_setting(permission_scope=scope)
+        self._refresh_permission_chip_text()
+
+    def _on_session_autonomy_changed(self):
+        if (
+            self._updating_session_controls
+            or self._session_controls_locked()
+        ):
+            return
+        level = normalize_autonomy(
+            self._session_autonomy.currentData())
+        self._remember_session_setting(autonomy=level)
+        self._refresh_autonomy_chip_text()
 
     def _on_session_project_changed(self):
         if (
@@ -5899,6 +7428,15 @@ class AIChatPage(QWidget):
             self._store.messages(session.id, limit=200)
             if session else [])
         if not messages:
+            empty_state = QWidget()
+            empty_state.setObjectName("aiEmptyState")
+            empty_layout = QVBoxLayout(empty_state)
+            empty_layout.setContentsMargins(0, 0, 0, 0)
+            empty_layout.setSpacing(8)
+            eyebrow = QLabel("✳ 安小护")
+            eyebrow.setObjectName("aiEmptyEyebrow")
+            eyebrow.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            empty_layout.addWidget(eyebrow)
             prompt = QLabel(
                 "我们应该在「{}」中做些什么？".format(
                     self._project_name)
@@ -5908,9 +7446,14 @@ class AIChatPage(QWidget):
             prompt.setObjectName("aiEmptyPrompt")
             prompt.setAlignment(Qt.AlignmentFlag.AlignHCenter)
             prompt.setWordWrap(False)
+            empty_layout.addWidget(prompt)
+            hint = QLabel("描述任务，或用 / 调用指令、@ 引用文件和对话")
+            hint.setObjectName("aiEmptyHint")
+            hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            empty_layout.addWidget(hint)
             self._message_layout.addStretch(1)
             self._message_layout.addWidget(
-                prompt, 0, Qt.AlignmentFlag.AlignHCenter)
+                empty_state, 0, Qt.AlignmentFlag.AlignHCenter)
             self._message_layout.addStretch(1)
             self._restore_pending_action_trace()
             self._restore_active_stream_view()
@@ -5989,14 +7532,24 @@ class AIChatPage(QWidget):
                     not edit_summaries
                     and not plan_question_summaries
                     and not approval_summaries):
-                self._append_bubble(message.role, message.content)
+                self._append_bubble(
+                    message.role,
+                    message.content,
+                    created_at=message.created_at)
         self._message_layout.addStretch(1)
         self._restore_pending_action_trace()
         self._restore_active_stream_view()
         self._scroll_to_bottom(force=True)
 
-    def _append_bubble(self, role, content):
-        bubble = MessageBubble(role, content)
+    def _append_bubble(self, role, content, created_at=0.0):
+        bubble = MessageBubble(
+            role, content, created_at=created_at)
+        item = bubble
+        if role == "user":
+            item = UserMessageItem(bubble)
+            bubble.edit_requested.connect(self._edit_user_message)
+            bubble.retry_requested.connect(self._retry_user_message)
+        self._update_message_column_geometry()
         alignment = (
             Qt.AlignmentFlag.AlignRight
             if role == "user"
@@ -6008,16 +7561,16 @@ class AIChatPage(QWidget):
             if last is not None and last.spacerItem() is not None:
                 self._message_layout.insertWidget(
                     self._message_layout.count() - 1,
-                    bubble,
+                    item,
                     0,
                     alignment,
                 )
             else:
                 self._message_layout.addWidget(
-                    bubble, 0, alignment)
+                    item, 0, alignment)
         else:
             self._message_layout.addWidget(
-                bubble, 0, alignment)
+                item, 0, alignment)
         # Rich-text width depends on the page stylesheet. Install the bubble
         # before measuring its natural width so it does not get sized with the
         # application's default font and wrap the final glyph.
@@ -6029,6 +7582,25 @@ class AIChatPage(QWidget):
         )
         self._message_widgets.append(bubble)
         return bubble
+
+    def _edit_user_message(self, content):
+        if self._busy or self._session_controls_locked():
+            return
+        self._input.setPlainText(str(content or ""))
+        cursor = self._input.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self._input.setTextCursor(cursor)
+        self._input.setFocus()
+        self._sync_send_enabled()
+
+    def _retry_user_message(self, content):
+        if self._busy or self._session_controls_locked():
+            return
+        text = str(content or "")
+        if not text.strip():
+            return
+        self._input.setPlainText(text)
+        self.send_message()
 
     def _append_edit_summary_card(self, summary):
         card = EditSummaryCard(summary)
@@ -6158,13 +7730,24 @@ class AIChatPage(QWidget):
         return self._pending_action_trace
 
     @staticmethod
-    def _host_action_approval_question(action, browser_context=""):
+    def _action_risk_level(action, risk_level=None):
+        if risk_level in TOOL_RISKS:
+            return risk_level
+        return tool_risk(action.name, action.arguments)
+
+    @staticmethod
+    def _host_action_approval_question(
+            action, browser_context="", risk_level=""):
         description = str(action.description or "").strip()
         context = str(browser_context or "").strip()
         if len(context) > 1200:
             context = context[:1200].rstrip() + "…"
+        risk = AIChatPage._action_risk_level(action, risk_level)
         lines = [
             "允许安小护执行“{}”吗？".format(action.title),
+            "风险等级：{}（{}）".format(
+                TOOL_RISK_LABELS[risk],
+                TOOL_RISK_DESCRIPTIONS[risk]),
         ]
         if description:
             lines.append(description)
@@ -6233,8 +7816,11 @@ class AIChatPage(QWidget):
             return None
         browser_context = str(
             entry.get("browser_context") or "")
+        risk_level = self._action_risk_level(
+            action, entry.get("risk_level"))
+        entry["risk_level"] = risk_level
         question = self._host_action_approval_question(
-            action, browser_context)
+            action, browser_context, risk_level)
         self._remove_approval_card()
         self._discard_host_action_trace(entry)
         card = PlanQuestionCard(
@@ -6262,6 +7848,9 @@ class AIChatPage(QWidget):
                 payload={
                     "tool": action.name,
                     "title": action.title,
+                    "risk_level": risk_level,
+                    "autonomy": str(
+                        entry.get("autonomy") or AUTONOMY_STANDARD),
                 },
             )
         self._set_busy(True)
@@ -6288,6 +7877,8 @@ class AIChatPage(QWidget):
             action,
             str(entry.get("browser_context") or "")
             if entry else "",
+            self._action_risk_level(
+                action, entry.get("risk_level") if entry else None),
         )
         payload = {
             "kind": "agent_approval_summary",
@@ -6336,6 +7927,8 @@ class AIChatPage(QWidget):
         answer_text = "允许执行" if approved else "拒绝执行"
         browser_context = str(
             entry.get("browser_context") or "")
+        risk_level = self._action_risk_level(
+            action, entry.get("risk_level"))
         self._record_agent_approval(
             action.title,
             (
@@ -6345,6 +7938,9 @@ class AIChatPage(QWidget):
             details={
                 "description": action.description,
                 "browser_context": browser_context,
+                "risk_level": risk_level,
+                "autonomy": str(
+                    entry.get("autonomy") or AUTONOMY_STANDARD),
             },
         )
         if self._active_agent_run_id:
@@ -6359,6 +7955,7 @@ class AIChatPage(QWidget):
                 payload={
                     "tool": action.name,
                     "approved": approved,
+                    "risk_level": risk_level,
                 },
             )
         self._finalize_host_action_approval_ui(
@@ -6394,6 +7991,10 @@ class AIChatPage(QWidget):
                 "description": action.description,
                 "browser_context": str(
                     entry.get("browser_context") or ""),
+                "risk_level": self._action_risk_level(
+                    action, entry.get("risk_level")),
+                "autonomy": str(
+                    entry.get("autonomy") or AUTONOMY_STANDARD),
             },
         )
         if self._active_agent_run_id:
@@ -6539,7 +8140,7 @@ class AIChatPage(QWidget):
             "question": question,
             "answer": answer,
         }
-        self._finish_agent_step(
+        completed_step_id = self._finish_agent_step(
             AgentStepStatus.SUCCEEDED,
             message,
             observation,
@@ -6547,13 +8148,14 @@ class AIChatPage(QWidget):
         decision = self._agent.finish_action(
             action,
             AgentActionResult(True, message, observation),
+            step_id=completed_step_id,
         )
         if self._active_agent_run_id:
             self._store.add_agent_event(
                 self._active_agent_run_id,
                 "question_answered",
                 message,
-                step_id=self._active_agent_step_id,
+                step_id=completed_step_id,
                 payload={"answer": answer},
             )
         if self._current_session_id:
@@ -6613,52 +8215,98 @@ class AIChatPage(QWidget):
         self._insert_chat_widget(strip, alignment)
         return strip
 
+    @staticmethod
+    def _message_column_width_for(viewport):
+        viewport = max(0, int(viewport))
+        if viewport <= 0:
+            return _MESSAGE_COLUMN_MIN
+        inner = max(320, viewport - 64)
+        target = max(
+            _MESSAGE_COLUMN_MIN,
+            int(viewport * _MESSAGE_COLUMN_RATIO),
+        )
+        target = min(target, _MESSAGE_COLUMN_MAX)
+        return max(1, min(inner, target))
+
     def _bubble_width_limit(self):
         viewport = self._message_scroll.viewport().width()
-        margins = self._message_layout.contentsMargins()
-        available = (
-            max(0, viewport)
-            - margins.left()
-            - margins.right()
-        )
-        return max(360, available)
+        if viewport <= 0:
+            viewport = max(320, self.width())
+        return max(320, self._message_column_width_for(viewport))
 
     def _comfortable_bubble_width(self, role):
         if role == "assistant":
             return self._bubble_width_limit()
         viewport = self._message_scroll.viewport().width()
-        return max(
-            280,
-            int(max(0, viewport) * _USER_BUBBLE_COMFORTABLE_RATIO),
+        return min(
+            self._bubble_width_limit(),
+            max(
+                280,
+                int(max(0, viewport)
+                    * _USER_BUBBLE_COMFORTABLE_RATIO),
+            ),
         )
+
+    def _update_message_column_geometry(self):
+        viewport = self._message_scroll.viewport().width()
+        if viewport <= 0:
+            return
+        column = self._message_column_width_for(viewport)
+        margin = max(32, (viewport - column) // 2)
+        self._message_layout.setContentsMargins(
+            margin, 26, margin, 26)
+        if hasattr(self, "_composer_shell"):
+            self._composer_shell.setMaximumWidth(
+                max(320, column))
+
+    def _fit_message_widths(self):
+        if getattr(self, "_fitting_message_widths", False):
+            return
+        self._fitting_message_widths = True
+        try:
+            self._update_message_column_geometry()
+            width = self._bubble_width_limit()
+            if self._plan_question_card is not None:
+                self._plan_question_card.setFixedWidth(
+                    min(760, width))
+            if self._approval_card is not None:
+                try:
+                    self._approval_card.setFixedWidth(
+                        min(760, width))
+                except RuntimeError:
+                    pass
+            for card in list(self._edit_summary_cards):
+                try:
+                    card.setFixedWidth(min(760, width))
+                except RuntimeError:
+                    continue
+            for card in list(self._plan_question_summary_cards):
+                try:
+                    card.setFixedWidth(min(760, width))
+                except RuntimeError:
+                    continue
+            for bubble in list(self._message_widgets):
+                try:
+                    bubble.fit_width(
+                        width,
+                        self._comfortable_bubble_width(bubble.role),
+                    )
+                except RuntimeError:
+                    continue
+        finally:
+            self._fitting_message_widths = False
+
+    def eventFilter(self, watched, event):
+        if (
+            watched is self._message_scroll.viewport()
+            and event.type() == QEvent.Type.Resize
+        ):
+            self._fit_message_widths()
+        return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        width = self._bubble_width_limit()
-        if self._plan_question_card is not None:
-            self._plan_question_card.setFixedWidth(
-                min(760, width))
-        if self._approval_card is not None:
-            try:
-                self._approval_card.setFixedWidth(
-                    min(760, width))
-            except RuntimeError:
-                pass
-        for card in list(self._edit_summary_cards):
-            try:
-                card.setFixedWidth(min(760, width))
-            except RuntimeError:
-                continue
-        for card in list(self._plan_question_summary_cards):
-            try:
-                card.setFixedWidth(min(760, width))
-            except RuntimeError:
-                continue
-        for bubble in self._message_widgets:
-            bubble.fit_width(
-                width,
-                self._comfortable_bubble_width(bubble.role),
-            )
+        self._fit_message_widths()
 
     def _ensure_trailing_stretch(self):
         if self._message_layout.count() == 0:
@@ -6687,6 +8335,7 @@ class AIChatPage(QWidget):
             project_folder=selected_folder,
             permission_scope=selected["ai_agent_permission_scope"],
             interaction_mode=selected["ai_agent_interaction_mode"],
+            autonomy=selected["ai_agent_autonomy"],
         )
         self._reload_sessions(session.id)
         self._restore_composer_draft(session.id)
@@ -6809,6 +8458,7 @@ class AIChatPage(QWidget):
                 "permission_scope": session.permission_scope})
             mode = settings_interaction_mode({
                 "interaction_mode": session.interaction_mode})
+            level = normalize_autonomy(session.autonomy)
         else:
             project_name = self._project_name
             if hasattr(self, "_session_permission"):
@@ -6817,6 +8467,8 @@ class AIChatPage(QWidget):
                     self._session_permission.currentData())
                 mode = normalize_interaction_mode(
                     self._session_mode.currentData())
+                level = normalize_autonomy(
+                    self._session_autonomy.currentData())
             else:
                 defaults = self._draft_session_settings
                 project_folder = defaults["project_folder"]
@@ -6824,6 +8476,7 @@ class AIChatPage(QWidget):
                     defaults["permission_scope"])
                 mode = normalize_interaction_mode(
                     defaults["interaction_mode"])
+                level = normalize_autonomy(defaults["autonomy"])
         project_folder = str(project_folder or "").strip()
         if not project_folder:
             project_folder = self._default_workspace
@@ -6831,10 +8484,16 @@ class AIChatPage(QWidget):
         settings["ai_agent_workspace"] = project_folder
         settings["ai_agent_permission_scope"] = scope
         settings["ai_agent_interaction_mode"] = mode
+        settings["ai_agent_autonomy"] = level
         # 会话模式取代旧的全局自动执行开关。Ask/Plan 只读，
-        # Agent 由策略控制副作用，工具自身的高风险确认继续保留。
+        # Agent 由策略控制副作用；仅可查看权限即使处于 Agent 也强制只读。
         settings["ai_agent_permission_mode"] = (
-            "auto" if mode == INTERACTION_MODE_AGENT else "read_only")
+            "auto"
+            if (
+                mode == INTERACTION_MODE_AGENT
+                and scope != PERMISSION_SCOPE_READONLY
+            )
+            else "read_only")
         return settings
 
     @staticmethod
@@ -6883,6 +8542,7 @@ class AIChatPage(QWidget):
             project_folder=selected_folder,
             permission_scope=selected["ai_agent_permission_scope"],
             interaction_mode=selected["ai_agent_interaction_mode"],
+            autonomy=selected["ai_agent_autonomy"],
         )
         self._current_session_id = session.id
         return session
@@ -6908,6 +8568,18 @@ class AIChatPage(QWidget):
         slash_command = self._exact_slash_command(text)
         if slash_command and not attachments:
             self._execute_slash_command(slash_command)
+            return
+        if (
+            not attachments
+            and text.startswith("/")
+            and self._handle_memory_slash_command(text)
+        ):
+            return
+        if (
+            not attachments
+            and text.startswith("/")
+            and self._handle_plugin_slash_command(text)
+        ):
             return
         if self._busy or self._attachment_loading:
             return
@@ -6970,7 +8642,11 @@ class AIChatPage(QWidget):
         if first_message:
             self._clear_messages()
         self._append_attachment_strip(display_attachments)
-        self._append_bubble("user", display_text)
+        self._append_bubble(
+            "user",
+            display_text,
+            created_at=stored_message.created_at,
+        )
         self._ensure_trailing_stretch()
         self._scroll_to_bottom()
         self._set_busy(True)
@@ -7008,6 +8684,246 @@ class AIChatPage(QWidget):
             if query in names:
                 return str(command.get("key") or "")
         return ""
+
+    def open_memory_dialog(self):
+        session = (
+            self._store.session(self._current_session_id)
+            if self._current_session_id else None)
+        project_name = (
+            session.project_name if session is not None
+            else self._project_name)
+        dialog = MemoryDialog(
+            self._store, project_name=project_name, parent=self)
+        dialog.exec()
+        return dialog
+
+    def open_mcp_dialog(self):
+        dialog = McpServersDialog(self._mcp, parent=self)
+        dialog.exec()
+        return dialog
+
+    def open_plugins_dialog(self):
+        dialog = PluginsDialog(self._plugins, parent=self)
+        try:
+            dialog.exec()
+        finally:
+            self._refresh_plugin_slash_commands()
+        return dialog
+
+    def _plugin_slash_commands(self):
+        commands = []
+        for binding in self._plugins.command_bindings():
+            description = binding.command.description or "插件指令"
+            if binding.command.argument_hint:
+                description = "{} · 参数：{}".format(
+                    description, binding.command.argument_hint)
+            commands.append({
+                "key": binding.slash_key,
+                "category": "插件",
+                "title": binding.plugin_name,
+                "alias": binding.slash_key,
+                "description": description,
+                "icon": "model",
+            })
+        return commands
+
+    def _refresh_plugin_slash_commands(self):
+        popup = getattr(self, "_slash_popup", None)
+        if popup is not None:
+            popup.set_extra_commands(self._plugin_slash_commands())
+        if hasattr(self, "_input") and self._input.toPlainText().startswith(
+                "/"):
+            self._update_slash_popup()
+
+    def _handle_plugin_slash_command(self, text):
+        stripped = str(text or "").strip()
+        match = re.match(
+            r"^/([a-z0-9][a-z0-9_-]{0,31}:[a-z0-9][a-z0-9_-]{0,31})"
+            r"(?:\s+([\s\S]*))?$",
+            stripped,
+        )
+        if not match:
+            return False
+        key = match.group(1)
+        arguments = str(match.group(2) or "").strip()
+        if self._plugins.command(key) is None:
+            show_warning(
+                self,
+                "插件指令不可用",
+                "插件指令不存在，或对应插件已停用：/{}".format(key))
+            return True
+        try:
+            expanded = self._plugins.expand_command(key, arguments)
+        except PluginError as exc:
+            show_warning(self, "插件指令不可用", str(exc))
+            return True
+        self._input.setPlainText(expanded)
+        cursor = self._input.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self._input.setTextCursor(cursor)
+        self._input.setFocus()
+        return True
+
+    def _mcp_prompt_catalog_text(self):
+        bindings = self._mcp.tool_bindings()
+        if not bindings:
+            return ""
+        lines = []
+        for binding in bindings[:30]:
+            description = " ".join(
+                str(binding.tool.description or "").split())
+            if len(description) > 160:
+                description = description[:160] + "…"
+            kind_label = {
+                "resource": "资源",
+                "prompt": "提示词",
+            }.get(binding.kind, "工具")
+            line = "- [高风险] {}（服务器 {}，MCP {} {}）".format(
+                binding.exposed_name,
+                binding.server_name,
+                kind_label,
+                binding.tool.name,
+            )
+            if description:
+                line += "：{}".format(description)
+            lines.append(line)
+        if len(bindings) > 30:
+            lines.append("…另有 {} 个 MCP 工具未展开。".format(
+                len(bindings) - 30))
+        return "\n".join(lines)
+
+    def _memory_command_notice(self, command_text, response_text):
+        command_text = str(command_text or "").strip()
+        response_text = str(response_text or "").strip()
+        self._input.clear()
+        idle = not (
+            self._busy
+            or self._attachment_loading
+            or self._pending_action is not None
+            or self._pending_action_is_elsewhere()
+        )
+        if not idle:
+            self._append_bubble("assistant", response_text)
+            self._ensure_trailing_stretch()
+            self._scroll_to_bottom(force=True)
+            return
+        session = self._ensure_session()
+        first = not self._store.messages(session.id, limit=1)
+        if first:
+            title = command_text.splitlines()[0].strip()[:24] or "新对话"
+            self._store.rename_session(session.id, title)
+        self._store.add_message(session.id, "user", command_text)
+        self._store.add_message(session.id, "assistant", response_text)
+        self._current_session_id = session.id
+        self._reload_sessions(session.id, reload_current=True)
+
+    @staticmethod
+    def _memory_preview(record, limit=80):
+        text = " ".join(
+            str(getattr(record, "content", "") or "").split())
+        if len(text) > limit:
+            return text[:limit].rstrip() + "…"
+        return text
+
+    def _remember_memory_from_command(self, command_text, arguments):
+        project_name = str(
+            self._effective_session_settings().get(
+                "ai_agent_project_name") or "").strip()
+        default_scope = (
+            MEMORY_SCOPE_PROJECT if project_name
+            else MEMORY_SCOPE_GLOBAL)
+        try:
+            parsed = parse_remember_command(
+                arguments, default_scope=default_scope)
+            if (
+                parsed["scope"] == MEMORY_SCOPE_PROJECT
+                and not project_name
+            ):
+                raise MemoryValidationError(
+                    "当前未选择项目，请使用 /remember 全局 内容")
+            record = self._store.add_memory(
+                parsed["content"],
+                scope=parsed["scope"],
+                project_name=(
+                    project_name
+                    if parsed["scope"] == MEMORY_SCOPE_PROJECT else ""),
+                source="command",
+            )
+        except (MemoryValidationError, ValueError) as exc:
+            self._memory_command_notice(
+                command_text,
+                "未能保存长期记忆：{}".format(exc),
+            )
+            return True
+        scope_label = memory_scope_label(
+            record.scope, record.project_name)
+        self._memory_command_notice(
+            command_text,
+            "已记住（{}）：{}".format(scope_label, record.content),
+        )
+        return True
+
+    def _forget_memory_from_command(self, command_text, query):
+        query = str(query or "").strip()
+        if not query:
+            self._input.clear()
+            self.open_memory_dialog()
+            return True
+        project_name = str(
+            self._effective_session_settings().get(
+                "ai_agent_project_name") or "").strip()
+        records = self._store.memories_for_project(project_name)
+        candidates = find_memories_to_forget(records, query=query)
+        if not candidates:
+            self._memory_command_notice(
+                command_text,
+                "没有找到匹配的长期记忆：{}".format(query),
+            )
+            return True
+        if len(candidates) > 1:
+            lines = [
+                "找到 {} 条匹配的长期记忆，请使用 ID 前缀或更精确的内容："
+                .format(len(candidates)),
+            ]
+            for record in candidates[:8]:
+                lines.append(
+                    "- ID {} · [{}] {}".format(
+                        record.id[:8],
+                        memory_scope_label(
+                            record.scope, record.project_name),
+                        self._memory_preview(record),
+                    ))
+            if len(candidates) > 8:
+                lines.append("…等 {} 条".format(len(candidates)))
+            self._memory_command_notice(
+                command_text, "\n".join(lines))
+            return True
+        record = candidates[0]
+        deleted = self._store.delete_memory(record.id)
+        if not deleted:
+            response = "记忆不存在或已被删除。"
+        else:
+            response = "已忘记记忆（ID {}）：{}".format(
+                record.id[:8], self._memory_preview(record))
+        self._memory_command_notice(command_text, response)
+        return True
+
+    def _handle_memory_slash_command(self, text):
+        stripped = str(text or "").strip()
+        match = re.match(
+            r"^/(remember|forget)(?:\s+([\s\S]*))?$",
+            stripped,
+            re.IGNORECASE,
+        )
+        if not match:
+            return False
+        command = match.group(1).casefold()
+        arguments = str(match.group(2) or "").strip()
+        if command == "remember":
+            return self._remember_memory_from_command(
+                stripped, arguments)
+        return self._forget_memory_from_command(
+            stripped, arguments)
 
     def _start_chat_request(self, session_id, config):
         self._invalidate_agent_callbacks()
@@ -7225,6 +9141,25 @@ class AIChatPage(QWidget):
         scope = session_settings["ai_agent_permission_scope"]
         tools = tool_definitions(
             allowed_tool_names(mode, scope))
+        mcp_tools_text = ""
+        if mode == INTERACTION_MODE_AGENT:
+            mcp_tools_text = self._mcp_prompt_catalog_text()
+            if mcp_tools_text:
+                tools = list(tools) + self._mcp.tool_definitions()
+        history = self._store.messages(session_id, limit=20)
+        latest_user_text = ""
+        for message in reversed(history):
+            if message.role == "user":
+                latest_user_text = str(message.content or "")
+                break
+        memory_records = self._store.memories_for_project(
+            session_settings["ai_agent_project_name"])
+        memory_context = format_memory_context(
+            memory_records,
+            latest_user_text,
+            limit=DEFAULT_PROMPT_MEMORY_LIMIT,
+            max_chars=DEFAULT_PROMPT_MEMORY_CHARS,
+        )
         system_prompt = build_system_prompt(
             config,
             session_settings["ai_agent_project_name"],
@@ -7239,6 +9174,10 @@ class AIChatPage(QWidget):
             permission_scope=scope,
             workspace_context=build_workspace_context(
                 session_settings["ai_agent_workspace"]),
+            memory_context=memory_context,
+            mcp_tools=mcp_tools_text,
+            plugin_instructions=self._plugins.instructions_text(),
+            autonomy=session_settings["ai_agent_autonomy"],
         )
         return {
             "mode": mode,
@@ -7327,6 +9266,7 @@ class AIChatPage(QWidget):
             self._model_selector.setEnabled(global_interactive)
             for widget in (
                     self._session_mode, self._session_permission,
+                    self._session_autonomy,
                     self._session_project, self._session_folder_button):
                 widget.setEnabled(session_interactive)
             config = AIChatConfig.from_settings(self._settings)
@@ -8110,6 +10050,15 @@ class AIChatPage(QWidget):
         if action.name == "delegate_subagent":
             self._start_delegated_subagent(action, trace)
             return
+        if action.name == "remember_user_memory":
+            self._execute_remember_memory_action(action, trace)
+            return
+        if action.name == "propose_user_memory":
+            self._execute_propose_memory_action(action, trace)
+            return
+        if action.name == "forget_user_memory":
+            self._execute_forget_memory_action(action, trace)
+            return
         run_id = self._active_agent_run_id
         previous = self._active_agent_plan()
         try:
@@ -8129,7 +10078,7 @@ class AIChatPage(QWidget):
         }
         message = "任务计划已保存为第 {} 版。".format(plan.revision)
         trace.set_text(message, "done")
-        self._finish_agent_step(
+        completed_step_id = self._finish_agent_step(
             AgentStepStatus.SUCCEEDED,
             message,
             observation,
@@ -8137,8 +10086,187 @@ class AIChatPage(QWidget):
         decision = self._agent.finish_action(
             action,
             AgentActionResult(True, message, observation),
+            step_id=completed_step_id,
         )
         self._dispatch_agent_decision(decision)
+
+    def _current_agent_memory_project(self):
+        settings = self._effective_session_settings(
+            self._agent.session_id)
+        return str(settings.get("ai_agent_project_name") or "").strip()
+
+    def _execute_remember_memory_action(self, action, trace):
+        arguments = (
+            action.arguments
+            if isinstance(action.arguments, dict) else {})
+        project_name = self._current_agent_memory_project()
+        scope = str(
+            arguments.get("scope") or MEMORY_SCOPE_PROJECT)
+        try:
+            if (
+                scope == MEMORY_SCOPE_PROJECT
+                and not project_name
+            ):
+                raise MemoryValidationError(
+                    "当前对话未关联项目，无法保存项目记忆。")
+            record = self._store.add_memory(
+                arguments.get("content"),
+                scope=scope,
+                project_name=(
+                    project_name
+                    if scope == MEMORY_SCOPE_PROJECT else ""),
+                tags=arguments.get("tags") or (),
+                source="agent_tool",
+            )
+        except (MemoryValidationError, ValueError) as exc:
+            message = "保存长期记忆失败：{}".format(exc)
+            self._complete_internal_action(
+                action,
+                trace,
+                False,
+                message,
+                {"ok": False, "message": message},
+            )
+            return
+        message = "已保存长期记忆（{}，ID {}）：{}".format(
+            memory_scope_label(
+                record.scope, record.project_name),
+            record.id[:8],
+            self._memory_preview(record, 200),
+        )
+        observation = {
+            "ok": True,
+            "message": message,
+            "memory": memory_to_dict(record),
+        }
+        self._complete_internal_action(
+            action, trace, True, message, observation)
+
+    def _execute_propose_memory_action(self, action, trace):
+        arguments = (
+            action.arguments
+            if isinstance(action.arguments, dict) else {})
+        project_name = self._current_agent_memory_project()
+        scope = str(
+            arguments.get("scope") or MEMORY_SCOPE_PROJECT)
+        try:
+            if (
+                scope == MEMORY_SCOPE_PROJECT
+                and not project_name
+            ):
+                raise MemoryValidationError(
+                    "当前对话未关联项目，无法提交项目记忆建议。")
+            suggestion = self._store.add_memory_suggestion(
+                arguments.get("content"),
+                scope=scope,
+                project_name=(
+                    project_name
+                    if scope == MEMORY_SCOPE_PROJECT else ""),
+                tags=arguments.get("tags") or (),
+                reason=arguments.get("reason") or "",
+                source="agent_tool",
+            )
+        except (MemoryValidationError, ValueError) as exc:
+            message = "提交长期记忆建议失败：{}".format(exc)
+            self._complete_internal_action(
+                action,
+                trace,
+                False,
+                message,
+                {"ok": False, "message": message},
+            )
+            return
+        message = (
+            "已提交长期记忆建议（{}，ID {}），当前为待审核状态，"
+            "请用户在“记忆”面板确认：{}"
+        ).format(
+            memory_scope_label(
+                suggestion.scope, suggestion.project_name),
+            suggestion.id[:8],
+            self._memory_preview(suggestion, 200),
+        )
+        observation = {
+            "ok": True,
+            "message": message,
+            "memory_suggestion": memory_suggestion_to_dict(suggestion),
+            "pending_review": True,
+        }
+        self._complete_internal_action(
+            action, trace, True, message, observation)
+
+    def _execute_forget_memory_action(self, action, trace):
+        arguments = (
+            action.arguments
+            if isinstance(action.arguments, dict) else {})
+        project_name = self._current_agent_memory_project()
+        records = self._store.memories_for_project(project_name)
+        candidates = find_memories_to_forget(
+            records,
+            memory_id=arguments.get("memory_id") or "",
+            query=arguments.get("query") or "",
+        )
+        if not candidates:
+            message = "没有找到匹配的长期记忆。"
+            self._complete_internal_action(
+                action,
+                trace,
+                False,
+                message,
+                {"ok": False, "message": message},
+            )
+            return
+        if len(candidates) > 1:
+            lines = [
+                "匹配到 {} 条长期记忆，请提供更精确的 memory_id："
+                .format(len(candidates)),
+            ]
+            for record in candidates[:8]:
+                lines.append(
+                    "- ID {} · [{}] {}".format(
+                        record.id[:8],
+                        memory_scope_label(
+                            record.scope, record.project_name),
+                        self._memory_preview(record),
+                    ))
+            if len(candidates) > 8:
+                lines.append("…等 {} 条".format(len(candidates)))
+            message = "\n".join(lines)
+            self._complete_internal_action(
+                action,
+                trace,
+                False,
+                message,
+                {
+                    "ok": False,
+                    "message": message,
+                    "candidates": [
+                        memory_to_dict(record)
+                        for record in candidates[:12]
+                    ],
+                },
+            )
+            return
+        record = candidates[0]
+        deleted = self._store.delete_memory(record.id)
+        if not deleted:
+            message = "记忆不存在或已被删除。"
+            self._complete_internal_action(
+                action,
+                trace,
+                False,
+                message,
+                {"ok": False, "message": message},
+            )
+            return
+        message = "已忘记长期记忆（ID {}）：{}".format(
+            record.id[:8], self._memory_preview(record))
+        observation = {
+            "ok": True,
+            "message": message,
+            "memory": memory_to_dict(record),
+        }
+        self._complete_internal_action(
+            action, trace, True, message, observation)
 
     def _submit_agent_completion_report(self, action, trace):
         run_id = self._active_agent_run_id
@@ -8187,11 +10315,13 @@ class AIChatPage(QWidget):
             if ok else AgentStepStatus.FAILED
         )
         trace.set_text(message, "done" if ok else "error")
-        self._finish_agent_step(status, message, observation)
+        completed_step_id = self._finish_agent_step(
+            status, message, observation)
         decision = self._agent.finish_action(
             action,
             AgentActionResult(
                 bool(ok), str(message or ""), observation),
+            step_id=completed_step_id,
         )
         self._dispatch_agent_decision(decision)
 
@@ -8364,6 +10494,30 @@ class AIChatPage(QWidget):
                         action, trace, False, text,
                         {"parallel": True, "error": text})
 
+    def _reset_subagent_tool_state(self):
+        self._subagent_history = []
+        self._subagent_tools = []
+        self._subagent_tool_names = ()
+        self._subagent_tool_rounds = 0
+        self._subagent_tool_calls = 0
+        self._subagent_pending_calls = []
+        self._subagent_workspace = ""
+        self._subagent_permission_scope = PERMISSION_SCOPE_WORKSPACE
+        self._subagent_system_prompt = ""
+        self._subagent_access = SUBAGENT_ACCESS_ANALYSIS
+        self._subagent_tool_audit = []
+
+    def _subagent_audit_snapshot(self):
+        return copy.deepcopy(list(self._subagent_tool_audit))
+
+    @staticmethod
+    def _subagent_tools_used(audit):
+        return sorted({
+            str(item.get("tool") or "")
+            for item in audit or ()
+            if isinstance(item, dict) and item.get("tool")
+        })
+
     def _start_delegated_subagent(self, action, trace):
         run_id = self._active_agent_run_id
         if not run_id:
@@ -8387,12 +10541,54 @@ class AIChatPage(QWidget):
             return
         try:
             request = normalize_subagent_request(action.arguments)
+            access = subagent_access(request)
             history = build_subagent_history(request)
         except SubagentRequestError as exc:
             text = str(exc)
             trace.set_text("操作未执行：{}".format(text), "error")
             self._finish_tool_preflight_failure(action, text)
             return
+        session_settings = self._effective_session_settings(
+            self._agent.session_id)
+        permission_scope = session_settings[
+            "ai_agent_permission_scope"]
+        workspace = ""
+        tool_names = ()
+        tools = []
+        system_prompt = subagent_system_prompt(access)
+        if access == SUBAGENT_ACCESS_WORKSPACE_READ:
+            try:
+                workspace = normalize_workspace_root(
+                    session_settings.get("ai_agent_workspace"))
+            except (OSError, ValueError) as exc:
+                text = str(exc)
+                trace.set_text(
+                    "操作未执行：{}".format(text), "error")
+                self._finish_tool_preflight_failure(action, text)
+                return
+            if (
+                not workspace
+                and permission_scope != PERMISSION_SCOPE_FULL
+            ):
+                text = "请先在当前对话下方选择有效的项目文件夹。"
+                trace.set_text(
+                    "操作未执行：{}".format(text), "error")
+                self._finish_tool_preflight_failure(action, text)
+                return
+            allowed = allowed_tool_names(
+                session_settings["ai_agent_interaction_mode"],
+                permission_scope)
+            tool_names = tuple(
+                name for name in SUBAGENT_READ_TOOL_NAMES
+                if name in allowed
+            )
+            if not tool_names:
+                text = "当前对话模式不允许只读工作区工具。"
+                trace.set_text(
+                    "操作未执行：{}".format(text), "error")
+                self._finish_tool_preflight_failure(action, text)
+                return
+            tools = tool_definitions(tool_names)
         config = AIChatConfig.from_settings(self._settings)
         error = config.validate()
         if error:
@@ -8400,18 +10596,35 @@ class AIChatPage(QWidget):
                 "操作未执行：{}".format(error), "error")
             self._finish_tool_preflight_failure(action, error)
             return
-        worker = AIChatWorker(
-            config,
-            history,
-            tools=[],
-            system_prompt=SUBAGENT_SYSTEM_PROMPT,
-            parent=self,
-        )
-        self._subagent_worker = worker
+        self._reset_subagent_tool_state()
         self._subagent_action = action
         self._subagent_trace = trace
         self._subagent_request = request
+        self._subagent_history = history
+        self._subagent_tools = tools
+        self._subagent_tool_names = tool_names
+        self._subagent_workspace = workspace or ""
+        self._subagent_permission_scope = permission_scope
+        self._subagent_system_prompt = system_prompt
+        self._subagent_access = access
+        self._start_subagent_worker(config)
+
+    def _start_subagent_worker(self, config):
+        worker = AIChatWorker(
+            config,
+            list(self._subagent_history),
+            tools=list(self._subagent_tools),
+            system_prompt=self._subagent_system_prompt,
+            parent=self,
+        )
+        self._subagent_worker = worker
         session_id = self._agent.session_id
+        tool_calls_signal = getattr(worker, "tool_calls", None)
+        if tool_calls_signal is not None:
+            tool_calls_signal.connect(
+                lambda calls, sid=session_id, item=worker:
+                self._run_in_session_runtime(
+                    sid, self._on_subagent_tool_calls, calls, item))
         worker.completed.connect(
             lambda text, sid=session_id, item=worker:
             self._run_in_session_runtime(
@@ -8433,7 +10646,155 @@ class AIChatPage(QWidget):
             ))
         worker.start()
 
+    def _on_subagent_tool_calls(self, calls, worker=None):
+        if self._closing:
+            return
+        current_worker = self._subagent_worker
+        if worker is not None and current_worker is not worker:
+            return
+        if self._subagent_action is None or self._subagent_trace is None:
+            return
+        self._subagent_pending_calls = list(calls or [])
+
+    def _complete_subagent_failure(self, action, trace, message, *,
+                                   access="", audit=None):
+        access = access or self._subagent_access
+        audit = (
+            self._subagent_audit_snapshot()
+            if audit is None else audit)
+        observation = {
+            "subagent": True,
+            "access": access,
+            "task": self._subagent_request.get("task", ""),
+            "error": str(message),
+            "tool_calls": int(self._subagent_tool_calls),
+            "tools_used": self._subagent_tools_used(audit),
+            "tool_audit": audit,
+        }
+        self._subagent_action = None
+        self._subagent_trace = None
+        self._subagent_request = {}
+        self._reset_subagent_tool_state()
+        self._complete_internal_action(
+            action, trace, False, str(message), observation)
+
+    def _handle_subagent_tool_round(
+            self, action, trace, text, pending):
+        if self._subagent_access != SUBAGENT_ACCESS_WORKSPACE_READ:
+            self._complete_subagent_failure(
+                action, trace,
+                "当前子代理未启用只读工作区工具。")
+            return
+        rounds = self._subagent_tool_rounds + 1
+        if rounds > MAX_SUBAGENT_TOOL_ROUNDS:
+            self._complete_subagent_failure(
+                action, trace,
+                "分析子代理超过只读工具调用轮次上限。")
+            return
+        if len(pending) > MAX_SUBAGENT_TOOL_CALLS_PER_TURN:
+            self._complete_subagent_failure(
+                action, trace,
+                "分析子代理单轮工具调用超过上限。")
+            return
+        total = self._subagent_tool_calls + len(pending)
+        if total > MAX_SUBAGENT_TOOL_CALLS:
+            self._complete_subagent_failure(
+                action, trace,
+                "分析子代理超过只读工具调用总次数上限。")
+            return
+        try:
+            actions = parse_tool_calls(pending)
+        except ActionValidationError as exc:
+            self._complete_subagent_failure(
+                action, trace,
+                "子代理工具调用无效：{}".format(exc))
+            return
+        if not actions:
+            self._complete_subagent_failure(
+                action, trace, "子代理未返回有效工具调用。")
+            return
+        allowed_names = set(self._subagent_tool_names)
+        for call in actions:
+            if call.name not in allowed_names:
+                self._complete_subagent_failure(
+                    action, trace,
+                    "子代理请求了未授权的工具：{}。".format(
+                        call.name))
+                return
+        assistant_text = str(text or "").strip()
+        call_message = subagent_tool_call_message(
+            [call.name for call in actions])
+        self._subagent_history.append({
+            "role": "assistant",
+            "content": (
+                assistant_text + "\n\n"
+                if assistant_text else "") + call_message,
+        })
+        current_action = action
+
+        def cancelled():
+            return bool(
+                self._closing
+                or self._agent.cancel_requested
+                or self._subagent_action is not current_action
+            )
+
+        audit = list(self._subagent_tool_audit)
+        for call in actions:
+            try:
+                ok, message, observation = execute_readonly_workspace(
+                    self._subagent_workspace,
+                    call.name,
+                    call.arguments,
+                    cancelled,
+                    permission_scope=self._subagent_permission_scope,
+                )
+            except (AgentRuntimeError, OSError, ValueError) as exc:
+                ok = False
+                message = str(exc)
+                observation = {"error": str(exc)}
+            message = str(message or "")
+            limited, truncated = limit_subagent_observation(observation)
+            if truncated:
+                message = "{}（结果已截断）".format(
+                    message.rstrip())
+            audit.append({
+                "tool": call.name,
+                "arguments": copy.deepcopy(call.arguments),
+                "ok": bool(ok),
+                "message": message[:500],
+                "truncated": bool(truncated),
+            })
+            self._subagent_history.append(
+                subagent_tool_result_message(
+                    call.call_id,
+                    call.name,
+                    ok,
+                    message,
+                    limited,
+                ))
+        self._subagent_tool_rounds = rounds
+        self._subagent_tool_calls = total
+        self._subagent_tool_audit = audit
+        if cancelled():
+            self._subagent_action = None
+            self._subagent_trace = None
+            self._subagent_request = {}
+            self._reset_subagent_tool_state()
+            self._cancel_internal_action(
+                action, trace, "分析子代理已停止。")
+            return
+        config = AIChatConfig.from_settings(self._settings)
+        error = config.validate()
+        if error:
+            self._complete_subagent_failure(
+                action, trace, error)
+            return
+        self._start_subagent_worker(config)
+
     def _on_subagent_completed(self, text, worker=None):
+        if self._closing:
+            return
         action = self._subagent_action
         trace = self._subagent_trace
         current_worker = self._subagent_worker
@@ -8441,21 +10802,42 @@ class AIChatPage(QWidget):
             return
         if action is None or trace is None:
             return
+        pending = list(self._subagent_pending_calls)
+        self._subagent_pending_calls = []
+        if pending:
+            self._handle_subagent_tool_round(
+                action, trace, str(text or ""), pending)
+            return
         self._subagent_action = None
         self._subagent_trace = None
         response = str(text or "").strip()
+        access = self._subagent_access
+        audit = self._subagent_audit_snapshot()
         observation = {
             "subagent": True,
+            "access": access,
             "task": self._subagent_request.get("task", ""),
             "response": response[:MAX_SUBAGENT_RESPONSE_CHARS],
             "truncated": (
                 len(response) > MAX_SUBAGENT_RESPONSE_CHARS),
+            "tool_calls": int(self._subagent_tool_calls),
+            "tools_used": self._subagent_tools_used(audit),
+            "tool_audit": audit,
         }
         self._subagent_request = {}
-        message = (
-            "分析子代理已完成。"
-            if response else "分析子代理没有返回文本。"
-        )
+        self._reset_subagent_tool_state()
+        if response:
+            message = (
+                "只读调查子代理已完成。"
+                if access == SUBAGENT_ACCESS_WORKSPACE_READ
+                else "分析子代理已完成。"
+            )
+        else:
+            message = (
+                "只读调查子代理没有返回文本。"
+                if access == SUBAGENT_ACCESS_WORKSPACE_READ
+                else "分析子代理没有返回文本。"
+            )
         self._complete_internal_action(
             action, trace, bool(response), message, observation)
 
@@ -8470,6 +10852,7 @@ class AIChatPage(QWidget):
         self._subagent_action = None
         self._subagent_trace = None
         self._subagent_request = {}
+        self._reset_subagent_tool_state()
         text = str(partial or "").strip()
         message = (
             "分析子代理已停止。"
@@ -8485,21 +10868,15 @@ class AIChatPage(QWidget):
             return
         if action is None or trace is None:
             return
-        self._subagent_action = None
-        self._subagent_trace = None
-        self._subagent_request = {}
         text = str(message or "分析子代理失败。")
-        self._complete_internal_action(
-            action,
-            trace,
-            False,
-            text,
-            {"subagent": True, "error": text},
-        )
+        self._complete_subagent_failure(
+            action, trace, text)
 
     def _on_subagent_finished_for(self, item):
         worker = self._subagent_worker
         if worker is not None and worker is not item:
+            if item is not None:
+                item.deleteLater()
             return
         self._subagent_worker = None
         if worker is not None:
@@ -8507,16 +10884,34 @@ class AIChatPage(QWidget):
         if self._subagent_action is not None:
             action = self._subagent_action
             trace = self._subagent_trace
-            self._subagent_action = None
-            self._subagent_trace = None
             if action is not None and trace is not None:
+                audit = self._subagent_audit_snapshot()
+                access = self._subagent_access
+                observation = {
+                    "subagent": True,
+                    "access": access,
+                    "task": self._subagent_request.get("task", ""),
+                    "error": "线程异常结束",
+                    "tool_calls": int(self._subagent_tool_calls),
+                    "tools_used": self._subagent_tools_used(audit),
+                    "tool_audit": audit,
+                }
+                self._subagent_action = None
+                self._subagent_trace = None
+                self._subagent_request = {}
+                self._reset_subagent_tool_state()
                 self._complete_internal_action(
                     action,
                     trace,
                     False,
                     "分析子代理线程未能返回结果。",
-                    {"subagent": True, "error": "线程异常结束"},
+                    observation,
                 )
+            else:
+                self._subagent_action = None
+                self._subagent_trace = None
+                self._subagent_request = {}
+                self._reset_subagent_tool_state()
 
     def _finish_agent_run(
             self, run_id, status, error="", save_checkpoint=True):
@@ -8594,7 +10989,7 @@ class AIChatPage(QWidget):
         step_id = self._active_agent_step_id
         run_id = self._active_agent_run_id
         if not step_id or not run_id:
-            return
+            return ""
         self._store.finish_agent_step(
             step_id,
             status.value,
@@ -8609,6 +11004,7 @@ class AIChatPage(QWidget):
         )
         self._finish_active_plan_item(status, message)
         self._active_agent_step_id = None
+        return str(step_id)
 
     def _record_agent_approval(
             self, title, status, details=None):
@@ -9037,10 +11433,18 @@ class AIChatPage(QWidget):
             self._store,
             self._current_session_id,
             self,
+            active_run_id=(
+                self._active_agent_run_id
+                if self._active_agent_run_session_id
+                == self._current_session_id else ""
+            ) or "",
         )
         self._timeline_dialog = dialog
         dialog.resume_requested.connect(
             lambda run_id: self._resume_from_timeline(
+                dialog, run_id))
+        dialog.retry_requested.connect(
+            lambda run_id: self._retry_from_timeline(
                 dialog, run_id))
         try:
             dialog.exec()
@@ -9051,6 +11455,64 @@ class AIChatPage(QWidget):
         dialog.accept()
         self._schedule_agent_callback(
             lambda: self.resume_agent_run(run_id))
+
+    def _retry_from_timeline(self, dialog, run_id):
+        dialog.accept()
+        self._schedule_agent_callback(
+            lambda: self.retry_agent_run(run_id))
+
+    def retry_agent_run(self, run_id):
+        """用失败或取消任务的原始用户消息重新开始一次 Agent 运行。"""
+
+        run_id = str(run_id or "")
+        run = self._store.agent_run(run_id)
+        if run is None or self._run_status_value(run) not in {
+            AgentRunStatus.FAILED.value,
+            AgentRunStatus.CANCELLED.value,
+        }:
+            return False
+        if (
+            self._busy
+            or self._attachment_loading
+            or self._pending_action_is_elsewhere()
+        ):
+            show_warning(
+                self, "暂时无法重新执行",
+                "请等待当前任务完成后再试。")
+            return False
+        if run.user_message_id is None:
+            show_warning(
+                self, "无法重新执行",
+                "原任务没有可复用的用户消息。")
+            return False
+        message = self._store.message(run.user_message_id)
+        if (
+            message is None
+            or message.role != "user"
+            or not str(message.content or "").strip()
+        ):
+            show_warning(
+                self, "无法重新执行",
+                "原任务的用户消息不存在或无法读取。")
+            return False
+        if run.session_id != self._current_session_id:
+            self.select_session(run.session_id)
+        if run.session_id != self._current_session_id:
+            return False
+        self._store.add_agent_event(
+            run_id,
+            "run_retry_requested",
+            "用户要求重新执行该任务。",
+        )
+        self._input.setPlainText(str(message.content))
+        cursor = self._input.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self._input.setTextCursor(cursor)
+        self.send_message()
+        return bool(
+            self._active_agent_run_id
+            and self._active_agent_run_session_id == run.session_id
+        )
 
     def resume_agent_run(self, run_id):
         run_id = str(run_id or "")
@@ -9252,6 +11714,27 @@ class AIChatPage(QWidget):
             == self._current_session_id
         )
 
+    def background_task_snapshots(self):
+        """返回当前不在前台的会话后台任务摘要。"""
+
+        current = str(self._current_session_id or "")
+        snapshots = []
+        for session_id, runtime in self._session_runtimes.items():
+            if session_id == current:
+                continue
+            if not runtime.busy and not runtime.active_run_id:
+                continue
+            snapshots.append({
+                "session_id": session_id,
+                "active_run_id": str(runtime.active_run_id or ""),
+                "background_action": bool(runtime.background_action),
+                "task_session_id": (
+                    self._runtime_task_session_id(runtime) or ""
+                ),
+            })
+        snapshots.sort(key=lambda item: item["session_id"])
+        return snapshots
+
     def _session_has_active_task(self, session_id):
         session_id = str(session_id or "")
         if not session_id:
@@ -9274,6 +11757,7 @@ class AIChatPage(QWidget):
             or runtime.review_worker is not None
             or runtime.parallel_worker is not None
             or runtime.subagent_worker is not None
+            or runtime.mcp_worker is not None
             or runtime.post_send_attachment_worker is not None
             or runtime.post_send_attachment_context is not None
             or runtime.agent.current_action is not None
@@ -9837,8 +12321,18 @@ class AIChatPage(QWidget):
             and not self._assistant_bubble.content.strip()
         ):
             self._assistant_bubble.hide()
+        session_settings = self._effective_session_settings(
+            self._agent.session_id)
+        mcp_schema_map = (
+            self._mcp.tool_schema_map()
+            if normalize_interaction_mode(
+                session_settings["ai_agent_interaction_mode"])
+            == INTERACTION_MODE_AGENT
+            else {}
+        )
         try:
-            actions = parse_tool_calls(calls)
+            actions = parse_tool_calls(
+                calls, mcp_tools=mcp_schema_map)
         except ActionValidationError as exc:
             if self._recover_agent_protocol_failure(
                 "invalid_tool_call", str(exc), calls):
@@ -9890,6 +12384,7 @@ class AIChatPage(QWidget):
         if (
             self._parallel_worker is not None
             or self._subagent_worker is not None
+            or self._mcp_worker is not None
         ):
             self._schedule_agent_callback(
                 self._run_next_tool_action, 50)
@@ -9926,6 +12421,35 @@ class AIChatPage(QWidget):
         )
         session_settings = self._effective_session_settings(
             self._agent.session_id)
+        if is_mcp_tool_name(action.name):
+            if normalize_interaction_mode(
+                    session_settings["ai_agent_interaction_mode"]
+            ) != INTERACTION_MODE_AGENT:
+                text = "当前对话处于 Ask/Plan 模式，不能使用 MCP 工具。"
+                if trace is None:
+                    trace = self._append_tool_trace(trace_text)
+                trace.set_text(
+                    "操作未执行：{}".format(text), "error")
+                self._finish_tool_preflight_failure(action, text)
+                return
+            binding = self._mcp.binding(action.name)
+            if binding is None:
+                text = "MCP 工具不可用或服务器已停用：{}。".format(
+                    action.name)
+                if trace is None:
+                    trace = self._append_tool_trace(trace_text)
+                trace.set_text(
+                    "操作未执行：{}".format(text), "error")
+                self._finish_tool_preflight_failure(action, text)
+                return
+            self._queue_host_action(
+                action,
+                trace,
+                permission_scope=session_settings[
+                    "ai_agent_permission_scope"],
+                autonomy=session_settings["ai_agent_autonomy"],
+            )
+            return
         try:
             ensure_tool_allowed(
                 action.name,
@@ -9974,11 +12498,13 @@ class AIChatPage(QWidget):
             browser_context=browser_context,
             permission_scope=session_settings[
                 "ai_agent_permission_scope"],
+            autonomy=session_settings["ai_agent_autonomy"],
         )
 
     def _queue_host_action(
             self, action, trace, *, browser_context="",
-            permission_scope=PERMISSION_SCOPE_WORKSPACE):
+            permission_scope=PERMISSION_SCOPE_WORKSPACE,
+            autonomy=AUTONOMY_STANDARD):
         """把共享宿主工具排入单一执行通道，并保留会话归属。"""
 
         session_id = (
@@ -9987,6 +12513,16 @@ class AIChatPage(QWidget):
             or self._current_session_id
             or ""
         )
+        level = normalize_autonomy(autonomy)
+        risk_level = self._action_risk_level(action)
+        needs_approval = approval_required(
+            action.name,
+            permission_scope=permission_scope,
+            autonomy=level,
+            arguments=action.arguments,
+            requires_confirmation=action.requires_confirmation,
+            risk_level=risk_level,
+        )
         self._host_action_queue.append({
             "session_id": session_id,
             "action": action,
@@ -9994,10 +12530,9 @@ class AIChatPage(QWidget):
             "browser_context": str(browser_context or ""),
             "permission_scope": str(
                 permission_scope or PERMISSION_SCOPE_WORKSPACE),
-            "approval_required": (
-                bool(action.requires_confirmation)
-                and permission_scope != PERMISSION_SCOPE_FULL
-            ),
+            "autonomy": level,
+            "risk_level": risk_level,
+            "approval_required": needs_approval,
             "approval_wait_recorded": False,
         })
         self._save_agent_checkpoint()
@@ -10097,8 +12632,103 @@ class AIChatPage(QWidget):
             True,
             background_action=action.name == "browser_download",
         )
+        if is_mcp_tool_name(action.name):
+            self._start_mcp_tool_call(action, trace)
+            return
         self.action_requested.emit(
             action.name, dict(action.arguments))
+
+    def _start_mcp_tool_call(self, action, trace):
+        binding = self._mcp.binding(action.name)
+        if binding is None:
+            message = "MCP 工具不可用或服务器已停用：{}。".format(
+                action.name)
+            self.handle_action_result(
+                False,
+                message,
+                {"mcp": True, "tool": action.name, "error": message},
+            )
+            return
+        session_id = str(
+            self._host_action_session_id
+            or self._agent.session_id
+            or self._current_session_id
+            or ""
+        )
+        worker = McpToolCallWorker(
+            self._mcp,
+            action.name,
+            copy.deepcopy(dict(action.arguments)),
+            parent=self,
+        )
+        self._mcp_worker = worker
+        self._mcp_action = action
+        self._mcp_trace = trace
+        worker.completed.connect(
+            lambda ok, message, observation,
+            sid=session_id, item=worker:
+            self._run_in_session_runtime(
+                sid,
+                self._on_mcp_tool_call_completed,
+                ok,
+                message,
+                observation,
+                item,
+            )
+        )
+        worker.finished.connect(
+            lambda sid=session_id, item=worker:
+            self._run_in_session_runtime(
+                sid, self._on_mcp_tool_call_finished, item)
+        )
+        worker.start()
+
+    def _on_mcp_tool_call_completed(
+            self, ok, message, observation, worker=None):
+        if self._closing:
+            return
+        current_worker = self._mcp_worker
+        if worker is not None and current_worker is not worker:
+            return
+        if self._mcp_action is None:
+            return
+        self._mcp_action = None
+        self._mcp_trace = None
+        self.handle_action_result(
+            bool(ok), str(message), observation=observation)
+
+    def _on_mcp_tool_call_finished(self, item):
+        worker = self._mcp_worker
+        if worker is not None and worker is not item:
+            if item is not None:
+                try:
+                    item.deleteLater()
+                except RuntimeError:
+                    pass
+            return
+        self._mcp_worker = None
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+        if self._mcp_action is not None:
+            action = self._mcp_action
+            trace = self._mcp_trace
+            self._mcp_action = None
+            self._mcp_trace = None
+            if action is not None:
+                message = "MCP 工具线程未能返回结果。"
+                self._pending_action_trace = trace
+                self.handle_action_result(
+                    False,
+                    message,
+                    {
+                        "mcp": True,
+                        "tool": action.name,
+                        "error": message,
+                    },
+                )
 
     def _cancel_queued_host_action(
             self, session_id, action):
@@ -10139,17 +12769,26 @@ class AIChatPage(QWidget):
     def _finish_tool_preflight_failure(
             self, action, message,
             step_status=AgentStepStatus.FAILED):
-        self._finish_agent_step(
+        step_id = self._finish_agent_step(
             step_status,
             message,
             {"error": str(message)},
         )
         decision = self._agent.finish_preflight_failure(
-            action, message)
+            action, message, step_id=step_id)
         self._dispatch_agent_decision(decision)
 
-    @staticmethod
-    def _tool_running_text(action):
+    def _tool_running_text(self, action):
+        if is_mcp_tool_name(action.name):
+            binding = self._mcp.binding(action.name)
+            if binding is not None:
+                label = {
+                    "resource": "MCP 资源",
+                    "prompt": "MCP 提示词",
+                }.get(binding.kind, "MCP 工具")
+                return "正在调用{}：{}/{}".format(
+                    label, binding.server_name, binding.tool.name)
+            return "正在调用 MCP 工具：{}".format(action.name)
         return TOOL_REGISTRY.running_text(
             action.name, action.arguments)
 
@@ -10313,7 +12952,7 @@ class AIChatPage(QWidget):
             self._record_file_change_artifact(file_change)
         self._agent.observe_browser_result(
             action, normalized_observation)
-        self._finish_agent_step(
+        completed_step_id = self._finish_agent_step(
             step_status,
             str(message or ""),
             normalized_observation,
@@ -10325,6 +12964,7 @@ class AIChatPage(QWidget):
                 str(message or ""),
                 normalized_observation,
             ),
+            step_id=completed_step_id,
         )
         self._dispatch_agent_decision(decision)
 
@@ -10386,6 +13026,7 @@ class AIChatPage(QWidget):
         if (
             self._parallel_worker is not None
             or self._subagent_worker is not None
+            or self._mcp_worker is not None
             or self._review_worker is not None
         ):
             self._schedule_agent_callback(
@@ -10529,6 +13170,16 @@ class AIChatPage(QWidget):
             self._stop_button.setEnabled(False)
             self._refresh_agent_controls()
             return
+        mcp_worker = self._mcp_worker
+        if mcp_worker is not None:
+            if self._mcp_trace is not None:
+                self._mcp_trace.set_text(
+                    "正在停止 MCP 工具…", "running")
+            mcp_worker.cancel()
+            self._stop_button.setText("正在停止…")
+            self._stop_button.setEnabled(False)
+            self._refresh_agent_controls()
+            return
         pending_action = self._pending_action
         if (
             pending_action is not None
@@ -10625,6 +13276,7 @@ class AIChatPage(QWidget):
             or self._review_worker is not None
             or self._parallel_worker is not None
             or self._subagent_worker is not None
+            or self._mcp_worker is not None
             or self._pending_action is not None
         )
 
@@ -10698,10 +13350,29 @@ class AIChatPage(QWidget):
         runtime.subagent_action = None
         runtime.subagent_trace = None
         runtime.subagent_request = {}
+        runtime.subagent_history = []
+        runtime.subagent_tools = []
+        runtime.subagent_tool_names = ()
+        runtime.subagent_tool_rounds = 0
+        runtime.subagent_tool_calls = 0
+        runtime.subagent_pending_calls = []
+        runtime.subagent_workspace = ""
+        runtime.subagent_permission_scope = PERMISSION_SCOPE_WORKSPACE
+        runtime.subagent_system_prompt = ""
+        runtime.subagent_access = SUBAGENT_ACCESS_ANALYSIS
+        runtime.subagent_tool_audit = []
         if subagent_worker is not None:
             subagent_worker.cancel()
             subagent_worker.wait()
             subagent_worker.deleteLater()
+        mcp_worker = runtime.mcp_worker
+        runtime.mcp_worker = None
+        runtime.mcp_action = None
+        runtime.mcp_trace = None
+        if mcp_worker is not None:
+            mcp_worker.cancel()
+            mcp_worker.wait()
+            mcp_worker.deleteLater()
         post_send_worker = runtime.post_send_attachment_worker
         runtime.post_send_attachment_worker = None
         runtime.post_send_attachment_context = None
@@ -10792,10 +13463,20 @@ class AIChatPage(QWidget):
         self._subagent_action = None
         self._subagent_trace = None
         self._subagent_request = {}
+        self._reset_subagent_tool_state()
         if subagent_worker is not None:
             subagent_worker.cancel()
             subagent_worker.wait()
             subagent_worker.deleteLater()
+        mcp_worker = self._mcp_worker
+        self._mcp_worker = None
+        self._mcp_action = None
+        self._mcp_trace = None
+        if mcp_worker is not None:
+            mcp_worker.cancel()
+            mcp_worker.wait()
+            mcp_worker.deleteLater()
+        self._mcp.close()
         self._stream_timer.stop()
         self._pending_chunks = ""
         self._stream_text = ""

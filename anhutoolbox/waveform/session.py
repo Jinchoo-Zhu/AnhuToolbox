@@ -240,6 +240,18 @@ class WaveformSession:
             buffer = self._buffers.get(key)
             return buffer.latest_values() if buffer is not None else []
 
+    def sample_at(self, group: str | None, index: int):
+        """Read exact raw sample values at an absolute frame index."""
+        with self._lock:
+            key = self._active_group if group is None else str(group or "")
+            buffer = self._buffers.get(key)
+            if buffer is None:
+                return None
+            result = buffer.sample_at(index)
+            if result is not None:
+                self._ensure_meta(key, buffer.channel_count)
+            return result
+
     def view_data(
         self,
         group: str | None,

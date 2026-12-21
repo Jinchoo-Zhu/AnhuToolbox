@@ -2,27 +2,51 @@
 """安小护 Agent 任务时间线。"""
 
 from datetime import datetime
+import os
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton,
+    QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout,
 )
 
-from ..ui.ui_tokens import (
-    COLOR_BORDER,
-    COLOR_PRIMARY,
-    COLOR_SURFACE,
-    COLOR_SURFACE_SUBTLE,
-    COLOR_TEXT_MUTED,
-    COLOR_TEXT,
-    COLOR_TEXT_SECONDARY,
-    RADIUS_SMALL,
-)
+from ..ui.styles import _find_assets_dir
 from .agent_models import (
     AgentPlanItemStatus, AgentRunStatus,
     AgentVerificationStatus,
 )
+
+
+_CANVAS = "#FAF9F6"
+_CARD = "#FFFFFF"
+_TEXT = "#242321"
+_TEXT_SECONDARY = "#5D5A54"
+_TEXT_MUTED = "#7D7A73"
+_BORDER = "#E5E1D8"
+_BORDER_STRONG = "#D5D0C5"
+_SUBTLE = "#F7F5EF"
+_HOVER = "#F1EFE9"
+_SELECTED = "#F1EEE6"
+_ACCENT = "#B4572F"
+_SUCCESS = "#2F7D4A"
+_WARNING = "#9A6B1F"
+_DANGER = "#B42318"
+_TIMELINE_ARROW = os.path.join(
+    _find_assets_dir(), "down_arrow.png").replace("\\", "/")
+_STATUS_COLORS = {
+    "执行中": _ACCENT,
+    "已暂停": _WARNING,
+    "已中断": _WARNING,
+    "已完成": _SUCCESS,
+    "成功": _SUCCESS,
+    "通过": _SUCCESS,
+    "可恢复": _WARNING,
+    "失败": _DANGER,
+    "已取消": _TEXT_MUTED,
+    "已跳过": _TEXT_MUTED,
+    "待执行": _TEXT_MUTED,
+}
 
 
 _RUN_STATUS_LABELS = {
@@ -54,126 +78,289 @@ class AgentTimelineDialog(QDialog):
     """查看可持久化任务，并恢复暂停或中断的运行。"""
 
     resume_requested = Signal(str)
+    retry_requested = Signal(str)
 
-    def __init__(self, store, session_id, parent=None):
+    def __init__(self, store, session_id, parent=None, *,
+                 active_run_id=""):
         super().__init__(parent)
         self._store = store
         self._session_id = str(session_id or "")
+        self._active_run_id = str(active_run_id or "")
+        self._all_runs = []
         self._runs = []
         self.setWindowTitle("安小护任务记录")
-        self.resize(920, 640)
-        self.setMinimumSize(720, 480)
+        self.setObjectName("agentTimelineDialog")
+        self.resize(980, 700)
+        self.setMinimumSize(760, 520)
         self.setStyleSheet(self._style_sheet())
         self._build_ui()
         self.refresh()
 
     @staticmethod
     def _style_sheet():
-        return """
-            QDialog {{
-                background: {surface};
-                color: {text};
+        return f"""
+            QDialog#agentTimelineDialog {{
+                background: {_CANVAS};
+                color: {_TEXT};
+            }}
+            QDialog#agentTimelineDialog QLabel {{
+                background: transparent;
+                color: {_TEXT_SECONDARY};
+                font-size: 13px;
+            }}
+            QLabel#agentTimelineTitle {{
+                color: {_TEXT};
+                font-size: 22px;
+                font-weight: 700;
             }}
             QLabel#agentTimelineHint {{
-                color: {muted};
+                color: {_TEXT_MUTED};
+                font-size: 12px;
             }}
-            QComboBox {{
+            QLabel#agentTimelineFieldLabel {{
+                color: {_TEXT_SECONDARY};
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QFrame#agentTimelineToolbar {{
+                background: {_CARD};
+                border: 1px solid {_BORDER};
+                border-radius: 12px;
+            }}
+            QDialog#agentTimelineDialog QComboBox {{
+                background: {_CARD};
+                color: {_TEXT};
+                border: 1px solid {_BORDER_STRONG};
+                border-radius: 8px;
                 min-height: 32px;
+                padding: 0 32px 0 10px;
+                font-size: 13px;
+                combobox-popup: 0;
+            }}
+            QDialog#agentTimelineDialog QComboBox:hover {{
+                border-color: #BDB7AA;
+            }}
+            QDialog#agentTimelineDialog QComboBox:focus {{
+                border-color: {_ACCENT};
+            }}
+            QDialog#agentTimelineDialog QComboBox:disabled {{
+                background: {_SUBTLE};
+                color: #A7A299;
+                border-color: #E8E4DA;
+            }}
+            QDialog#agentTimelineDialog QComboBox::drop-down {{
+                subcontrol-origin: padding;
+                subcontrol-position: center right;
+                width: 28px;
+                border: none;
+                background: transparent;
+            }}
+            QDialog#agentTimelineDialog QComboBox::down-arrow {{
+                image: url({_TIMELINE_ARROW});
+                width: 12px;
+                height: 8px;
+            }}
+            QDialog#agentTimelineDialog QComboBox QAbstractItemView {{
+                background: {_CARD};
+                color: {_TEXT};
+                border: 1px solid {_BORDER_STRONG};
+                border-radius: 8px;
+                padding: 4px;
+                outline: 0;
+                selection-background-color: {_HOVER};
+                selection-color: {_TEXT};
+            }}
+            QDialog#agentTimelineDialog QComboBox QAbstractItemView::item {{
+                min-height: 30px;
+                padding: 2px 8px;
+                border-radius: 6px;
+            }}
+            QTreeWidget#agentTimelineTree {{
+                background: {_CARD};
+                alternate-background-color: #FCFBF9;
+                color: {_TEXT};
+                border: 1px solid {_BORDER};
+                border-radius: 12px;
+                padding: 4px;
+                outline: 0;
+                font-size: 13px;
+                selection-background-color: {_SELECTED};
+                selection-color: {_TEXT};
+            }}
+            QTreeWidget#agentTimelineTree::item {{
+                padding: 5px 4px;
+                border: none;
+                border-radius: 6px;
+            }}
+            QTreeWidget#agentTimelineTree::item:hover {{
+                background: {_SUBTLE};
+            }}
+            QTreeWidget#agentTimelineTree::item:selected {{
+                background: {_SELECTED};
+                color: {_TEXT};
+            }}
+            QTreeWidget#agentTimelineTree QHeaderView::section {{
+                background: {_SUBTLE};
+                color: {_TEXT_MUTED};
+                border: none;
+                border-bottom: 1px solid {_BORDER};
+                padding: 8px 10px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QTreeWidget#agentTimelineTree QScrollBar:vertical {{
+                background: transparent;
+                width: 10px;
+                margin: 2px;
+                border: none;
+            }}
+            QTreeWidget#agentTimelineTree QScrollBar::handle:vertical {{
+                background: {_BORDER_STRONG};
+                min-height: 32px;
+                margin: 0 2px;
+                border-radius: 3px;
+            }}
+            QTreeWidget#agentTimelineTree QScrollBar::handle:vertical:hover {{
+                background: {_TEXT_MUTED};
+            }}
+            QTreeWidget#agentTimelineTree QScrollBar::add-line:vertical,
+            QTreeWidget#agentTimelineTree QScrollBar::sub-line:vertical {{
+                height: 0;
+                background: transparent;
+            }}
+            QDialog#agentTimelineDialog QPushButton {{
+                background: {_CARD};
+                color: {_TEXT};
+                border: 1px solid {_BORDER_STRONG};
+                border-radius: 8px;
+                padding: 0 16px;
+                min-height: 32px;
+                font-size: 13px;
+                font-weight: 500;
+            }}
+            QDialog#agentTimelineDialog QPushButton:hover {{
+                background: {_SUBTLE};
+                border-color: #BDB7AA;
+            }}
+            QDialog#agentTimelineDialog QPushButton:pressed {{
+                background: {_HOVER};
+            }}
+            QDialog#agentTimelineDialog QPushButton:disabled {{
+                background: {_SUBTLE};
+                color: #A7A299;
+                border-color: #E8E4DA;
+            }}
+            QDialog#agentTimelineDialog QPushButton#agentTimelineRefresh {{
+                background: transparent;
+                border-color: transparent;
+                color: {_ACCENT};
                 padding: 0 10px;
-                border: 1px solid {border};
-                border-radius: {radius}px;
-                background: {surface};
+                font-weight: 600;
             }}
-            QTreeWidget {{
-                border: 1px solid {border};
-                border-radius: {radius}px;
-                background: {surface};
-                alternate-background-color: {subtle};
-                outline: none;
+            QDialog#agentTimelineDialog QPushButton#agentTimelineRefresh:hover {{
+                background: #F7F1EC;
             }}
-            QTreeWidget::item {{
-                min-height: 28px;
-            }}
-            QPushButton {{
-                min-height: 32px;
-                padding: 0 14px;
-                border: 1px solid {border};
-                border-radius: {radius}px;
-                background: {surface};
-                color: {secondary};
-            }}
-            QPushButton:hover {{
-                color: {primary};
-                border-color: {primary};
-            }}
-            QPushButton#agentTimelineResume {{
+            QDialog#agentTimelineDialog QPushButton#agentTimelineResume {{
+                background: {_TEXT};
                 color: #FFFFFF;
-                border-color: {primary};
-                background: {primary};
+                border: 1px solid {_TEXT};
+                min-width: 88px;
+                font-weight: 600;
             }}
-            QPushButton:disabled {{
-                color: {muted};
-                background: {subtle};
+            QDialog#agentTimelineDialog QPushButton#agentTimelineResume:hover {{
+                background: #3A3732;
+                border-color: #3A3732;
             }}
-        """.format(
-            surface=COLOR_SURFACE,
-            subtle=COLOR_SURFACE_SUBTLE,
-            border=COLOR_BORDER,
-            text=COLOR_TEXT,
-            secondary=COLOR_TEXT_SECONDARY,
-            muted=COLOR_TEXT_MUTED,
-            primary=COLOR_PRIMARY,
-            radius=RADIUS_SMALL,
-        )
+            QDialog#agentTimelineDialog QPushButton#agentTimelineResume:disabled {{
+                background: #DAD6CC;
+                border-color: #DAD6CC;
+                color: #FFFFFF;
+            }}
+        """
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(14)
         title = QLabel("任务记录")
-        title.setStyleSheet(
-            "font-size: 18px; font-weight: 600;")
+        title.setObjectName("agentTimelineTitle")
         layout.addWidget(title)
         hint = QLabel(
             "任务步骤、审批、产物和事件保存在本机数据库中。")
         hint.setObjectName("agentTimelineHint")
+        hint.setWordWrap(True)
+        self._hint_label = hint
         layout.addWidget(hint)
 
-        selector = QHBoxLayout()
+        toolbar = QFrame()
+        toolbar.setObjectName("agentTimelineToolbar")
+        selector = QHBoxLayout(toolbar)
+        selector.setContentsMargins(14, 10, 14, 10)
         selector.setSpacing(8)
-        selector.addWidget(QLabel("任务"))
+        run_label = QLabel("任务")
+        run_label.setObjectName("agentTimelineFieldLabel")
+        selector.addWidget(run_label)
         self._run_combo = QComboBox()
         self._run_combo.setMinimumWidth(360)
         self._run_combo.currentIndexChanged.connect(
             self._on_run_selected)
         selector.addWidget(self._run_combo, 1)
+        filter_label = QLabel("筛选")
+        filter_label.setObjectName("agentTimelineFieldLabel")
+        selector.addWidget(filter_label)
+        self._filter_combo = QComboBox()
+        self._filter_combo.setMinimumWidth(128)
+        for label, key in (
+            ("全部状态", "all"),
+            ("可恢复", "resumable"),
+            ("已完成", "completed"),
+            ("失败/取消", "failed"),
+            ("执行中", "running"),
+        ):
+            self._filter_combo.addItem(label, key)
+        self._filter_combo.currentIndexChanged.connect(
+            self._on_filter_changed)
+        selector.addWidget(self._filter_combo)
         self._refresh_button = QPushButton("刷新")
+        self._refresh_button.setObjectName("agentTimelineRefresh")
+        self._refresh_button.setAutoDefault(False)
         self._refresh_button.clicked.connect(self.refresh)
         selector.addWidget(self._refresh_button)
-        layout.addLayout(selector)
+        layout.addWidget(toolbar)
 
         self._tree = QTreeWidget()
+        self._tree.setObjectName("agentTimelineTree")
         self._tree.setColumnCount(4)
         self._tree.setHeaderLabels(
             ["时间", "类型", "状态", "详情"])
         self._tree.setAlternatingRowColors(True)
         self._tree.setRootIsDecorated(True)
-        self._tree.setUniformRowHeights(True)
+        self._tree.setUniformRowHeights(False)
+        self._tree.setAnimated(True)
         self._tree.header().setStretchLastSection(True)
-        self._tree.setColumnWidth(0, 150)
-        self._tree.setColumnWidth(1, 150)
-        self._tree.setColumnWidth(2, 100)
+        self._tree.header().setFixedHeight(36)
+        self._tree.setColumnWidth(0, 200)
+        self._tree.setColumnWidth(1, 220)
+        self._tree.setColumnWidth(2, 120)
         layout.addWidget(self._tree, 1)
 
         actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(8)
         self._summary = QLabel("")
         self._summary.setObjectName("agentTimelineHint")
         actions.addWidget(self._summary, 1)
+        self._retry_button = QPushButton("重新执行")
+        self._retry_button.setAutoDefault(False)
+        self._retry_button.clicked.connect(self._request_retry)
+        actions.addWidget(self._retry_button)
         self._resume_button = QPushButton("恢复任务")
         self._resume_button.setObjectName("agentTimelineResume")
+        self._resume_button.setAutoDefault(False)
         self._resume_button.clicked.connect(self._request_resume)
         actions.addWidget(self._resume_button)
         close_button = QPushButton("关闭")
+        close_button.setAutoDefault(False)
         close_button.clicked.connect(self.reject)
         actions.addWidget(close_button)
         layout.addLayout(actions)
@@ -203,12 +390,61 @@ class AgentTimelineDialog(QDialog):
             return self._runs[index]
         return None
 
+    @classmethod
+    def _matches_filter(cls, run, key):
+        key = str(key or "all")
+        status = cls._status_value(run)
+        checkpoint = getattr(run, "checkpoint", None)
+        if key == "resumable":
+            return bool(
+                status in {
+                    AgentRunStatus.PAUSED.value,
+                    AgentRunStatus.INTERRUPTED.value,
+                }
+                and checkpoint
+            )
+        if key == "completed":
+            return status == AgentRunStatus.COMPLETED.value
+        if key == "failed":
+            return status in {
+                AgentRunStatus.FAILED.value,
+                AgentRunStatus.CANCELLED.value,
+            }
+        if key == "running":
+            return status == AgentRunStatus.RUNNING.value
+        return True
+
     def refresh(self):
         previous = self._current_run()
         previous_id = (
             str(getattr(previous, "id", "")) if previous else "")
-        self._runs = list(self._store.agent_runs(
+        self._all_runs = list(self._store.agent_runs(
             self._session_id, limit=100) or [])
+        filter_key = str(self._filter_combo.currentData() or "all")
+        self._runs = [
+            run for run in self._all_runs
+            if self._matches_filter(run, filter_key)
+        ]
+        statuses = [
+            self._status_value(run) for run in self._all_runs
+        ]
+        self._hint_label.setText(
+            "任务步骤、审批、产物和事件保存在本机数据库中。"
+            " 共 {} 条 · 可恢复 {} · 已完成 {} · 失败/取消 {} · 执行中 {}".format(
+                len(self._all_runs),
+                sum(
+                    1 for run in self._all_runs
+                    if self._matches_filter(run, "resumable")),
+                statuses.count(AgentRunStatus.COMPLETED.value),
+                sum(
+                    1 for status in statuses
+                    if status in {
+                        AgentRunStatus.FAILED.value,
+                        AgentRunStatus.CANCELLED.value,
+                    }),
+                statuses.count(AgentRunStatus.RUNNING.value),
+            )
+        )
         self._run_combo.blockSignals(True)
         self._run_combo.clear()
         selected_index = -1
@@ -216,21 +452,25 @@ class AgentTimelineDialog(QDialog):
             created = self._format_time(
                 getattr(run, "created_at", None))
             short_id = str(getattr(run, "id", ""))[:8]
-            self._run_combo.addItem(
-                "{} · {} · {}".format(
-                    created or "时间未知",
-                    self._status_label(run),
-                    short_id or "无编号",
-                ),
-                str(getattr(run, "id", "")),
+            run_id = str(getattr(run, "id", ""))
+            label = "{} · {} · {}".format(
+                created or "时间未知",
+                self._status_label(run),
+                short_id or "无编号",
             )
-            if str(getattr(run, "id", "")) == previous_id:
+            if run_id and run_id == self._active_run_id:
+                label += " · 当前运行中"
+            self._run_combo.addItem(label, run_id)
+            if run_id == previous_id:
                 selected_index = index
         if self._runs and selected_index < 0:
             selected_index = 0
         self._run_combo.setCurrentIndex(selected_index)
         self._run_combo.blockSignals(False)
         self._populate_tree()
+
+    def _on_filter_changed(self, _index):
+        self.refresh()
 
     def _on_run_selected(self, _index):
         self._populate_tree()
@@ -241,6 +481,12 @@ class AgentTimelineDialog(QDialog):
         font = item.font(0)
         font.setBold(True)
         item.setFont(0, font)
+        item.setForeground(0, QBrush(QColor(_TEXT)))
+        item.setBackground(0, QBrush(QColor(_SUBTLE)))
+        item.setSizeHint(0, QSize(0, 36))
+        item.setFirstColumnSpanned(True)
+        item.setData(
+            0, Qt.ItemDataRole.UserRole + 100, "group")
         tree.addTopLevelItem(item)
         item.setExpanded(True)
         return item
@@ -262,6 +508,15 @@ class AgentTimelineDialog(QDialog):
             and getattr(run, "checkpoint", None)
         )
         self._resume_button.setEnabled(can_resume)
+        can_retry = bool(
+            run is not None
+            and self._status_value(run) in {
+                AgentRunStatus.FAILED.value,
+                AgentRunStatus.CANCELLED.value,
+            }
+            and getattr(run, "user_message_id", None) is not None
+        )
+        self._retry_button.setEnabled(can_retry)
         checkpoint = (
             getattr(run, "checkpoint", None)
             if run is not None else None
@@ -274,8 +529,15 @@ class AgentTimelineDialog(QDialog):
             "继续并扩展预算" if budget_paused else "恢复任务")
         if run is None:
             empty = QTreeWidgetItem(["暂无任务记录"])
+            font = empty.font(0)
+            font.setItalic(True)
+            empty.setFont(0, font)
+            empty.setForeground(0, QBrush(QColor(_TEXT_MUTED)))
+            empty.setSizeHint(0, QSize(0, 44))
+            empty.setFirstColumnSpanned(True)
             self._tree.addTopLevelItem(empty)
             self._summary.setText("当前会话没有可显示的任务。")
+            self._run_combo.setEnabled(bool(self._runs))
             return
 
         overview = self._group(self._tree, "任务概览")
@@ -516,9 +778,38 @@ class AgentTimelineDialog(QDialog):
         if not events:
             QTreeWidgetItem(event_group, ["", "无事件", "", ""])
 
+        self._run_combo.setEnabled(bool(self._runs))
+        self._style_items()
         self._summary.setText(
             "{} · {} 个步骤 · {} 个事件".format(
                 self._status_label(run), len(steps), len(events)))
+
+    def _style_items(self):
+        def visit(item):
+            if item.data(
+                    0, Qt.ItemDataRole.UserRole + 100) == "group":
+                for column in (1, 2, 3):
+                    item.setForeground(
+                        column, QBrush(QColor(_TEXT)))
+                for index in range(item.childCount()):
+                    visit(item.child(index))
+                return
+            item.setForeground(0, QBrush(QColor(_TEXT_MUTED)))
+            item.setForeground(
+                1, QBrush(QColor(_TEXT_SECONDARY)))
+            item.setForeground(3, QBrush(QColor(_TEXT)))
+            status = item.text(2)
+            color = _STATUS_COLORS.get(status, _TEXT_SECONDARY)
+            item.setForeground(2, QBrush(QColor(color)))
+            if status in _STATUS_COLORS:
+                font = item.font(2)
+                font.setBold(True)
+                item.setFont(2, font)
+            for index in range(item.childCount()):
+                visit(item.child(index))
+
+        for index in range(self._tree.topLevelItemCount()):
+            visit(self._tree.topLevelItem(index))
 
     def _request_resume(self):
         run = self._current_run()
@@ -528,4 +819,14 @@ class AgentTimelineDialog(QDialog):
         ):
             return
         self.resume_requested.emit(str(getattr(run, "id", "")))
+        self.accept()
+
+    def _request_retry(self):
+        run = self._current_run()
+        if (
+            run is None
+            or not self._retry_button.isEnabled()
+        ):
+            return
+        self.retry_requested.emit(str(getattr(run, "id", "")))
         self.accept()

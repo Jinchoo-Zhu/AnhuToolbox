@@ -3196,17 +3196,19 @@ class ProtocolProjectTests(unittest.TestCase):
                 )
                 window.resize(1920, 1080)
                 APP.processEvents()
+                header = panel.table.horizontalHeader()
                 self.assertEqual(
                     panel.table.columnWidth(0), name_before_expand)
-                self.assertEqual(
+                self.assertGreater(
                     panel.table.columnWidth(1), data_before_expand)
+                self.assertEqual(
+                    header.length(), panel.table.viewport().width())
                 panel._fit_preset_table_width()
-                header = panel.table.horizontalHeader()
                 self.assertEqual(
                     header.sectionSize(0),
                     panel._preset_name_column_width(),
                 )
-                self.assertGreaterEqual(
+                self.assertEqual(
                     header.length(), panel.table.viewport().width())
                 name_before = header.sectionSize(0)
                 data_before = header.sectionSize(1)
@@ -3293,7 +3295,7 @@ class ProtocolProjectTests(unittest.TestCase):
                 window.deleteLater()
                 APP.processEvents()
 
-    def test_preset_columns_do_not_resize_with_splitter(self):
+    def test_preset_columns_adapt_to_panel_width(self):
         panel = PresetPanel()
         try:
             panel.resize(520, 500)
@@ -3306,30 +3308,48 @@ class ProtocolProjectTests(unittest.TestCase):
                 "interval": 1000,
             }])
             APP.processEvents()
+            header = panel.table.horizontalHeader()
             name_width = panel.table.columnWidth(0)
-            data_width = panel.table.columnWidth(1)
+            narrow_data_width = panel.table.columnWidth(1)
+            self.assertEqual(narrow_data_width, 60)
+            self.assertGreaterEqual(
+                header.length(), panel.table.viewport().width())
+            self.assertGreater(panel._preset_hscroll.maximum(), 0)
 
             panel.resize(1000, 500)
             APP.processEvents()
-
             self.assertEqual(panel.table.columnWidth(0), name_width)
+            self.assertGreater(
+                panel.table.columnWidth(1), narrow_data_width)
             self.assertEqual(
-                panel.table.columnWidth(1), data_width)
+                header.length(), panel.table.viewport().width())
+            self.assertEqual(panel._preset_hscroll.maximum(), 0)
+            wide_data_width = panel.table.columnWidth(1)
+
+            panel.resize(700, 500)
+            APP.processEvents()
+            self.assertEqual(panel.table.columnWidth(0), name_width)
             self.assertLess(
-                panel.table.horizontalHeader().length(),
-                panel.table.viewport().width(),
-            )
+                panel.table.columnWidth(1), wide_data_width)
+            self.assertEqual(
+                header.length(), panel.table.viewport().width())
             self.assertEqual(panel._preset_hscroll.maximum(), 0)
 
-            # 关闭后以新的分屏宽度重新展开时，数据列应重新补满表头。
+            panel.resize(520, 500)
+            APP.processEvents()
+            self.assertEqual(panel.table.columnWidth(0), name_width)
+            self.assertGreaterEqual(
+                header.length(), panel.table.viewport().width())
+            self.assertGreater(panel._preset_hscroll.maximum(), 0)
+
+            # 隐藏期间改变宽度，重新展开后也应立即补满表头。
             panel.hide()
+            panel.resize(1000, 500)
             APP.processEvents()
             panel.show()
             APP.processEvents()
             self.assertEqual(
-                panel.table.horizontalHeader().length(),
-                panel.table.viewport().width(),
-            )
+                header.length(), panel.table.viewport().width())
             self.assertEqual(panel._preset_hscroll.maximum(), 0)
         finally:
             panel.stop_timer()

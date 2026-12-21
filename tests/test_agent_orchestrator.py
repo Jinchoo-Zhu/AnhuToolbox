@@ -29,8 +29,8 @@ class ToolRegistryTests(unittest.TestCase):
             item["function"]["name"] for item in TOOL_DEFINITIONS}
 
         self.assertEqual(set(TOOL_REGISTRY.names()), schema_names)
-        self.assertEqual(len(schema_names), 28)
-        self.assertEqual(len(TOOL_REGISTRY.specs()), 28)
+        self.assertEqual(len(schema_names), 31)
+        self.assertEqual(len(TOOL_REGISTRY.specs()), 31)
 
     def test_registry_exposes_confirmation_and_routing_metadata(self):
         click = TOOL_REGISTRY.require("browser_click")
@@ -95,6 +95,31 @@ class AgentOrchestratorTests(unittest.TestCase):
             session_id,
             [{"role": "user", "content": "执行任务"}],
         )
+
+    def test_finish_action_exposes_step_id_for_completion_evidence(self):
+        self.start()
+        action = proposed("call-1", "workspace_write")
+        self.orchestrator.queue_actions([action])
+        self.orchestrator.next_action()
+
+        self.orchestrator.finish_action(
+            action,
+            AgentActionResult(True, "写入完成", {"path": "a.txt"}),
+            step_id="step-success-1",
+        )
+        content = self.orchestrator.history[-1]["content"]
+        payload = json.loads(content.split("\n", 1)[1])
+        self.assertEqual(payload["step_id"], "step-success-1")
+
+        failed = proposed("call-2", "workspace_check")
+        self.orchestrator.queue_actions([failed])
+        self.orchestrator.next_action()
+        self.orchestrator.finish_preflight_failure(
+            failed, "未授权执行", step_id="step-failed-2")
+        content = self.orchestrator.history[-1]["content"]
+        payload = json.loads(content.split("\n", 1)[1])
+        self.assertEqual(payload["step_id"], "step-failed-2")
+        self.assertFalse(payload["ok"])
 
     def test_tool_queue_is_fifo_and_each_result_is_recorded(self):
         self.start()

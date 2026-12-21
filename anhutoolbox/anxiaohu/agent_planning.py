@@ -126,6 +126,9 @@ def plan_tool_names():
     return frozenset(
         set(TOOL_REGISTRY.names()) - {
             "ask_user_question",
+            "forget_user_memory",
+            "propose_user_memory",
+            "remember_user_memory",
             "submit_completion_report",
             "update_task_plan",
         })
@@ -282,6 +285,8 @@ def completion_report_validation_error(plan, report, execution_steps):
                 return "验收证据引用的步骤尚未成功：{}。".format(step_id)
             if str(getattr(step, "name", "") or "") in {
                     "ask_user_question",
+                    "forget_user_memory",
+                    "remember_user_memory",
                     "submit_completion_report",
                     "update_task_plan",
             }:

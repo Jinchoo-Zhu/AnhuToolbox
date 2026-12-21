@@ -135,6 +135,18 @@ _INTERNAL_TOOLS = (
         "delegate_subagent", "调用分析子代理",
         ToolExecutor.INTERNAL,
         running_text="正在调用分析子代理"),
+    ToolSpec(
+        "remember_user_memory", "保存长期记忆",
+        ToolExecutor.INTERNAL,
+        running_text="正在保存长期记忆"),
+    ToolSpec(
+        "propose_user_memory", "提议长期记忆",
+        ToolExecutor.INTERNAL,
+        running_text="正在提交记忆建议"),
+    ToolSpec(
+        "forget_user_memory", "删除长期记忆",
+        ToolExecutor.INTERNAL,
+        running_text="正在删除长期记忆"),
 )
 
 
@@ -189,6 +201,12 @@ class ToolRegistry:
             and arguments.get("visible") is True
         ):
             return "正在打开浏览器窗口"
+        if (
+            spec is not None
+            and spec.name == "delegate_subagent"
+            and arguments.get("access") == "workspace_read"
+        ):
+            return "正在调用只读调查子代理"
         if spec is not None and spec.running_text:
             return spec.running_text
         return "正在执行：{}".format(

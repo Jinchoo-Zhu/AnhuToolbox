@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QMenu, QComboBox, QScrollArea, QScrollBar, QSizePolicy,
 )
-from PySide6.QtCore import QSize, Qt, Signal, Slot, QTimer
+from PySide6.QtCore import QEvent, QSize, Qt, Signal, Slot, QTimer
 from PySide6.QtGui import QFont, QFontMetrics, QIcon, QTextCursor
 
 from .styles import _find_assets_dir, prepare_menu
@@ -1259,6 +1259,7 @@ class PresetPanel(QWidget):
             "QTableWidget::item:focus{border:none;background-color:#FFFFFF;}"
         )
         self.table.horizontalHeader().setHighlightSections(False)
+        self.table.viewport().installEventFilter(self)
         self.table.setColumnWidth(0, self._preset_name_column_width())
         self.table.verticalHeader().setDefaultSectionSize(TABLE_ROW_HEIGHT)
         self.table.verticalHeader().setMinimumSectionSize(
@@ -1351,29 +1352,18 @@ class PresetPanel(QWidget):
         """预设面板展开后，按稳定后的表头宽度补满数据列。"""
         self._preset_min_width_timer.start(0)
 
+    def eventFilter(self, watched, event):
+        if (
+            getattr(self, "table", None) is not None
+            and watched is self.table.viewport()
+            and event.type() == QEvent.Type.Resize
+        ):
+            self._fit_preset_table_width()
+        return super().eventFilter(watched, event)
+
     def _capture_preset_data_minimum(self):
-        """记录预设面板展开时刚好不出现横向滚动的数据列宽度。"""
-        if not self.isVisible():
-            return
-        available = self.table.viewport().width()
-        if available <= 0:
-            return
-        header = self.table.horizontalHeader()
-        fixed_width = sum(
-            header.sectionSize(column) for column in range(2, 6))
-        capacity = available - fixed_width - header.sectionSize(0)
-        # 数据列最低宽度随可用空间缩放，最高 150px：
-        # 1920×1080 下为 150px，1500×900 下受 60px 下限约束。
-        reduced_capacity = max(
-            60, min(150, round(capacity * 0.5)))
-        self._preset_data_min_width = max(
-            self._preset_data_min_width, reduced_capacity)
-        self._resizing_preset_columns = True
-        try:
-            header.resizeSection(1, max(60, capacity))
-        finally:
-            self._resizing_preset_columns = False
-        self._restore_preset_data_minimum()
+        """预设面板展开或尺寸变化后，让数据列补满表头剩余宽度。"""
+        self._fit_preset_table_width()
 
     def _restore_preset_data_minimum(self):
         if self._resizing_preset_columns:
@@ -1392,32 +1382,32 @@ class PresetPanel(QWidget):
         self._sync_preset_horizontal_scroll()
 
     def _fit_preset_table_width(self):
-        if self._resizing_preset_columns:
+        if self._resizing_preset_columns or not self.isVisible():
             return
         available = self.table.viewport().width()
         if available <= 0:
             return
         header = self.table.horizontalHeader()
         fixed_width = sum(header.sectionSize(column) for column in range(2, 6))
-        capacity = available - fixed_width
         min_name = 40
         min_data = 60
+        name_width = max(min_name, header.sectionSize(0))
+        available_data = available - fixed_width - name_width
+        data_width = max(min_data, available_data)
+        # 数据列手动拖动下限随可用宽度自适应（60..150），
+        # 宽屏下保护数据列不被拖得太窄，窄屏下也不额外制造横向滚动。
+        self._preset_data_min_width = max(
+            min_data, min(150, round(max(0, available_data) * 0.5)))
 
         self._resizing_preset_columns = True
         try:
-            name_width = max(
-                min_name, header.sectionSize(0))
-            data_width = max(
-                min_data,
-                self._preset_data_min_width,
-                capacity - name_width,
-            )
             header.resizeSection(0, name_width)
             header.resizeSection(1, data_width)
         finally:
             self._resizing_preset_columns = False
         self.table.scheduleDelayedItemsLayout()
         self.table.viewport().update()
+        self._sync_preset_horizontal_scroll()
 
     def set_current_text(self, hm, txt):
         self._cur_hex = hm

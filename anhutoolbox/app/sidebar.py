@@ -1124,7 +1124,34 @@ class Sidebar(QWidget):
         self.set_stream_workspace_controls(mode, "single", 1)
         return 2
 
-    def set_stream_workspace_controls(self, mode, layout, active_window):
+    _WINDOW_LAYOUT_ITEMS = (
+        ("单窗口", "single"),
+        ("双窗口", "dual"),
+        ("四窗口", "quad"),
+    )
+    _WAVEFORM_LAYOUT_ITEMS = (
+        ("单图", "single"),
+        ("双图", "dual"),
+        ("四图", "quad"),
+    )
+
+    @staticmethod
+    def _populate_layout_combo(combo, items, layout):
+        labels = [text for text, _data in items]
+        current_labels = [
+            combo.itemText(index) for index in range(combo.count())]
+        if current_labels != labels:
+            combo.blockSignals(True)
+            combo.clear()
+            for text, data in items:
+                combo.addItem(text, data)
+            combo.blockSignals(False)
+        combo.blockSignals(True)
+        combo.setCurrentIndex(max(0, combo.findData(layout)))
+        combo.blockSignals(False)
+
+    def set_stream_workspace_controls(
+            self, mode, layout, active_window, *, waveform=False):
         layout = str(layout or "single").lower()
         if layout not in ("single", "dual", "quad"):
             layout = "single"
@@ -1134,17 +1161,32 @@ class Sidebar(QWidget):
         window_combo = self._stream_window_combos.get(mode)
         if layout_combo is None or window_combo is None:
             return
-        layout_combo.blockSignals(True)
-        layout_combo.setCurrentIndex(
-            max(0, layout_combo.findData(layout)))
-        layout_combo.blockSignals(False)
+        waveform = bool(waveform)
+        self._populate_layout_combo(
+            layout_combo,
+            self._WAVEFORM_LAYOUT_ITEMS if waveform
+            else self._WINDOW_LAYOUT_ITEMS,
+            layout,
+        )
+        layout_combo.setEnabled(True)
+        layout_combo.setToolTip(
+            "波形区可同时显示 1 / 2 / 4 个独立波形图"
+            if waveform else "")
+        window_label, _ = self._stream_window_labels[mode]
+        if waveform:
+            window_combo.blockSignals(True)
+            window_combo.clear()
+            window_combo.addItem("窗口1", 0)
+            window_combo.blockSignals(False)
+            window_label.setVisible(False)
+            window_combo.setVisible(False)
+            return
         window_combo.blockSignals(True)
         window_combo.clear()
         for index in range(count):
             window_combo.addItem("窗口{}".format(index + 1), index)
         window_combo.setCurrentIndex(active_window - 1)
         window_combo.blockSignals(False)
-        window_label, _ = self._stream_window_labels[mode]
         visible = layout != "single"
         window_label.setVisible(visible)
         window_combo.setVisible(visible)

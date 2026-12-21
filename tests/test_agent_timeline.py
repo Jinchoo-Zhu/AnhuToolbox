@@ -211,6 +211,62 @@ class AgentTimelineDialogTests(unittest.TestCase):
             dialog.deleteLater()
             APP.processEvents()
 
+    def test_filter_summary_active_marker_and_retry_signal(self):
+        paused = make_run(
+            AgentRunStatus.PAUSED.value, run_id="paused-run")
+        completed = make_run(
+            AgentRunStatus.COMPLETED.value,
+            checkpoint=False, run_id="completed-run")
+        failed = make_run(
+            AgentRunStatus.FAILED.value,
+            checkpoint=False, run_id="failed-run")
+        cancelled = make_run(
+            AgentRunStatus.CANCELLED.value,
+            checkpoint=False, run_id="cancelled-run")
+        dialog = AgentTimelineDialog(
+            FakeAgentStore([paused, completed, failed, cancelled]),
+            "session-1",
+            active_run_id=failed.id,
+        )
+        retried = []
+        dialog.retry_requested.connect(retried.append)
+        try:
+            self.assertEqual(dialog._run_combo.count(), 4)
+            self.assertIn("共 4 条", dialog._hint_label.text())
+            self.assertIn("可恢复 1", dialog._hint_label.text())
+            self.assertIn("已完成 1", dialog._hint_label.text())
+            self.assertIn("失败/取消 2", dialog._hint_label.text())
+
+            dialog._filter_combo.setCurrentIndex(
+                dialog._filter_combo.findData("resumable"))
+            self.assertEqual(dialog._run_combo.count(), 1)
+            self.assertEqual(dialog._current_run().id, paused.id)
+            self.assertTrue(dialog._resume_button.isEnabled())
+            self.assertFalse(dialog._retry_button.isEnabled())
+
+            dialog._filter_combo.setCurrentIndex(
+                dialog._filter_combo.findData("failed"))
+            self.assertEqual(dialog._run_combo.count(), 2)
+            self.assertIn("当前运行中", dialog._run_combo.currentText())
+            self.assertTrue(dialog._retry_button.isEnabled())
+            self.assertFalse(dialog._resume_button.isEnabled())
+            dialog._request_retry()
+            self.assertEqual(retried, [failed.id])
+            self.assertEqual(dialog.result(), 1)
+
+            dialog2 = AgentTimelineDialog(
+                FakeAgentStore([completed]), "session-1")
+            try:
+                self.assertFalse(dialog2._retry_button.isEnabled())
+                dialog2._request_retry()
+                self.assertEqual(dialog2.result(), 0)
+            finally:
+                dialog2.deleteLater()
+                APP.processEvents()
+        finally:
+            dialog.deleteLater()
+            APP.processEvents()
+
     def test_no_runs_shows_empty_state(self):
         dialog = AgentTimelineDialog(
             FakeAgentStore([]), "session-1")
@@ -221,6 +277,26 @@ class AgentTimelineDialogTests(unittest.TestCase):
                 "暂无任务记录",
             )
             self.assertIn("没有", dialog._summary.text())
+        finally:
+            dialog.deleteLater()
+            APP.processEvents()
+
+    def test_dialog_uses_warm_card_palette(self):
+        dialog = AgentTimelineDialog(
+            FakeAgentStore([make_run(
+                AgentRunStatus.PAUSED.value)]), "session-1")
+        try:
+            self.assertEqual(
+                dialog.objectName(), "agentTimelineDialog")
+            self.assertIn("#FAF9F6", dialog.styleSheet())
+            self.assertIn(
+                "agentTimelineToolbar", dialog.styleSheet())
+            self.assertEqual(
+                dialog._tree.objectName(), "agentTimelineTree")
+            self.assertGreaterEqual(
+                dialog._tree.columnWidth(0), 176)
+            self.assertTrue(
+                dialog._tree.topLevelItem(0).isExpanded())
         finally:
             dialog.deleteLater()
             APP.processEvents()

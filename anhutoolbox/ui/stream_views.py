@@ -79,6 +79,21 @@ class StreamPage(QWidget):
         self._view_buttons[VIEW_MODE_LOG].setChecked(True)
         self._view_group.idClicked.connect(self._on_view_button_clicked)
         view_bar_layout.addStretch(1)
+        self.btn_toggle_preset = QPushButton("≡ 预设")
+        self.btn_toggle_preset.setCheckable(True)
+        self.btn_toggle_preset.setFixedHeight(22)
+        self.btn_toggle_preset.setToolTip("显示或隐藏命令预设面板")
+        self.btn_toggle_preset.setStyleSheet(
+            "QPushButton{padding:1px 10px;border-radius:4px;"
+            "min-height:18px;max-height:22px;"
+            "background:#FFFFFF;color:#5F6B7A;"
+            "border:1px solid #D8E0E8;}"
+            "QPushButton:hover{background:#F1F6FB;color:#0078D4;}"
+            "QPushButton:checked{background:#EAF4FF;color:#0078D4;"
+            "border-color:#B8D9F5;font-weight:600;}"
+        )
+        self.btn_toggle_preset.toggled.connect(self.preset_toggled.emit)
+        view_bar_layout.addWidget(self.btn_toggle_preset)
         self._view_bar.setStyleSheet(
             "QWidget#streamViewBar{background:#FFFFFF;"
             "border-bottom:1px solid #E9EEF3;}")
@@ -86,17 +101,6 @@ class StreamPage(QWidget):
         # (which hides the log toolbar) never shifts these buttons.
 
         self.log_panel = LogPanel()
-        self.btn_toggle_preset = QPushButton("≡ 预设")
-        self.btn_toggle_preset.setCheckable(True)
-        self.btn_toggle_preset.setFixedHeight(24)
-        self.btn_toggle_preset.setStyleSheet(
-            "QPushButton{padding:2px 10px;font-size:12px;border-radius:4px;"
-            "min-height:20px;max-height:24px}"
-            "QPushButton:checked{background:#E8F0FE;color:#0078D4;"
-            "border-color:#0078D4;font-weight:600}"
-        )
-        self.btn_toggle_preset.toggled.connect(self.preset_toggled.emit)
-        self.log_panel._add_widget(self.btn_toggle_preset)
 
         self.body_splitter = QSplitter(Qt.Orientation.Vertical)
         self.body_splitter.setObjectName("streamBodySplitter")

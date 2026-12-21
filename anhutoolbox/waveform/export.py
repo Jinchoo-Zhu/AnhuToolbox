@@ -60,7 +60,7 @@ def export_snapshot_csv(
         writer.writerow(["index", "time_s", *names])
         for row in range(row_count):
             index_value = int(indices[row]) if row < len(indices) else row
-            if x_axis == "time":
+            if x_axis in ("time", "time_ms"):
                 time_value = (row * dt) if dt else 0.0
             else:
                 time_value = (index_value - base_index) * dt

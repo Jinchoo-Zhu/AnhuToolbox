@@ -25,6 +25,17 @@ VIEW_MODES = (VIEW_MODE_LOG, VIEW_MODE_WAVEFORM)
 
 X_AXIS_INDEX = "index"
 X_AXIS_TIME = "time"
+X_AXIS_TIME_MS = "time_ms"
+X_AXIS_MODES = (X_AXIS_INDEX, X_AXIS_TIME, X_AXIS_TIME_MS)
+
+PLOT_LAYOUT_SINGLE = "single"
+PLOT_LAYOUT_DUAL = "dual"
+PLOT_LAYOUT_QUAD = "quad"
+PLOT_LAYOUTS = {
+    PLOT_LAYOUT_SINGLE: 1,
+    PLOT_LAYOUT_DUAL: 2,
+    PLOT_LAYOUT_QUAD: 4,
+}
 
 CHANNEL_COLORS = (
     "#0078D4",
@@ -52,6 +63,15 @@ DEFAULT_WAVEFORM_CONFIG: dict[str, Any] = {
     "visible_points": 2000,
     "auto_y": True,
     "follow_latest": True,
+    "y_decimals": 3,
+    "y_axis_visible": True,
+    "plot_layout": PLOT_LAYOUT_SINGLE,
+    "plots": [{
+        "channels": None,
+        "auto_y": True,
+        "y_decimals": 3,
+        "y_axis_visible": True,
+    }],
     "firewater": {
         "delimiter": ",",
         "max_line_bytes": 4096,
@@ -142,6 +162,38 @@ def _valid_color(text: str) -> bool:
     return True
 
 
+def _normalize_plot_channels(value: Any):
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple, set)):
+        return None
+    result: list[int] = []
+    for item in value:
+        try:
+            index = int(item)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if 0 <= index < 256 and index not in result:
+            result.append(index)
+    return sorted(result)
+
+
+def _normalize_plot_config(raw: Any, fallback: dict[str, Any]) -> dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    return {
+        "channels": _normalize_plot_channels(
+            data.get("channels", fallback.get("channels"))),
+        "auto_y": _normalize_bool(
+            data.get("auto_y", fallback.get("auto_y", True)), True),
+        "y_decimals": clamp_int(
+            data.get("y_decimals", fallback.get("y_decimals", 3)),
+            3, 0, 8),
+        "y_axis_visible": _normalize_bool(
+            data.get("y_axis_visible", fallback.get("y_axis_visible", True)),
+            True),
+    }
+
+
 def default_channel_meta(index: int) -> dict[str, Any]:
     return _normalize_channel({}, index)
 
@@ -191,7 +243,7 @@ def normalize_waveform_config(raw: Any = None) -> dict[str, Any]:
     cfg["source"] = str(source.get("source") or "").strip()[:128]
 
     x_axis = str(source.get("x_axis") or default["x_axis"]).strip().lower()
-    cfg["x_axis"] = x_axis if x_axis in (X_AXIS_INDEX, X_AXIS_TIME) else X_AXIS_INDEX
+    cfg["x_axis"] = x_axis if x_axis in X_AXIS_MODES else X_AXIS_INDEX
 
     cfg["dt_ms"] = clamp_float(source.get("dt_ms", 10.0), 10.0, 0.001, 1e7)
     cfg["max_points"] = clamp_int(
@@ -201,6 +253,43 @@ def normalize_waveform_config(raw: Any = None) -> dict[str, Any]:
     cfg["auto_y"] = _normalize_bool(source.get("auto_y", True), True)
     cfg["follow_latest"] = _normalize_bool(
         source.get("follow_latest", True), True)
+    cfg["y_decimals"] = clamp_int(
+        source.get("y_decimals", 3), 3, 0, 8)
+    cfg["y_axis_visible"] = _normalize_bool(
+        source.get("y_axis_visible", True), True)
+
+    layout = str(
+        source.get("plot_layout") or PLOT_LAYOUT_SINGLE).strip().lower()
+    if layout not in PLOT_LAYOUTS:
+        layout = PLOT_LAYOUT_SINGLE
+    cfg["plot_layout"] = layout
+    raw_plots = source.get("plots")
+    raw_plots = raw_plots if isinstance(raw_plots, list) else []
+    legacy_plot = {
+        "channels": None,
+        "auto_y": cfg["auto_y"],
+        "y_decimals": cfg["y_decimals"],
+        "y_axis_visible": cfg["y_axis_visible"],
+    }
+    default_plot = {
+        "channels": None,
+        "auto_y": True,
+        "y_decimals": 3,
+        "y_axis_visible": True,
+    }
+    plots = []
+    for index in range(4):
+        if index < len(raw_plots):
+            fallback = legacy_plot if index == 0 else default_plot
+            plots.append(_normalize_plot_config(raw_plots[index], fallback))
+        elif index == 0:
+            plots.append(dict(legacy_plot))
+        else:
+            plots.append(dict(default_plot))
+    cfg["plots"] = plots
+    cfg["auto_y"] = plots[0]["auto_y"]
+    cfg["y_decimals"] = plots[0]["y_decimals"]
+    cfg["y_axis_visible"] = plots[0]["y_axis_visible"]
 
     firewater = source.get("firewater")
     firewater = firewater if isinstance(firewater, dict) else {}

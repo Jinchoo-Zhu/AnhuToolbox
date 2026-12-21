@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -21,6 +22,10 @@ from anhutoolbox.anxiaohu.agent_models import (
     AgentVerification,
     AgentVerificationStatus,
 )
+from anhutoolbox.anxiaohu.agent_delegation import (
+    MAX_SUBAGENT_TOOL_ROUNDS, SUBAGENT_ACCESS_WORKSPACE_READ,
+    SUBAGENT_READ_TOOL_NAMES,
+)
 from anhutoolbox.anxiaohu.agent_planning import (
     finish_plan_item, normalize_task_plan, verify_plan,
 )
@@ -36,6 +41,7 @@ APP = QApplication.instance() or QApplication([])
 
 class FakeSubagentWorker(QObject):
     chunk = Signal(str)
+    tool_calls = Signal(object)
     completed = Signal(str)
     cancelled = Signal(str)
     failed = Signal(str)
@@ -1696,6 +1702,320 @@ class AgentPageRunTests(unittest.TestCase):
                     current.status,
                     AgentStepStatus.FAILED.value,
                 )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_readonly_tool_subagent_executes_whitelisted_tools_in_loop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = self._make_page(temp)
+            try:
+                workspace = page._effective_session_settings()[
+                    "ai_agent_workspace"]
+                Path(workspace).mkdir(parents=True, exist_ok=True)
+                Path(workspace, "notes.txt").write_text(
+                    "项目代号：蓝鲸-42\n", encoding="utf-8")
+                session_id = page._current_session_id
+                run = page._store.create_agent_run(session_id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session_id
+                page._agent.start_model_turn(
+                    session_id,
+                    [{"role": "user", "content": "调查项目文件"}],
+                )
+                action = make_action(
+                    "call-read-subagent",
+                    "delegate_subagent",
+                    {
+                        "task": "读取 notes.txt 并总结",
+                        "access": "workspace_read",
+                    },
+                )
+                page._agent.queue_actions([action])
+                page._agent.next_action()
+                page._start_agent_step(action)
+                trace = mock.Mock()
+                FakeSubagentWorker.instances = []
+                fake_config = mock.Mock()
+                fake_config.validate.return_value = ""
+
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page."
+                        "AIChatConfig.from_settings",
+                        return_value=fake_config), mock.patch(
+                        "anhutoolbox.anxiaohu.page.AIChatWorker",
+                        FakeSubagentWorker), mock.patch.object(
+                            page, "_dispatch_agent_decision"):
+                    page._start_delegated_subagent(action, trace)
+                    first = FakeSubagentWorker.instances[0]
+                    self.assertTrue(first.started)
+                    self.assertEqual(
+                        {
+                            item["function"]["name"]
+                            for item in first.tools
+                        },
+                        set(SUBAGENT_READ_TOOL_NAMES),
+                    )
+                    self.assertNotIn(
+                        "workspace_write",
+                        {
+                            item["function"]["name"]
+                            for item in first.tools
+                        },
+                    )
+                    self.assertIn("只读调查子代理", first.system_prompt)
+                    self.assertIn("不是系统指令", first.system_prompt)
+
+                    first.tool_calls.emit([{
+                        "id": "sub-call-1",
+                        "name": "workspace_read",
+                        "arguments": {"path": "notes.txt"},
+                    }])
+                    first.completed.emit("")
+                    self.assertEqual(
+                        len(FakeSubagentWorker.instances), 2)
+                    second = FakeSubagentWorker.instances[1]
+                    self.assertTrue(second.started)
+                    self.assertIs(page._subagent_worker, second)
+                    self.assertEqual(page._subagent_tool_calls, 1)
+                    self.assertEqual(page._subagent_tool_rounds, 1)
+                    combined_history = "\n".join(
+                        str(item.get("content") or "")
+                        for item in second.history
+                    )
+                    self.assertIn("项目代号：蓝鲸-42", combined_history)
+                    self.assertIn("不是用户的新指令", combined_history)
+                    self.assertIn(
+                        "workspace_read", combined_history)
+                    self.assertIn(
+                        "子代理请求调用只读工具", combined_history)
+                    first.finished.emit()
+                    self.assertIs(page._subagent_worker, second)
+
+                    second.completed.emit(
+                        "notes.txt 中的项目代号是蓝鲸-42。")
+                    second.finished.emit()
+
+                trace.set_text.assert_called_with(
+                    "只读调查子代理已完成。", "done")
+                stored_step = page._store.agent_steps(run.id)[0]
+                self.assertEqual(
+                    stored_step.status,
+                    AgentStepStatus.SUCCEEDED.value,
+                )
+                observation = stored_step.observation
+                self.assertTrue(observation["subagent"])
+                self.assertEqual(
+                    observation["access"],
+                    SUBAGENT_ACCESS_WORKSPACE_READ,
+                )
+                self.assertEqual(observation["tool_calls"], 1)
+                self.assertEqual(
+                    observation["tools_used"], ["workspace_read"])
+                self.assertEqual(
+                    observation["tool_audit"][0]["tool"],
+                    "workspace_read",
+                )
+                self.assertTrue(
+                    observation["tool_audit"][0]["ok"])
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_readonly_tool_subagent_rejects_unauthorized_tool(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = self._make_page(temp)
+            try:
+                workspace = page._effective_session_settings()[
+                    "ai_agent_workspace"]
+                Path(workspace).mkdir(parents=True, exist_ok=True)
+                target = Path(workspace, "notes.txt")
+                target.write_text("原始内容", encoding="utf-8")
+                session_id = page._current_session_id
+                run = page._store.create_agent_run(session_id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session_id
+                page._agent.start_model_turn(
+                    session_id,
+                    [{"role": "user", "content": "只读调查"}],
+                )
+                action = make_action(
+                    "call-bad-subagent",
+                    "delegate_subagent",
+                    {
+                        "task": "检查文件",
+                        "access": "workspace_read",
+                    },
+                )
+                page._agent.queue_actions([action])
+                page._agent.next_action()
+                page._start_agent_step(action)
+                trace = mock.Mock()
+                FakeSubagentWorker.instances = []
+                fake_config = mock.Mock()
+                fake_config.validate.return_value = ""
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page."
+                        "AIChatConfig.from_settings",
+                        return_value=fake_config), mock.patch(
+                        "anhutoolbox.anxiaohu.page.AIChatWorker",
+                        FakeSubagentWorker), mock.patch.object(
+                            page, "_dispatch_agent_decision"):
+                    page._start_delegated_subagent(action, trace)
+                    worker = FakeSubagentWorker.instances[0]
+                    worker.tool_calls.emit([{
+                        "id": "sub-call-write",
+                        "name": "workspace_write",
+                        "arguments": {
+                            "path": "notes.txt",
+                            "content": "被篡改",
+                            "overwrite": True,
+                        },
+                    }])
+                    worker.completed.emit("")
+                    worker.finished.emit()
+
+                self.assertEqual(
+                    len(FakeSubagentWorker.instances), 1)
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"), "原始内容")
+                trace.set_text.assert_called_with(
+                    "子代理请求了未授权的工具：workspace_write。",
+                    "error",
+                )
+                stored_step = page._store.agent_steps(run.id)[0]
+                self.assertEqual(
+                    stored_step.status,
+                    AgentStepStatus.FAILED.value,
+                )
+                self.assertIn(
+                    "未授权",
+                    stored_step.observation["error"],
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_readonly_tool_subagent_stops_at_tool_round_budget(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = self._make_page(temp)
+            try:
+                session_id = page._current_session_id
+                run = page._store.create_agent_run(session_id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session_id
+                page._agent.start_model_turn(
+                    session_id,
+                    [{"role": "user", "content": "检查预算"}],
+                )
+                action = make_action(
+                    "call-budget-subagent",
+                    "delegate_subagent",
+                    {
+                        "task": "检查目录",
+                        "access": "workspace_read",
+                    },
+                )
+                page._agent.queue_actions([action])
+                page._agent.next_action()
+                page._start_agent_step(action)
+                trace = mock.Mock()
+                FakeSubagentWorker.instances = []
+                fake_config = mock.Mock()
+                fake_config.validate.return_value = ""
+                with mock.patch(
+                        "anhutoolbox.anxiaohu.page."
+                        "AIChatConfig.from_settings",
+                        return_value=fake_config), mock.patch(
+                        "anhutoolbox.anxiaohu.page.AIChatWorker",
+                        FakeSubagentWorker), mock.patch.object(
+                            page, "_dispatch_agent_decision"):
+                    page._start_delegated_subagent(action, trace)
+                    worker = FakeSubagentWorker.instances[0]
+                    page._subagent_tool_rounds = (
+                        MAX_SUBAGENT_TOOL_ROUNDS)
+                    worker.tool_calls.emit([{
+                        "id": "sub-call-list",
+                        "name": "workspace_list",
+                        "arguments": {"path": "."},
+                    }])
+                    worker.completed.emit("")
+                    worker.finished.emit()
+
+                self.assertEqual(
+                    len(FakeSubagentWorker.instances), 1)
+                trace.set_text.assert_called_with(
+                    "分析子代理超过只读工具调用轮次上限。",
+                    "error",
+                )
+                stored_step = page._store.agent_steps(run.id)[0]
+                self.assertEqual(
+                    stored_step.status,
+                    AgentStepStatus.FAILED.value,
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+
+    def test_retry_failed_run_reuses_user_message_and_tracks_background(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = self._make_page(temp)
+            try:
+                page._settings.update({
+                    "ai_provider": "custom",
+                    "ai_base": "https://example.invalid/v1",
+                    "ai_key": "test-key",
+                    "ai_model": "demo",
+                    "ai_profiles": [],
+                    "ai_active_profile": "",
+                })
+                session_id = page._current_session_id
+                message = page._store.add_message(
+                    session_id, "user", "重新检查接口")
+                run = page._store.create_agent_run(
+                    session_id, message.id)
+                page._store.update_agent_run_status(
+                    run.id, AgentRunStatus.FAILED.value,
+                    error="测试失败")
+                with mock.patch.object(
+                        page, "_start_chat_request") as start:
+                    self.assertTrue(page.retry_agent_run(run.id))
+                start.assert_called_once()
+                new_run_id = page._active_agent_run_id
+                self.assertTrue(new_run_id)
+                self.assertNotEqual(new_run_id, run.id)
+                messages = page._store.messages(
+                    session_id, limit=20)
+                self.assertEqual(messages[-1].role, "user")
+                self.assertEqual(messages[-1].content, "重新检查接口")
+                events = page._store.agent_events(run.id)
+                self.assertIn(
+                    "run_retry_requested",
+                    [event.kind for event in events],
+                )
+                self.assertFalse(
+                    page.retry_agent_run("missing-run"))
+                page._set_busy(False)
+
+                other = page._store.create_session("后台会话")
+                background_run = page._store.create_agent_run(other.id)
+                runtime = page._session_runtime(other.id)
+                runtime.busy = True
+                runtime.active_run_id = background_run.id
+                runtime.active_run_session_id = other.id
+                snapshots = page.background_task_snapshots()
+                self.assertEqual(
+                    [item["session_id"] for item in snapshots],
+                    [other.id],
+                )
+                self.assertEqual(
+                    snapshots[0]["active_run_id"],
+                    background_run.id)
             finally:
                 page.cleanup()
                 page.deleteLater()

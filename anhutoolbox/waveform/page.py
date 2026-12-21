@@ -18,11 +18,14 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -47,6 +50,10 @@ from ..ui.ui_tokens import (
 from .export import export_snapshot_csv
 from .plot_view import WaveformPlot
 from .presets import (
+    PLOT_LAYOUT_DUAL,
+    PLOT_LAYOUT_QUAD,
+    PLOT_LAYOUT_SINGLE,
+    PLOT_LAYOUTS,
     PROTOCOLS,
     PROTOCOL_FIREWATER,
     PROTOCOL_FIXED,
@@ -56,6 +63,7 @@ from .presets import (
     VIEW_MODES,
     X_AXIS_INDEX,
     X_AXIS_TIME,
+    X_AXIS_TIME_MS,
     normalize_waveform_config,
 )
 from .session import WaveformSession
@@ -218,6 +226,10 @@ class WaveformPage(QWidget):
         self._visible_points = 2000
         self._auto_y = True
         self._follow_latest = True
+        self._y_decimals = 3
+        self._y_axis_visible = True
+        self._plot_layout = PLOT_LAYOUT_SINGLE
+        self._active_plot_index = 0
         self._protocol_options = {}
         self._synced_group = None
         self._synced_count = -1
@@ -230,8 +242,9 @@ class WaveformPage(QWidget):
 
         self.session = (
             session if session is not None else WaveformSession(config))
-        self.plot = WaveformPlot()
-        self.plot.set_session(self.session)
+        self._plots = [WaveformPlot() for _ in range(4)]
+        for plot in self._plots:
+            plot.set_session(self.session)
 
         self._build_ui()
         self._populate_protocol_combo()
@@ -243,8 +256,92 @@ class WaveformPage(QWidget):
             reset_session=session is None,
         )
         self._loading = False
-        self.plot.follow_changed.connect(self._on_plot_follow_changed)
+        for index, plot in enumerate(self._plots):
+            plot.follow_changed.connect(self._on_plot_follow_changed)
+            plot.auto_y_changed.connect(
+                lambda enabled, idx=index:
+                self._on_plot_auto_y_changed(idx, enabled))
+            plot.channels_changed.connect(
+                lambda idx=index:
+                self._on_plot_channels_changed(idx))
+            plot.y_axis_prefs_changed.connect(
+                lambda idx=index:
+                self._on_plot_y_axis_prefs_changed(idx))
+            plot.activated.connect(
+                lambda idx=index: self._set_active_plot(idx))
         self.refresh()
+
+    @property
+    def plot(self):
+        return self._plots[self._active_plot_index]
+
+    def _visible_plot_count(self) -> int:
+        return PLOT_LAYOUTS.get(self._plot_layout, 1)
+
+    def _visible_plots(self) -> list[WaveformPlot]:
+        return self._plots[:self._visible_plot_count()]
+
+    def _update_plots(self) -> None:
+        for plot in self._plots:
+            plot.update()
+
+    @staticmethod
+    def _plot_snapshot(plot: WaveformPlot) -> dict:
+        return {
+            "channels": plot.channel_indices(),
+            "auto_y": plot.auto_y_enabled(),
+            "y_decimals": plot.y_decimals(),
+            "y_axis_visible": plot.y_axis_visible(),
+        }
+
+    def _set_active_plot(
+            self, index: int, *, sync_controls: bool = True) -> None:
+        count = self._visible_plot_count()
+        index = max(0, min(count - 1, int(index)))
+        self._active_plot_index = index
+        multi_plot = count > 1
+        for plot_index, plot in enumerate(self._plots):
+            plot.set_multi_plot(multi_plot)
+            plot.set_active(plot_index == index)
+        active = self._plots[index]
+        self._auto_y = active.auto_y_enabled()
+        self._y_decimals = active.y_decimals()
+        self._y_axis_visible = active.y_axis_visible()
+        if sync_controls:
+            if self.chk_auto_y.isChecked() != self._auto_y:
+                self._updating_controls = True
+                try:
+                    self.chk_auto_y.setChecked(self._auto_y)
+                finally:
+                    self._updating_controls = False
+
+    def _apply_plot_layout(self, layout: str) -> None:
+        layout = str(layout or PLOT_LAYOUT_SINGLE).lower()
+        if layout not in PLOT_LAYOUTS:
+            layout = PLOT_LAYOUT_SINGLE
+        count = PLOT_LAYOUTS[layout]
+        positions = {
+            PLOT_LAYOUT_SINGLE: ((0, 0),),
+            PLOT_LAYOUT_DUAL: ((0, 0), (0, 1)),
+            PLOT_LAYOUT_QUAD: ((0, 0), (0, 1), (1, 0), (1, 1)),
+        }[layout]
+        for plot in self._plots:
+            self._plot_grid.removeWidget(plot)
+            plot.hide()
+        for index in range(count):
+            row, column = positions[index]
+            plot = self._plots[index]
+            self._plot_grid.addWidget(plot, row, column)
+            plot.show()
+        for row in range(2):
+            self._plot_grid.setRowStretch(
+                row, 1 if row < (2 if layout == PLOT_LAYOUT_QUAD else 1) else 0)
+        for column in range(2):
+            self._plot_grid.setColumnStretch(
+                column,
+                1 if column < (2 if layout != PLOT_LAYOUT_SINGLE else 1) else 0)
+        self._plot_layout = layout
+        self._set_active_plot(min(self._active_plot_index, count - 1))
 
     # ---------------- UI construction ----------------
     def _build_ui(self) -> None:
@@ -252,7 +349,13 @@ class WaveformPage(QWidget):
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(4)
 
-        row_one = QHBoxLayout()
+        self._toolbar_content = QWidget()
+        self._toolbar_layout = QVBoxLayout(self._toolbar_content)
+        self._toolbar_layout.setContentsMargins(0, 0, 0, 0)
+        self._toolbar_layout.setSpacing(4)
+
+        self._row_one_layout = QHBoxLayout()
+        row_one = self._row_one_layout
         row_one.setContentsMargins(0, 0, 0, 0)
         row_one.setSpacing(6)
         row_one.addWidget(QLabel("协议"))
@@ -293,9 +396,10 @@ class WaveformPage(QWidget):
         self.sp_visible.valueChanged.connect(self._on_visible_changed)
         row_one.addWidget(self.sp_visible)
         row_one.addStretch(1)
-        root.addLayout(row_one)
+        self._toolbar_layout.addLayout(row_one)
 
-        row_two = QHBoxLayout()
+        self._row_two_layout = QHBoxLayout()
+        row_two = self._row_two_layout
         row_two.setContentsMargins(0, 0, 0, 0)
         row_two.setSpacing(6)
         self.btn_freeze = QPushButton("冻结显示")
@@ -311,11 +415,13 @@ class WaveformPage(QWidget):
         self.chk_follow.toggled.connect(self._on_follow_toggled)
         row_two.addWidget(self.chk_follow)
         self.chk_auto_y = QCheckBox("自动 Y")
+        self.chk_auto_y.setToolTip("当前活动波形图自动计算 Y 轴范围")
         self.chk_auto_y.toggled.connect(self._on_auto_y_toggled)
         row_two.addWidget(self.chk_auto_y)
         self.cb_x_axis = QComboBox()
         self.cb_x_axis.addItem("X: 帧索引", X_AXIS_INDEX)
         self.cb_x_axis.addItem("X: 时间(s)", X_AXIS_TIME)
+        self.cb_x_axis.addItem("X: 时间(ms)", X_AXIS_TIME_MS)
         self.cb_x_axis.currentIndexChanged.connect(self._on_x_axis_changed)
         row_two.addWidget(self.cb_x_axis)
         self.sp_dt = QDoubleSpinBox()
@@ -344,17 +450,39 @@ class WaveformPage(QWidget):
         self.btn_open_record.clicked.connect(self._on_open_recording)
         row_two.addWidget(self.btn_open_record)
         row_two.addStretch(1)
-        root.addLayout(row_two)
+        self._toolbar_layout.addLayout(row_two)
+
+        self._toolbar_scroll = QScrollArea()
+        self._toolbar_scroll.setObjectName("waveformToolbarScroll")
+        self._toolbar_scroll.setWidgetResizable(True)
+        self._toolbar_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._toolbar_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._toolbar_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._toolbar_scroll.setAlignment(
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self._toolbar_scroll.horizontalScrollBar().setFixedHeight(8)
+        self._toolbar_scroll.setStyleSheet(
+            "QScrollArea#waveformToolbarScroll{background:transparent;"
+            "border:none;}"
+            "QScrollArea#waveformToolbarScroll>QWidget>QWidget"
+            "{background:transparent;}"
+        )
+        self._toolbar_scroll.setWidget(self._toolbar_content)
+        self._fit_toolbar_width()
+        root.addWidget(self._toolbar_scroll)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setObjectName("waveformSplit")
         self.splitter.setChildrenCollapsible(True)
         plot_host = QWidget()
-        plot_layout = QVBoxLayout(plot_host)
-        plot_layout.setContentsMargins(0, 0, 0, 0)
-        plot_layout.setSpacing(2)
-        self.plot.set_empty_text(_PROTOCOL_HINTS[PROTOCOL_FIREWATER])
-        plot_layout.addWidget(self.plot, 1)
+        self._plot_grid = QGridLayout(plot_host)
+        self._plot_grid.setContentsMargins(0, 0, 0, 0)
+        self._plot_grid.setHorizontalSpacing(4)
+        self._plot_grid.setVerticalSpacing(4)
+        for plot in self._plots:
+            plot.set_empty_text(_PROTOCOL_HINTS[PROTOCOL_FIREWATER])
         self.lbl_stats = QLabel("")
         self.lbl_stats.setStyleSheet(
             f"color:{COLOR_TEXT_MUTED}; padding:0 2px;")
@@ -369,7 +497,7 @@ class WaveformPage(QWidget):
         channel_layout.setContentsMargins(0, 0, 0, 0)
         channel_layout.setSpacing(2)
         header_row = QHBoxLayout()
-        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setContentsMargins(6, 0, 0, 0)
         header_row.setSpacing(4)
         lbl_channels = QLabel("通道")
         lbl_channels.setStyleSheet(
@@ -418,6 +546,7 @@ class WaveformPage(QWidget):
         root.addWidget(self.splitter, 1)
         self.setStyleSheet(_PAGE_STYLE)
         self._color_buttons: list[QPushButton] = []
+        self._apply_plot_layout(PLOT_LAYOUT_SINGLE)
 
     def _populate_protocol_combo(self) -> None:
         self._updating_controls = True
@@ -428,6 +557,7 @@ class WaveformPage(QWidget):
 
     # ---------------- config / lifecycle ----------------
     def _build_config(self) -> dict:
+        first_plot = self._plots[0]
         return normalize_waveform_config({
             "protocol": self._protocol,
             "view_mode": self._view_mode,
@@ -436,8 +566,14 @@ class WaveformPage(QWidget):
             "dt_ms": self._dt_ms,
             "max_points": self._max_points,
             "visible_points": self._visible_points,
-            "auto_y": self._auto_y,
+            "auto_y": first_plot.auto_y_enabled(),
             "follow_latest": self._follow_latest,
+            "y_decimals": first_plot.y_decimals(),
+            "y_axis_visible": first_plot.y_axis_visible(),
+            "plot_layout": self._plot_layout,
+            "plots": [
+                self._plot_snapshot(plot) for plot in self._plots
+            ],
             "firewater": self._protocol_options.get(
                 "firewater", {"delimiter": ",", "max_line_bytes": 4096,
                               "invalid_policy": "drop"}),
@@ -482,6 +618,9 @@ class WaveformPage(QWidget):
             self._visible_points = int(cfg["visible_points"])
             self._auto_y = bool(cfg["auto_y"])
             self._follow_latest = bool(cfg["follow_latest"])
+            self._y_decimals = int(cfg["y_decimals"])
+            self._y_axis_visible = bool(cfg["y_axis_visible"])
+            self._plot_layout = str(cfg["plot_layout"])
             self._protocol_options = {
                 "firewater": copy.deepcopy(cfg["firewater"]),
                 "justfloat": copy.deepcopy(cfg["justfloat"]),
@@ -511,14 +650,36 @@ class WaveformPage(QWidget):
                 # Re-applying the same session state (pane/mode switches)
                 # must not discard buffered waveform data.
                 self.session.configure(cfg, reset=False)
-            self.plot.set_group(self.session.current_group())
-            self.plot.set_x_options(self._x_axis, self._dt_ms)
-            self.plot.set_visible_points(self._visible_points)
-            self.plot.set_auto_y(self._auto_y)
-            self.plot.set_follow(self._follow_latest)
-            self.plot.set_frozen(False)
-            self.plot.set_empty_text(
-                _PROTOCOL_HINTS.get(self._protocol, "等待波形数据..."))
+            plot_configs = cfg.get("plots") or []
+            empty_text = _PROTOCOL_HINTS.get(
+                self._protocol, "等待波形数据...")
+            current_group = self.session.current_group()
+            for plot_index, plot in enumerate(self._plots):
+                plot_config = (
+                    plot_configs[plot_index]
+                    if plot_index < len(plot_configs)
+                    else {
+                        "channels": None,
+                        "auto_y": True,
+                        "y_decimals": 3,
+                        "y_axis_visible": True,
+                    }
+                )
+                plot.set_group(current_group)
+                plot.set_x_options(self._x_axis, self._dt_ms)
+                plot.set_visible_points(self._visible_points)
+                plot.set_channel_indices(
+                    plot_config.get("channels"), notify=False)
+                plot.set_auto_y(bool(plot_config.get("auto_y", True)))
+                plot.set_y_decimals(
+                    int(plot_config.get("y_decimals", 3)))
+                plot.set_y_axis_visible(
+                    bool(plot_config.get("y_axis_visible", True)))
+                plot.set_follow(self._follow_latest)
+                plot.set_frozen(False)
+                plot.set_empty_text(empty_text)
+            self._active_plot_index = 0
+            self._apply_plot_layout(self._plot_layout)
             self._synced_group = None
             self._synced_count = -1
             self._group_combo_state = None
@@ -562,13 +723,32 @@ class WaveformPage(QWidget):
             self.cb_source.setVisible(has_sources)
         finally:
             self._updating_controls = previous
+        self._fit_toolbar_width()
 
     def _emit_config_changed(self) -> None:
         if not self._loading:
             self.config_changed.emit()
 
+    def _fit_toolbar_width(self) -> None:
+        self._toolbar_layout.activate()
+        content_width = max(
+            self._row_one_layout.sizeHint().width(),
+            self._row_two_layout.sizeHint().width(),
+        )
+        content_height = max(
+            24, self._toolbar_layout.minimumSize().height())
+        self._toolbar_content.setMinimumWidth(content_width)
+        self._toolbar_content.setFixedHeight(content_height)
+        scrollbar_height = max(
+            8,
+            self._toolbar_scroll.horizontalScrollBar().sizeHint().height(),
+        )
+        self._toolbar_scroll.setFixedHeight(
+            content_height + scrollbar_height)
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        QTimer.singleShot(0, self._fit_toolbar_width)
         if not self._timer.isActive():
             self._timer.start()
 
@@ -594,16 +774,18 @@ class WaveformPage(QWidget):
             self.session.configure(cfg, reset=True)
         finally:
             self._loading = False
-        self.plot.set_group(self.session.current_group())
-        self.plot.set_empty_text(
-            _PROTOCOL_HINTS.get(self._protocol, "等待波形数据..."))
+        empty_text = _PROTOCOL_HINTS.get(
+            self._protocol, "等待波形数据...")
+        for plot in self._plots:
+            plot.set_group(self.session.current_group())
+            plot.set_empty_text(empty_text)
         self._synced_group = None
         self._synced_count = -1
         self._group_combo_state = None
         self._last_plot_key = None
         self._refresh_group_combo()
         self._rebuild_channel_table()
-        self.plot.update()
+        self._update_plots()
         self._emit_config_changed()
         self.refresh()
 
@@ -627,12 +809,13 @@ class WaveformPage(QWidget):
         if group == self.session.current_group():
             return
         if self.session.set_current_group(group):
-            self.plot.set_group(self.session.current_group())
+            for plot in self._plots:
+                plot.set_group(self.session.current_group())
             self._synced_group = None
             self._synced_count = -1
             self._last_plot_key = None
             self._rebuild_channel_table()
-            self.plot.update()
+            self._update_plots()
             self._emit_config_changed()
 
     def _on_visible_changed(self, value: int) -> None:
@@ -642,28 +825,34 @@ class WaveformPage(QWidget):
         if normalized == self._visible_points:
             return
         self._visible_points = normalized
-        self.plot.set_visible_points(normalized)
+        for plot in self._plots:
+            plot.set_visible_points(normalized)
         self._emit_config_changed()
 
     def _on_freeze_toggled(self, checked: bool) -> None:
         if self._updating_controls:
             return
         checked = bool(checked)
-        self.plot.set_frozen(checked)
+        for plot in self._plots:
+            plot.set_frozen(checked)
         self.btn_freeze.setText("继续显示" if checked else "冻结显示")
         if not checked:
-            self.plot.update()
+            self._update_plots()
         self.refresh()
 
     def _on_follow_toggled(self, checked: bool) -> None:
         if self._updating_controls:
             return
         self._follow_latest = bool(checked)
-        self.plot.set_follow(self._follow_latest)
+        for plot in self._plots:
+            plot.set_follow(self._follow_latest)
         self._emit_config_changed()
 
     def _on_plot_follow_changed(self, following: bool) -> None:
         self._follow_latest = bool(following)
+        for plot in self._plots:
+            if plot.is_following() != self._follow_latest:
+                plot.set_follow(self._follow_latest)
         if self.chk_follow.isChecked() != self._follow_latest:
             self._updating_controls = True
             try:
@@ -672,12 +861,51 @@ class WaveformPage(QWidget):
                 self._updating_controls = False
         self._emit_config_changed()
 
+    def _on_plot_auto_y_changed(self, index: int, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if index == self._active_plot_index:
+            self._auto_y = enabled
+            if self.chk_auto_y.isChecked() != enabled:
+                self._updating_controls = True
+                try:
+                    self.chk_auto_y.setChecked(enabled)
+                finally:
+                    self._updating_controls = False
+        self._emit_config_changed()
+
+    def _on_plot_channels_changed(self, index: int) -> None:
+        self._plots[index].update()
+        self._emit_config_changed()
+
+    def _on_plot_y_axis_prefs_changed(self, index: int) -> None:
+        if index == self._active_plot_index:
+            plot = self._plots[index]
+            self._y_decimals = plot.y_decimals()
+            self._y_axis_visible = plot.y_axis_visible()
+        self._emit_config_changed()
+
     def _on_auto_y_toggled(self, checked: bool) -> None:
         if self._updating_controls:
             return
         self._auto_y = bool(checked)
-        self.plot.set_auto_y(self._auto_y)
+        self._plots[self._active_plot_index].set_auto_y(self._auto_y)
         self._emit_config_changed()
+
+    def plot_layout(self) -> str:
+        return self._plot_layout
+
+    def set_plot_layout(self, layout: str, *, emit: bool = True) -> None:
+        layout = str(layout or PLOT_LAYOUT_SINGLE).strip().lower()
+        if layout not in PLOT_LAYOUTS:
+            layout = PLOT_LAYOUT_SINGLE
+        if layout == self._plot_layout:
+            return
+        self._apply_plot_layout(layout)
+        self._last_plot_key = None
+        if emit:
+            self._emit_config_changed()
+        self._update_plots()
+        self.refresh()
 
     def _on_x_axis_changed(self, _index: int) -> None:
         if self._updating_controls:
@@ -686,7 +914,8 @@ class WaveformPage(QWidget):
         if axis == self._x_axis:
             return
         self._x_axis = axis
-        self.plot.set_x_options(self._x_axis, self._dt_ms)
+        for plot in self._plots:
+            plot.set_x_options(self._x_axis, self._dt_ms)
         self._emit_config_changed()
 
     def _on_dt_changed(self, value: float) -> None:
@@ -696,14 +925,16 @@ class WaveformPage(QWidget):
         if abs(number - self._dt_ms) <= 1e-9:
             return
         self._dt_ms = number
-        self.plot.set_x_options(self._x_axis, self._dt_ms)
+        for plot in self._plots:
+            plot.set_x_options(self._x_axis, self._dt_ms)
         self._emit_config_changed()
 
     def _on_reset_view(self) -> None:
         if self.btn_freeze.isChecked():
             self.btn_freeze.setChecked(False)
-        self.plot.reset_view()
-        self.plot.update()
+        for plot in self._plots:
+            plot.reset_view()
+            plot.update()
 
     # ---------------- protocol options ----------------
     def _edit_protocol_options(self) -> None:
@@ -807,7 +1038,7 @@ class WaveformPage(QWidget):
         self._last_plot_key = None
         self._refresh_group_combo()
         self._rebuild_channel_table()
-        self.plot.update()
+        self._update_plots()
         self._emit_config_changed()
         self.refresh()
 
@@ -824,7 +1055,7 @@ class WaveformPage(QWidget):
         self._last_plot_key = None
         self._refresh_group_combo()
         self._rebuild_channel_table()
-        self.plot.update()
+        self._update_plots()
         self.refresh()
 
     def export_csv_to(self, path: str | Path) -> int:
@@ -860,11 +1091,13 @@ class WaveformPage(QWidget):
             was_frozen = self.btn_freeze.isChecked()
             if was_frozen:
                 self.btn_freeze.setChecked(False)
-                self.plot.set_frozen(False)
+                for plot in self._plots:
+                    plot.set_frozen(False)
                 self.btn_freeze.setText("冻结显示")
             self._follow_latest = True
             self.chk_follow.setChecked(True)
-            self.plot.set_follow(True)
+            for plot in self._plots:
+                plot.set_follow(True)
         finally:
             self._updating_controls = False
             self._loading = False
@@ -876,11 +1109,12 @@ class WaveformPage(QWidget):
         self._synced_count = -1
         self._group_combo_state = None
         self._last_plot_key = None
-        self.plot.set_group(self.session.current_group())
         self._refresh_group_combo()
         self._rebuild_channel_table()
-        self.plot.reset_view()
-        self.plot.update()
+        for plot in self._plots:
+            plot.set_group(self.session.current_group())
+            plot.reset_view()
+            plot.update()
         self._emit_config_changed()
         self.refresh()
         return total
@@ -1076,7 +1310,7 @@ class WaveformPage(QWidget):
                     item.setText(_format_number(updated["offset"]))
             finally:
                 self._updating_table = False
-        self.plot.update()
+        self._update_plots()
         self._emit_config_changed()
 
     def _restore_channel_item(self, row: int, column: int, meta: dict) -> None:
@@ -1112,7 +1346,7 @@ class WaveformPage(QWidget):
                 "border-radius:3px;padding:0;min-height:0;"
                 "max-height:20px;}}".format(
                     updated["color"], COLOR_BORDER))
-        self.plot.update()
+        self._update_plots()
         self._emit_config_changed()
 
     def _update_channel_values(self, meta: list[dict], latest: list[float]) -> None:
@@ -1172,16 +1406,20 @@ class WaveformPage(QWidget):
                     self.btn_record.setChecked(False)
                 finally:
                     self._updating_controls = False
-        self.plot.set_group(current_group)
+        visible_plots = self._visible_plots()
+        for plot in visible_plots:
+            plot.set_group(current_group)
         plot_key = (
             current_group,
             int(stats.get("frames", 0)),
             int(stats.get("bytes_in", 0)),
             int(stats.get("buffer_points", 0)),
         )
-        if not self.plot.is_frozen() and plot_key != self._last_plot_key:
+        if plot_key != self._last_plot_key:
             self._last_plot_key = plot_key
-            self.plot.update()
+            for plot in visible_plots:
+                if not plot.is_frozen():
+                    plot.update()
 
     def _update_stats_label(self, stats: dict) -> None:
         protocol = str(stats.get("protocol") or self._protocol)

@@ -20,10 +20,22 @@ from .agent_models import (
     sanitize_agent_payload,
 )
 from .agent_policy import (
+    AUTONOMY_STANDARD,
     INTERACTION_MODE_AGENT,
     PERMISSION_SCOPE_WORKSPACE,
+    normalize_autonomy,
     normalize_interaction_mode,
     normalize_permission_scope,
+)
+from .agent_memory import (
+    MAX_MEMORY_SUGGESTIONS,
+    MAX_MEMORY_SUGGESTION_REASON_CHARS,
+    MEMORY_SCOPE_GLOBAL,
+    MEMORY_SCOPE_PROJECT,
+    looks_sensitive_memory,
+    normalize_memory_content,
+    normalize_memory_scope,
+    normalize_memory_tags,
 )
 from .agent_planning import (
     plan_from_dict, plan_to_dict,
@@ -58,6 +70,7 @@ def _session_from_row(row):
             row["permission_scope"]),
         interaction_mode=normalize_interaction_mode(
             row["interaction_mode"]),
+        autonomy=normalize_autonomy(row["autonomy"]),
     )
 
 
@@ -71,6 +84,7 @@ class ChatSession:
     project_folder: str = ""
     permission_scope: str = PERMISSION_SCOPE_WORKSPACE
     interaction_mode: str = INTERACTION_MODE_AGENT
+    autonomy: str = AUTONOMY_STANDARD
 
 
 @dataclass(frozen=True)
@@ -82,6 +96,74 @@ class ChatMessage:
     created_at: float
     request_content: object = None
     attachments: object = None
+
+
+@dataclass(frozen=True)
+class UserMemory:
+    id: str
+    scope: str
+    project_name: str
+    content: str
+    tags: tuple
+    source: str
+    created_at: float
+    updated_at: float
+
+
+@dataclass(frozen=True)
+class MemorySuggestion:
+    id: str
+    scope: str
+    project_name: str
+    content: str
+    tags: tuple
+    reason: str
+    source: str
+    created_at: float
+
+
+def _memory_suggestion_from_row(row):
+    raw_tags = row["tags"] or "[]"
+    try:
+        decoded = json.loads(raw_tags)
+        tags = tuple(
+            str(item) for item in decoded
+            if isinstance(item, str) and item.strip()
+        ) if isinstance(decoded, list) else ()
+    except (TypeError, ValueError):
+        tags = ()
+    return MemorySuggestion(
+        id=str(row["id"]),
+        scope=str(row["scope"] or MEMORY_SCOPE_GLOBAL),
+        project_name=str(row["project_name"] or ""),
+        content=str(row["content"] or ""),
+        tags=tags,
+        reason=str(row["reason"] or ""),
+        source=str(row["source"] or "agent_tool"),
+        created_at=float(row["created_at"] or 0.0),
+    )
+
+
+def _memory_from_row(row):
+    raw_tags = row["tags"] or "[]"
+    try:
+        decoded = json.loads(raw_tags)
+        tags = tuple(
+            str(item) for item in decoded
+            if isinstance(item, str) and item.strip()
+        ) if isinstance(decoded, list) else ()
+    except (TypeError, ValueError):
+        tags = ()
+    return UserMemory(
+        id=str(row["id"]),
+        scope=str(row["scope"] or MEMORY_SCOPE_GLOBAL),
+        project_name=str(row["project_name"] or ""),
+        content=str(row["content"] or ""),
+        tags=tags,
+        source=str(row["source"] or "user"),
+        created_at=float(row["created_at"]),
+        updated_at=float(row["updated_at"]),
+    )
 
 
 class AIChatStore:
@@ -105,7 +187,8 @@ class AIChatStore:
                 project_name TEXT NOT NULL DEFAULT '',
                 project_folder TEXT NOT NULL DEFAULT '',
                 permission_scope TEXT NOT NULL DEFAULT 'workspace',
-                interaction_mode TEXT NOT NULL DEFAULT 'agent'
+                interaction_mode TEXT NOT NULL DEFAULT 'agent',
+                autonomy TEXT NOT NULL DEFAULT 'standard'
             )
             """
         )
@@ -130,6 +213,10 @@ class AIChatStore:
             self._db.execute(
                 "ALTER TABLE sessions ADD COLUMN "
                 "interaction_mode TEXT NOT NULL DEFAULT 'agent'")
+        if "autonomy" not in columns:
+            self._db.execute(
+                "ALTER TABLE sessions ADD COLUMN "
+                "autonomy TEXT NOT NULL DEFAULT 'standard'")
         self._db.execute(
             """
             CREATE TABLE IF NOT EXISTS projects (
@@ -292,6 +379,42 @@ class AIChatStore:
                 value TEXT NOT NULL
             )
             """
+        )
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_memories (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL DEFAULT 'global',
+                project_name TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '[]',
+                source TEXT NOT NULL DEFAULT 'user',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_memories_scope "
+            "ON user_memories(scope, project_name, updated_at DESC)"
+        )
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_suggestions (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL DEFAULT 'global',
+                project_name TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '[]',
+                reason TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'agent_tool',
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_suggestions_scope "
+            "ON memory_suggestions(scope, project_name, created_at DESC)"
         )
         message_columns = {
             row["name"]
@@ -484,6 +607,16 @@ class AIChatStore:
                 "WHERE project_name = ?",
                 (new_name, old_name),
             )
+            self._db.execute(
+                "UPDATE user_memories SET project_name = ?, "
+                "updated_at = ? WHERE scope = ? AND project_name = ?",
+                (new_name, time.time(), MEMORY_SCOPE_PROJECT, old_name),
+            )
+            self._db.execute(
+                "UPDATE memory_suggestions SET project_name = ? "
+                "WHERE scope = ? AND project_name = ?",
+                (new_name, MEMORY_SCOPE_PROJECT, old_name),
+            )
         return new_name
 
     def delete_project(self, name):
@@ -495,6 +628,16 @@ class AIChatStore:
                 "DELETE FROM sessions WHERE project_name = ?",
                 (name,),
             )
+            self._db.execute(
+                "DELETE FROM user_memories "
+                "WHERE scope = ? AND project_name = ?",
+                (MEMORY_SCOPE_PROJECT, name),
+            )
+            self._db.execute(
+                "DELETE FROM memory_suggestions "
+                "WHERE scope = ? AND project_name = ?",
+                (MEMORY_SCOPE_PROJECT, name),
+            )
             cursor = self._db.execute(
                 "DELETE FROM projects WHERE name = ?",
                 (name,),
@@ -504,7 +647,8 @@ class AIChatStore:
     def create_session(
             self, title="新对话", project_name="", project_folder="",
             permission_scope=PERMISSION_SCOPE_WORKSPACE,
-            interaction_mode=INTERACTION_MODE_AGENT):
+            interaction_mode=INTERACTION_MODE_AGENT,
+            autonomy=AUTONOMY_STANDARD):
         project_name = self.ensure_project(project_name)
         now = time.time()
         session = ChatSession(
@@ -516,6 +660,7 @@ class AIChatStore:
             project_folder=_normalize_project_folder(project_folder),
             permission_scope=normalize_permission_scope(permission_scope),
             interaction_mode=normalize_interaction_mode(interaction_mode),
+            autonomy=normalize_autonomy(autonomy),
         )
         with self._db:
             self._db.execute(
@@ -525,8 +670,9 @@ class AIChatStore:
             self._db.execute(
                 "INSERT INTO sessions("
                 "id, title, created_at, updated_at, project_name, "
-                "project_folder, permission_scope, interaction_mode) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "project_folder, permission_scope, interaction_mode, "
+                "autonomy) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session.id,
                     session.title,
@@ -536,6 +682,7 @@ class AIChatStore:
                     session.project_folder,
                     session.permission_scope,
                     session.interaction_mode,
+                    session.autonomy,
                 ),
             )
         return session
@@ -544,13 +691,15 @@ class AIChatStore:
         if project_name is None:
             rows = self._db.execute(
                 "SELECT id, title, created_at, updated_at, project_name, "
-                "project_folder, permission_scope, interaction_mode "
+                "project_folder, permission_scope, interaction_mode, "
+                "autonomy "
                 "FROM sessions ORDER BY updated_at DESC, id DESC"
             ).fetchall()
         else:
             rows = self._db.execute(
                 "SELECT id, title, created_at, updated_at, project_name, "
-                "project_folder, permission_scope, interaction_mode "
+                "project_folder, permission_scope, interaction_mode, "
+                "autonomy "
                 "FROM sessions WHERE project_name = ? "
                 "ORDER BY updated_at DESC, id DESC",
                 (str(project_name or ""),),
@@ -560,7 +709,8 @@ class AIChatStore:
     def session(self, session_id):
         row = self._db.execute(
             "SELECT id, title, created_at, updated_at, project_name, "
-            "project_folder, permission_scope, interaction_mode "
+            "project_folder, permission_scope, interaction_mode, "
+            "autonomy "
             "FROM sessions WHERE id = ?",
             (str(session_id or ""),),
         ).fetchone()
@@ -571,7 +721,8 @@ class AIChatStore:
     def update_session_settings(
             self, session_id, *, project_name=_UNSET,
             project_folder=_UNSET,
-            permission_scope=_UNSET, interaction_mode=_UNSET):
+            permission_scope=_UNSET, interaction_mode=_UNSET,
+            autonomy=_UNSET):
         current = self.session(session_id)
         if current is None:
             return None
@@ -587,15 +738,19 @@ class AIChatStore:
         next_mode = current.interaction_mode
         if interaction_mode is not _UNSET:
             next_mode = normalize_interaction_mode(interaction_mode)
+        next_autonomy = current.autonomy
+        if autonomy is not _UNSET:
+            next_autonomy = normalize_autonomy(autonomy)
         now = time.time()
         with self._db:
             self._db.execute(
                 "UPDATE sessions SET project_name = ?, project_folder = ?, "
-                "permission_scope = ?, interaction_mode = ?, updated_at = ? "
+                "permission_scope = ?, interaction_mode = ?, "
+                "autonomy = ?, updated_at = ? "
                 "WHERE id = ?",
                 (
-                    next_project, next_folder, next_scope, next_mode, now,
-                    current.id,
+                    next_project, next_folder, next_scope, next_mode,
+                    next_autonomy, now, current.id,
                 ),
             )
             if next_project:
@@ -1305,6 +1460,298 @@ class AIChatStore:
                 ),
             )
         return cursor.rowcount
+
+    def all_memories(self):
+        rows = self._db.execute(
+            "SELECT * FROM user_memories "
+            "ORDER BY updated_at DESC, created_at DESC, id"
+        ).fetchall()
+        return [_memory_from_row(row) for row in rows]
+
+    def memories_for_project(self, project_name=""):
+        project_name = str(project_name or "").strip()
+        if not project_name:
+            rows = self._db.execute(
+                "SELECT * FROM user_memories WHERE scope = ? "
+                "ORDER BY updated_at DESC, created_at DESC, id",
+                (MEMORY_SCOPE_GLOBAL,),
+            ).fetchall()
+        else:
+            rows = self._db.execute(
+                "SELECT * FROM user_memories "
+                "WHERE scope = ? OR "
+                "(scope = ? AND project_name = ?) "
+                "ORDER BY updated_at DESC, created_at DESC, id",
+                (
+                    MEMORY_SCOPE_GLOBAL,
+                    MEMORY_SCOPE_PROJECT,
+                    project_name,
+                ),
+            ).fetchall()
+        return [_memory_from_row(row) for row in rows]
+
+    def memory(self, memory_id):
+        row = self._db.execute(
+            "SELECT * FROM user_memories WHERE id = ?",
+            (str(memory_id or ""),),
+        ).fetchone()
+        return _memory_from_row(row) if row is not None else None
+
+    def add_memory(
+            self, content, *, scope=MEMORY_SCOPE_GLOBAL,
+            project_name="", tags=(), source="user"):
+        scope = normalize_memory_scope(scope)
+        content = normalize_memory_content(content)
+        tag_tuple = normalize_memory_tags(tags)
+        project_name = str(project_name or "").strip()
+        if scope == MEMORY_SCOPE_PROJECT:
+            if not project_name:
+                raise ValueError("项目记忆必须指定所属项目。")
+        else:
+            project_name = ""
+        now = time.time()
+        tags_json = json.dumps(
+            list(tag_tuple), ensure_ascii=False)
+        existing = self._db.execute(
+            "SELECT * FROM user_memories "
+            "WHERE scope = ? AND project_name = ? AND content = ? "
+            "LIMIT 1",
+            (scope, project_name, content),
+        ).fetchone()
+        with self._db:
+            if existing is not None:
+                memory_id = str(existing["id"])
+                if tag_tuple:
+                    final_tags = tag_tuple
+                else:
+                    try:
+                        decoded = json.loads(existing["tags"] or "[]")
+                    except (TypeError, ValueError):
+                        decoded = []
+                    final_tags = tuple(
+                        str(item) for item in decoded
+                        if isinstance(item, str) and item.strip()
+                    ) if isinstance(decoded, list) else ()
+                self._db.execute(
+                    "UPDATE user_memories SET tags = ?, source = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (
+                        json.dumps(
+                            list(final_tags), ensure_ascii=False),
+                        str(source or "user"),
+                        now,
+                        memory_id,
+                    ),
+                )
+            else:
+                memory_id = uuid.uuid4().hex
+                self._db.execute(
+                    "INSERT INTO user_memories("
+                    "id, scope, project_name, content, tags, source, "
+                    "created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        memory_id,
+                        scope,
+                        project_name,
+                        content,
+                        tags_json,
+                        str(source or "user"),
+                        now,
+                        now,
+                    ),
+                )
+        return self.memory(memory_id)
+
+    def update_memory(self, memory_id, *, content=None, tags=None):
+        current = self.memory(memory_id)
+        if current is None:
+            return None
+        next_content = (
+            current.content if content is None
+            else normalize_memory_content(content)
+        )
+        next_tags = (
+            current.tags if tags is None
+            else normalize_memory_tags(tags)
+        )
+        now = time.time()
+        with self._db:
+            self._db.execute(
+                "UPDATE user_memories SET content = ?, tags = ?, "
+                "updated_at = ? WHERE id = ?",
+                (
+                    next_content,
+                    json.dumps(list(next_tags), ensure_ascii=False),
+                    now,
+                    current.id,
+                ),
+            )
+        return self.memory(current.id)
+
+    def delete_memory(self, memory_id):
+        with self._db:
+            cursor = self._db.execute(
+                "DELETE FROM user_memories WHERE id = ?",
+                (str(memory_id or ""),),
+            )
+        return cursor.rowcount > 0
+
+    def delete_memories(self, memory_ids):
+        ids = [str(item or "") for item in (memory_ids or ()) if item]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._db:
+            cursor = self._db.execute(
+                "DELETE FROM user_memories WHERE id IN ({})".format(
+                    placeholders),
+                ids,
+            )
+        return cursor.rowcount
+
+    def all_memory_suggestions(self):
+        rows = self._db.execute(
+            "SELECT * FROM memory_suggestions "
+            "ORDER BY created_at DESC, id"
+        ).fetchall()
+        return [_memory_suggestion_from_row(row) for row in rows]
+
+    def memory_suggestions_for_project(self, project_name=""):
+        project_name = str(project_name or "").strip()
+        if not project_name:
+            rows = self._db.execute(
+                "SELECT * FROM memory_suggestions WHERE scope = ? "
+                "ORDER BY created_at DESC, id",
+                (MEMORY_SCOPE_GLOBAL,),
+            ).fetchall()
+        else:
+            rows = self._db.execute(
+                "SELECT * FROM memory_suggestions "
+                "WHERE scope = ? OR "
+                "(scope = ? AND project_name = ?) "
+                "ORDER BY created_at DESC, id",
+                (
+                    MEMORY_SCOPE_GLOBAL,
+                    MEMORY_SCOPE_PROJECT,
+                    project_name,
+                ),
+            ).fetchall()
+        return [_memory_suggestion_from_row(row) for row in rows]
+
+    def memory_suggestion(self, suggestion_id):
+        row = self._db.execute(
+            "SELECT * FROM memory_suggestions WHERE id = ?",
+            (str(suggestion_id or ""),),
+        ).fetchone()
+        return _memory_suggestion_from_row(row) if row is not None else None
+
+    def add_memory_suggestion(
+            self, content, *, scope=MEMORY_SCOPE_GLOBAL,
+            project_name="", tags=(), reason="", source="agent_tool"):
+        scope = normalize_memory_scope(scope)
+        content = normalize_memory_content(content)
+        if looks_sensitive_memory(content):
+            raise ValueError(
+                "记忆建议可能包含密钥、密码或令牌等敏感信息，已拒绝。")
+        tag_tuple = normalize_memory_tags(tags)
+        project_name = str(project_name or "").strip()
+        if scope == MEMORY_SCOPE_PROJECT:
+            if not project_name:
+                raise ValueError("项目记忆建议必须指定所属项目。")
+        else:
+            project_name = ""
+        reason = str(reason or "").replace("\x00", "").strip()
+        if len(reason) > MAX_MEMORY_SUGGESTION_REASON_CHARS:
+            raise ValueError(
+                "记忆建议理由不能超过 {} 个字符。".format(
+                    MAX_MEMORY_SUGGESTION_REASON_CHARS))
+        now = time.time()
+        existing = self._db.execute(
+            "SELECT * FROM memory_suggestions "
+            "WHERE scope = ? AND project_name = ? AND content = ? "
+            "LIMIT 1",
+            (scope, project_name, content),
+        ).fetchone()
+        if existing is not None:
+            suggestion_id = str(existing["id"])
+            final_tags = (
+                tag_tuple if tag_tuple else tuple(
+                    item for item in _memory_suggestion_from_row(
+                        existing).tags)
+            )
+            with self._db:
+                self._db.execute(
+                    "UPDATE memory_suggestions SET tags = ?, reason = ?, "
+                    "source = ?, created_at = ? WHERE id = ?",
+                    (
+                        json.dumps(
+                            list(final_tags), ensure_ascii=False),
+                        reason,
+                        str(source or "agent_tool"),
+                        now,
+                        suggestion_id,
+                    ),
+                )
+            return self.memory_suggestion(suggestion_id)
+        saved = self._db.execute(
+            "SELECT 1 FROM user_memories "
+            "WHERE scope = ? AND project_name = ? AND content = ? "
+            "LIMIT 1",
+            (scope, project_name, content),
+        ).fetchone()
+        if saved is not None:
+            raise ValueError("该内容已经保存在长期记忆中。")
+        pending_count = self._db.execute(
+            "SELECT COUNT(*) AS count FROM memory_suggestions"
+        ).fetchone()["count"]
+        if int(pending_count) >= MAX_MEMORY_SUGGESTIONS:
+            raise ValueError(
+                "待审核的记忆建议已达上限（{} 条）。".format(
+                    MAX_MEMORY_SUGGESTIONS))
+        suggestion_id = uuid.uuid4().hex
+        with self._db:
+            self._db.execute(
+                "INSERT INTO memory_suggestions("
+                "id, scope, project_name, content, tags, reason, source, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    suggestion_id,
+                    scope,
+                    project_name,
+                    content,
+                    json.dumps(list(tag_tuple), ensure_ascii=False),
+                    reason,
+                    str(source or "agent_tool"),
+                    now,
+                ),
+            )
+        return self.memory_suggestion(suggestion_id)
+
+    def accept_memory_suggestion(self, suggestion_id):
+        suggestion = self.memory_suggestion(suggestion_id)
+        if suggestion is None:
+            return None
+        try:
+            record = self.add_memory(
+                suggestion.content,
+                scope=suggestion.scope,
+                project_name=suggestion.project_name,
+                tags=suggestion.tags,
+                source="suggestion",
+            )
+        except ValueError:
+            return None
+        self.delete_memory_suggestion(suggestion.id)
+        return record
+
+    def delete_memory_suggestion(self, suggestion_id):
+        with self._db:
+            cursor = self._db.execute(
+                "DELETE FROM memory_suggestions WHERE id = ?",
+                (str(suggestion_id or ""),),
+            )
+        return cursor.rowcount > 0
 
     def clear(self):
         with self._db:

@@ -12,7 +12,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QToolButton
 
 from anhutoolbox.waveform.buffers import WaveformBuffer
 from anhutoolbox.waveform.export import export_snapshot_csv
@@ -46,6 +47,8 @@ class WaveformConfigTests(unittest.TestCase):
         self.assertEqual(cfg["visible_points"], 2000)
         self.assertTrue(cfg["auto_y"])
         self.assertTrue(cfg["follow_latest"])
+        self.assertEqual(cfg["y_decimals"], 3)
+        self.assertTrue(cfg["y_axis_visible"])
         self.assertFalse(cfg["send_bar_expanded"])
 
         bad = normalize_waveform_config({
@@ -55,6 +58,8 @@ class WaveformConfigTests(unittest.TestCase):
             "dt_ms": "nan",
             "max_points": 10,
             "visible_points": 999999999,
+            "y_decimals": 99,
+            "y_axis_visible": "off",
             "firewater": {
                 "delimiter": "",
                 "max_line_bytes": 1,
@@ -69,6 +74,13 @@ class WaveformConfigTests(unittest.TestCase):
         self.assertAlmostEqual(bad["dt_ms"], 10.0)
         self.assertEqual(bad["max_points"], 1000)
         self.assertEqual(bad["visible_points"], 1000)
+        self.assertEqual(bad["y_decimals"], 8)
+        self.assertFalse(bad["y_axis_visible"])
+        self.assertEqual(
+            normalize_waveform_config(
+                {"x_axis": "time_ms"})["x_axis"],
+            "time_ms",
+        )
         self.assertEqual(bad["firewater"]["delimiter"], ",")
         self.assertEqual(bad["firewater"]["max_line_bytes"], 64)
         self.assertEqual(bad["firewater"]["invalid_policy"], "drop")
@@ -278,6 +290,19 @@ class WaveformBufferTests(unittest.TestCase):
         self.assertEqual(buf.base_index, 0)
         self.assertEqual(buf.channel_count, 2)
         self.assertTrue(all(math.isnan(v) for v in buf.latest_values()))
+        self.assertIsNone(buf.sample_at(0))
+
+    def test_sample_at_returns_exact_frame_values(self):
+        buf = WaveformBuffer(capacity=16)
+        for index in range(10):
+            buf.append_frame(
+                [float(index), float(index * 2)], index * 0.1)
+        sample = buf.sample_at(7)
+        self.assertIsNotNone(sample)
+        self.assertAlmostEqual(sample[0], 0.7)
+        self.assertEqual(sample[1], [7.0, 14.0])
+        self.assertIsNone(buf.sample_at(-1))
+        self.assertIsNone(buf.sample_at(10))
 
     def test_channel_growth_pads_old_rows_with_nan(self):
         buf = WaveformBuffer(capacity=10)
@@ -724,6 +749,355 @@ class WaveformPageTests(unittest.TestCase):
             self.assertEqual(page.plot.last_render_info["points"], 1)
         finally:
             self._dispose(page)
+
+    def test_y_axis_menu_time_ms_and_hover_readout(self):
+        page = self._page()
+        try:
+            page.session.feed(
+                "".join(
+                    f"{index},{1.5 if index < 100 else 2.5}\n"
+                    for index in range(200)
+                ).encode())
+            page.refresh()
+            page.cb_x_axis.setCurrentIndex(
+                page.cb_x_axis.findData("time_ms"))
+            page.refresh()
+            page.plot.grab()
+            self.assertEqual(page.plot._x_mode, "time_ms")
+            self.assertEqual(page.cb_x_axis.currentText(), "X: 时间(ms)")
+            self.assertEqual(page.config()["x_axis"], "time_ms")
+            self.assertEqual(page.plot.y_decimals(), 3)
+            self.assertTrue(page.plot.y_axis_visible())
+
+            rect = page.plot._content_rect()
+            info = page.plot.last_render_info
+            target_index = 100
+            x_frac = (target_index - info["start"]) / max(
+                1e-9, info["end"] - info["start"])
+            point_x = rect.left() + x_frac * rect.width()
+            target_y = 2.5
+            y_frac = (target_y - info["y_min"]) / max(
+                1e-9, info["y_max"] - info["y_min"])
+            point_y = rect.bottom() - y_frac * rect.height()
+            QTest.mouseMove(page.plot, QPoint(
+                int(round(point_x)), int(round(point_y))))
+            APP.processEvents()
+            page.plot.grab()
+            readout = page.plot.hover_readout()
+            self.assertIsNotNone(readout)
+            self.assertEqual(readout["index"], target_index)
+            self.assertEqual(readout["channel"], 1)
+            self.assertAlmostEqual(readout["value"], 2.5)
+            self.assertEqual(readout["x_text"], "X: 1000 ms")
+            QTest.mouseMove(page.plot, QPoint(1, 1))
+            APP.processEvents()
+            page.plot.grab()
+            self.assertIsNone(page.plot.hover_readout())
+
+            menu = page.plot._create_context_menu()
+            y_menu = next(
+                action.menu() for action in menu.actions()
+                if action.text() == "Y轴")
+            decimal_action = next(
+                action for action in y_menu.actions()
+                if action.defaultWidget() is not None)
+            buttons = decimal_action.defaultWidget().findChildren(
+                QToolButton)
+            plus = next(
+                button for button in buttons if button.text() == "+")
+            minus = next(
+                button for button in buttons if button.text() == "−")
+            plus.click()
+            APP.processEvents()
+            self.assertEqual(page.plot.y_decimals(), 4)
+            self.assertEqual(page.config()["y_decimals"], 4)
+            minus.click()
+            page.plot.grab()
+            self.assertEqual(page.plot.y_decimals(), 3)
+            self.assertEqual(page.config()["y_decimals"], 3)
+
+            hide_action = next(
+                action for action in y_menu.actions()
+                if action.text() == "隐藏 Y 轴")
+            hide_action.trigger()
+            page.plot.grab()
+            self.assertFalse(page.plot.y_axis_visible())
+            self.assertFalse(page.config()["y_axis_visible"])
+            self.assertAlmostEqual(
+                page.plot.last_render_info["left"],
+                page.plot.last_render_info["right"],
+                delta=0.01,
+            )
+            hide_action.trigger()
+            page.plot.grab()
+            self.assertTrue(page.plot.y_axis_visible())
+            self.assertTrue(page.config()["y_axis_visible"])
+
+            channel_action = next(
+                action for action in y_menu.actions()
+                if action.data() == 1)
+            channel_action.trigger()
+            APP.processEvents()
+            self.assertEqual(page.plot.channel_indices(), [0])
+            self.assertTrue(all(
+                meta["visible"]
+                for meta in page.session.channel_meta()))
+            self.assertEqual(
+                page.table.item(1, 0).checkState(),
+                Qt.CheckState.Checked,
+            )
+            page.plot.grab()
+            self.assertEqual(
+                page.plot.last_render_info["visible_channels"], [0])
+            menu2 = page.plot._create_context_menu()
+            y_menu2 = next(
+                action.menu() for action in menu2.actions()
+                if action.text() == "Y轴")
+            all_action = next(
+                action for action in y_menu2.actions()
+                if action.text() == "All")
+            self.assertFalse(all_action.isChecked())
+            all_action.trigger()
+            APP.processEvents()
+            self.assertIsNone(page.plot.channel_indices())
+            page.plot.grab()
+            self.assertEqual(
+                page.plot.last_render_info["visible_channels"], [0, 1])
+            auto_action = next(
+                action for action in menu.actions()
+                if action.text() == "自动 Y")
+            auto_action.trigger()
+            APP.processEvents()
+            self.assertFalse(page.chk_auto_y.isChecked())
+            self.assertFalse(page.config()["auto_y"])
+        finally:
+            self._dispose(page)
+
+    def test_multiple_waveform_plots_use_independent_channels(self):
+        page = self._page()
+        page2 = None
+        try:
+            page.session.feed(
+                "".join(
+                    "1,10,100,1000\n" for _index in range(40)
+                ).encode())
+            page.refresh()
+            page.set_plot_layout("dual")
+            APP.processEvents()
+            self.assertEqual(page._plot_layout, "dual")
+            self.assertTrue(page._plots[0].isVisible())
+            self.assertTrue(page._plots[1].isVisible())
+            self.assertTrue(page._plots[2].isHidden())
+            self.assertTrue(page._plots[3].isHidden())
+
+            plot0 = page._plots[0]
+            plot1 = page._plots[1]
+            plot0.set_channel_indices([0, 1])
+            plot1.set_channel_indices([2, 3])
+            APP.processEvents()
+            plot0.grab()
+            plot1.grab()
+            self.assertEqual(
+                plot0.last_render_info["visible_channels"], [0, 1])
+            self.assertEqual(
+                plot1.last_render_info["visible_channels"], [2, 3])
+            self.assertLess(
+                plot0.last_render_info["y_max"], 1000.0)
+            self.assertGreater(
+                plot1.last_render_info["y_max"], 1000.0)
+
+            # Context menu channel toggles only affect the active plot.
+            menu0 = plot0._create_context_menu()
+            y_menu0 = next(
+                action.menu() for action in menu0.actions()
+                if action.text() == "Y轴")
+            ch2_action = next(
+                action for action in y_menu0.actions()
+                if action.data() == 1)
+            ch2_action.trigger()
+            APP.processEvents()
+            self.assertEqual(plot0.channel_indices(), [0])
+            self.assertEqual(plot1.channel_indices(), [2, 3])
+
+            page._set_active_plot(1)
+            self.assertIs(page.plot, plot1)
+            page.chk_auto_y.setChecked(False)
+            APP.processEvents()
+            self.assertFalse(plot1.auto_y_enabled())
+            self.assertTrue(plot0.auto_y_enabled())
+            page._set_active_plot(0)
+            self.assertIs(page.plot, plot0)
+            self.assertTrue(page.chk_auto_y.isChecked())
+
+            cfg = page.config()
+            self.assertEqual(cfg["plot_layout"], "dual")
+            self.assertEqual(cfg["plots"][0]["channels"], [0])
+            self.assertEqual(cfg["plots"][1]["channels"], [2, 3])
+            self.assertFalse(cfg["plots"][1]["auto_y"])
+            self.assertTrue(cfg["plots"][0]["auto_y"])
+
+            page2 = self._page()
+            page2.apply_config(cfg)
+            page2.session.feed(
+                "".join(
+                    "1,10,100,1000\n" for _index in range(40)
+                ).encode())
+            page2.refresh()
+            APP.processEvents()
+            self.assertEqual(page2._plot_layout, "dual")
+            self.assertEqual(page2.plot_layout(), "dual")
+            self.assertTrue(page2._plots[0].isVisible())
+            self.assertTrue(page2._plots[1].isVisible())
+            self.assertEqual(
+                page2._plots[0].channel_indices(), [0])
+            self.assertEqual(
+                page2._plots[1].channel_indices(), [2, 3])
+            self.assertFalse(page2._plots[1].auto_y_enabled())
+            page2._plots[0].grab()
+            page2._plots[1].grab()
+            self.assertEqual(
+                page2._plots[0].last_render_info["visible_channels"], [0])
+            self.assertEqual(
+                page2._plots[1].last_render_info["visible_channels"],
+                [2, 3])
+
+            # Quad layout shows four plots and switching back restores.
+            page2.set_plot_layout("quad")
+            APP.processEvents()
+            self.assertEqual(page2._plot_layout, "quad")
+            self.assertTrue(all(
+                page2._plots[index].isVisible()
+                for index in range(4)))
+            page2.set_plot_layout("single")
+            APP.processEvents()
+            self.assertTrue(page2._plots[0].isVisible())
+            self.assertTrue(page2._plots[1].isHidden())
+        finally:
+            if page2 is not None:
+                self._dispose(page2)
+            self._dispose(page)
+
+    def test_toolbar_scrolls_horizontally_when_narrow(self):
+        page = self._page()
+        try:
+            page.resize(680, 480)
+            page.show()
+            APP.processEvents()
+            scroll = page._toolbar_scroll
+            bar = scroll.horizontalScrollBar()
+            self.assertTrue(bar.isVisible())
+            self.assertGreater(bar.maximum(), 0)
+            self.assertGreaterEqual(
+                page.btn_freeze.width(),
+                page.btn_freeze.sizeHint().width())
+            self.assertGreaterEqual(
+                page.btn_record.width(),
+                page.btn_record.sizeHint().width())
+            self.assertGreaterEqual(
+                page.btn_open_record.width(),
+                page.btn_open_record.sizeHint().width())
+
+            page.resize(1400, 480)
+            APP.processEvents()
+            self.assertFalse(bar.isVisible())
+            self.assertEqual(bar.maximum(), 0)
+        finally:
+            self._dispose(page)
+
+    def test_active_plot_border_changes_and_click_activates(self):
+        page = self._page()
+        try:
+            page.session.feed(
+                "".join("1,2,3,4\n" for _index in range(40)).encode())
+            page.refresh()
+            APP.processEvents()
+
+            def border_pixels(plot):
+                image = plot.grab().toImage()
+                y = image.height() // 2
+                return [image.pixelColor(x, y).name()
+                        for x in range(0, 2)]
+
+            # 单图模式与普通模块一致，不显示活动图高亮边框。
+            self.assertNotEqual(border_pixels(page.plot)[0], "#0078d4")
+
+            page.set_plot_layout("dual")
+            APP.processEvents()
+            plot0 = page._plots[0]
+            plot1 = page._plots[1]
+            self.assertIs(page.plot, plot0)
+            self.assertTrue(plot0.is_active())
+            self.assertFalse(plot1.is_active())
+
+            active0 = border_pixels(plot0)
+            inactive1 = border_pixels(plot1)
+            self.assertEqual(active0[0], "#0078d4")
+            self.assertNotEqual(active0[0], inactive1[0])
+
+            QTest.mouseClick(
+                plot1,
+                Qt.MouseButton.LeftButton,
+                pos=QPoint(plot1.width() // 2, plot1.height() // 2),
+            )
+            APP.processEvents()
+            self.assertIs(page.plot, plot1)
+            self.assertTrue(plot1.is_active())
+            self.assertFalse(plot0.is_active())
+            self.assertEqual(border_pixels(plot1)[0], "#0078d4")
+            self.assertNotEqual(border_pixels(plot0)[0], "#0078d4")
+
+            page.set_plot_layout("single")
+            APP.processEvents()
+            self.assertNotEqual(border_pixels(page.plot)[0], "#0078d4")
+        finally:
+            self._dispose(page)
+
+    def test_hover_readout_uses_exact_sample_under_decimation(self):
+        plot = WaveformPlot()
+        session = WaveformSession(
+            normalize_waveform_config({
+                "protocol": "firewater",
+                "max_points": 5000,
+            }))
+        try:
+            plot.set_session(session)
+            plot.resize(700, 360)
+            plot.show()
+            lines = "".join(
+                "{},{}\n".format(index, (index * 7) % 100)
+                for index in range(3000)
+            )
+            session.feed(lines.encode())
+            plot.set_visible_points(3000)
+            plot.grab()
+            info = plot.last_render_info
+            self.assertLess(info["points"], 3000)
+            rect = plot._content_rect()
+            target = 1234
+            x = rect.left() + (
+                (target - info["start"])
+                / max(1e-9, info["end"] - info["start"])
+                * rect.width()
+            )
+            value = float((target * 7) % 100)
+            y = rect.bottom() - (
+                (value - info["y_min"])
+                / max(1e-9, info["y_max"] - info["y_min"])
+                * rect.height()
+            )
+            QTest.mouseMove(plot, QPoint(int(round(x)), int(round(y))))
+            APP.processEvents()
+            plot.grab()
+            readout = plot.hover_readout()
+            self.assertIsNotNone(readout)
+            self.assertLessEqual(abs(readout["index"] - target), 2)
+            expected = float((readout["index"] * 7) % 100)
+            self.assertAlmostEqual(readout["value"], expected)
+        finally:
+            session.cleanup()
+            plot.close()
+            plot.deleteLater()
+            APP.processEvents()
 
     def test_plot_zoom_pan_and_reset_helpers(self):
         plot = WaveformPlot()

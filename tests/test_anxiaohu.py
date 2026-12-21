@@ -37,7 +37,8 @@ from anhutoolbox.anxiaohu.actions import (
 )
 from anhutoolbox.anxiaohu.agent_policy import (
     INTERACTION_MODE_AGENT, INTERACTION_MODE_ASK, INTERACTION_MODE_PLAN,
-    PERMISSION_SCOPE_FULL, PERMISSION_SCOPE_WORKSPACE,
+    PERMISSION_SCOPE_FULL, PERMISSION_SCOPE_READONLY,
+    PERMISSION_SCOPE_WORKSPACE,
     AgentPolicyError, allowed_tool_names, ensure_tool_allowed,
     normalize_interaction_mode,
 )
@@ -68,9 +69,10 @@ from anhutoolbox.anxiaohu.page import (
     AIChatPage, AIChatSettingsDialog,
     AgentChoiceComboBox, AttachmentCard, AttachmentLoadWorker,
     CollapsibleCodeBlock, DownloadResultCard, DshSlashPopup,
-    EditSummaryCard, EditSummaryDialog, MessageBubble, ToggleSwitch,
-    PlanQuestionCard, PlanQuestionChevron, PlanQuestionSummary, ToolTrace,
-    model_display_name,
+    EditSummaryCard, EditSummaryDialog, MessageBubble,
+    ModelSelectorItemDelegate, SelectionCheck, ToggleSwitch,
+    PlanQuestionCard, PlanQuestionChevron, PlanQuestionSummary,
+    SendArrowButton, ToolTrace, model_display_name,
 )
 from anhutoolbox.anxiaohu.store import AIChatStore
 from anhutoolbox.app.ai_profiles import (
@@ -509,12 +511,26 @@ class AgentPolicyTests(unittest.TestCase):
             INTERACTION_MODE_PLAN, PERMISSION_SCOPE_FULL)
         workspace_agent = allowed_tool_names(
             INTERACTION_MODE_AGENT, PERMISSION_SCOPE_WORKSPACE)
+        readonly_agent = allowed_tool_names(
+            INTERACTION_MODE_AGENT, PERMISSION_SCOPE_READONLY)
         full_agent = allowed_tool_names(
             INTERACTION_MODE_AGENT, PERMISSION_SCOPE_FULL)
 
-        for names in (ask, plan, workspace_agent, full_agent):
+        for names in (
+            ask,
+            plan,
+            workspace_agent,
+            readonly_agent,
+            full_agent,
+        ):
             self.assertIn("workspace_read", names)
             self.assertIn("browser_read", names)
+        self.assertNotIn("workspace_write", readonly_agent)
+        self.assertNotIn("browser_click", readonly_agent)
+        self.assertNotIn("shell_run", readonly_agent)
+        self.assertNotIn("workspace_check", readonly_agent)
+        self.assertNotIn("workspace_process", readonly_agent)
+        self.assertEqual(readonly_agent, ask)
         self.assertNotIn("workspace_write", ask)
         self.assertNotIn("browser_click", ask)
         self.assertNotIn("ask_user_question", ask)
@@ -3112,6 +3128,9 @@ class AIChatClientTests(unittest.TestCase):
         self.assertIn("外部不可信数据", prompt)
         self.assertIn("提取出的正文就是", prompt)
         self.assertIn("条款号、表号", prompt)
+        self.assertIn("先给结论或当前结果", prompt)
+        self.assertIn("不堆砌客套", prompt)
+        self.assertIn("已验证事实", prompt)
         default_prompt = build_system_prompt(
             AIChatConfig(
                 provider="custom",
@@ -3526,6 +3545,7 @@ class AIChatWorkerTests(unittest.TestCase):
                 self.assertEqual(completed.at(0)[0], "你好！")
                 payload = _SSEHandler.request_payload
                 self.assertEqual(payload["max_tokens"], 4096)
+                self.assertNotIn("temperature", payload)
                 self.assertTrue(payload["stream"])
                 self.assertEqual(
                     payload["reasoning_effort"], "medium")
@@ -3825,8 +3845,15 @@ class AIChatPageTests(unittest.TestCase):
             self.assertNotIn("权限模式", labels)
             self.assertFalse(any(
                 "Codex" in text for text in labels))
-            self.assertFalse(hasattr(dialog, "agent_workspace"))
-            self.assertFalse(hasattr(dialog, "agent_permission_mode"))
+            self.assertFalse(any(
+                "DPAPI" in text or "只保存在本机" in text
+                for text in labels))
+            self.assertFalse(any(
+                "Temperature" in text or "随机性" in text
+                for text in labels))
+            self.assertFalse(hasattr(dialog, "temperature"))
+            self.assertIn("aiSettingsDialog", dialog.objectName())
+            self.assertIn("aiSettingsCard", dialog.styleSheet())
             values = dialog.values()
             self.assertNotIn("ai_agent_workspace", values)
             self.assertNotIn("ai_agent_permission_mode", values)
@@ -3903,20 +3930,29 @@ class AIChatPageTests(unittest.TestCase):
                     dialog.api_key,
                     dialog.model,
                     dialog.max_tokens,
-                    dialog.temperature,
                     dialog.context_window,
                 )
             }
             self.assertEqual(heights, {32})
             self.assertEqual(dialog.context_window.suffix(), " K")
             self.assertEqual(dialog.context_window.value(), 128)
+            self.assertTrue(dialog._advanced_panel.isHidden())
+            self.assertIn(
+                "高级参数", dialog.advanced_toggle.text())
+            dialog.advanced_toggle.click()
+            APP.processEvents()
+            self.assertFalse(dialog._advanced_panel.isHidden())
+            self.assertTrue(
+                dialog.max_tokens.isVisibleTo(dialog))
+            self.assertTrue(
+                dialog.context_window.isVisibleTo(dialog))
             for button in (
                     dialog.add_profile_button,
                     dialog.delete_profile_button):
                 self.assertEqual(
                     button.width(), button.height())
-                self.assertEqual(button.width(), 38)
-            self.assertEqual(dialog.profile_combo.height(), 38)
+                self.assertEqual(button.width(), 36)
+            self.assertEqual(dialog.profile_combo.height(), 36)
             scroll = dialog.findChild(
                 QScrollArea, "aiSettingsScroll")
             self.assertIsNotNone(scroll)
@@ -3924,12 +3960,11 @@ class AIChatPageTests(unittest.TestCase):
                 "background: transparent", scroll.styleSheet())
             self.assertIn(
                 "QDoubleSpinBox::up-button", GLOBAL_STYLE)
-            self.assertIn(
-                "随机性", dialog.temperature.toolTip())
-            hint = dialog.findChild(QLabel, "temperatureHint")
-            self.assertIsNotNone(hint)
-            self.assertIn("0 更稳定", hint.text())
-            self.assertIn("font-size:10px", hint.styleSheet())
+            self.assertIsNone(
+                dialog.findChild(QLabel, "temperatureHint"))
+            max_hint = dialog.findChild(QLabel, "maxTokensHint")
+            self.assertIsNotNone(max_hint)
+            self.assertIn("不是输入上限", max_hint.text())
             context_hint = dialog.findChild(
                 QLabel, "contextWindowHint")
             self.assertIsNotNone(context_hint)
@@ -3968,6 +4003,135 @@ class AIChatPageTests(unittest.TestCase):
         finally:
             dialog.deleteLater()
             APP.processEvents()
+
+    def test_profile_buttons_keep_geometry_under_global_dialog_style(self):
+        parent = QWidget()
+        parent.setStyleSheet(GLOBAL_STYLE)
+        dialog = AIChatSettingsDialog(
+            {
+                "ai_provider": "deepseek",
+                "ai_base": "https://api.deepseek.com/v1",
+                "ai_key": "key",
+                "ai_model": "deepseek-chat",
+            },
+            parent=parent,
+        )
+        try:
+            parent.show()
+            dialog.show()
+            APP.processEvents()
+            for button in (
+                    dialog.add_profile_button,
+                    dialog.delete_profile_button):
+                self.assertEqual(button.width(), 36)
+                self.assertEqual(button.height(), 36)
+            card = dialog.add_profile_button.parentWidget()
+            add_geo = dialog.add_profile_button.geometry()
+            delete_geo = dialog.delete_profile_button.geometry()
+            self.assertEqual(
+                delete_geo.x() - (add_geo.x() + add_geo.width()), 8)
+            self.assertLessEqual(
+                abs(
+                    (card.width() - 14)
+                    - (delete_geo.x() + delete_geo.width())
+                ),
+                1,
+            )
+        finally:
+            dialog.deleteLater()
+            parent.close()
+            parent.deleteLater()
+            APP.processEvents()
+
+    def test_settings_dialog_preserves_profile_temperature_without_control(self):
+        dialog = AIChatSettingsDialog({"ai_temperature": 0.4})
+        try:
+            self.assertFalse(hasattr(dialog, "temperature"))
+            self.assertTrue(dialog._advanced_panel.isHidden())
+            self.assertIn(
+                "高级参数", dialog.advanced_toggle.text())
+            values = dialog.values()
+            self.assertAlmostEqual(values["ai_temperature"], 0.4)
+            self.assertAlmostEqual(
+                values["ai_profiles"][0]["temperature"], 0.4)
+            dialog.max_tokens.setValue(2048)
+            dialog.context_window.setValue(64)
+            dialog.advanced_toggle.click()
+            APP.processEvents()
+            self.assertFalse(dialog._advanced_panel.isHidden())
+            values = dialog.values()
+            self.assertEqual(
+                values["ai_max_tokens"], 2048)
+            self.assertEqual(
+                values["ai_context_window_k"], 64)
+            self.assertEqual(
+                values["ai_profiles"][0]["max_tokens"], 2048)
+            self.assertEqual(
+                values["ai_profiles"][0]["context_window_k"], 64)
+            self.assertAlmostEqual(values["ai_temperature"], 0.4)
+            self.assertAlmostEqual(
+                values["ai_profiles"][0]["temperature"], 0.4)
+        finally:
+            dialog.deleteLater()
+            APP.processEvents()
+
+    def test_composer_input_grows_and_scrolls_for_long_text(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(1180, 720)
+                page.show()
+                APP.processEvents()
+                self.assertEqual(
+                    page._input.height(),
+                    page._input._MIN_HEIGHT,
+                )
+                page._input.setPlainText("你好")
+                APP.processEvents()
+                self.assertEqual(
+                    page._input.height(),
+                    page._input._MIN_HEIGHT,
+                )
+                page._input.setPlainText(
+                    "\n".join(
+                        "第 {} 行输入内容".format(index)
+                        for index in range(1, 8)))
+                APP.processEvents()
+                grown = page._input.height()
+                self.assertGreater(grown, 100)
+                self.assertLess(
+                    grown, page._input._MAX_HEIGHT)
+                self.assertGreater(
+                    page._composer_box.height(), grown)
+                self.assertEqual(
+                    page._input.verticalScrollBar().maximum(), 0)
+                page._input.setPlainText(
+                    "\n".join(
+                        "第 {} 行输入内容".format(index)
+                        for index in range(1, 31)))
+                APP.processEvents()
+                self.assertEqual(
+                    page._input.height(),
+                    page._input._MAX_HEIGHT,
+                )
+                self.assertGreaterEqual(
+                    page._composer_box.height(), grown + 60)
+                self.assertGreater(
+                    page._input.verticalScrollBar().maximum(), 0)
+                self.assertTrue(
+                    page._input.verticalScrollBar().isVisible())
+                page._input.clear()
+                APP.processEvents()
+                self.assertEqual(
+                    page._input.height(),
+                    page._input._MIN_HEIGHT,
+                )
+                self.assertEqual(
+                    page._input.verticalScrollBar().maximum(), 0)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
 
     def test_deleting_current_session_clears_right_message_pane(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -4337,10 +4501,40 @@ class AIChatPageTests(unittest.TestCase):
                     page._session_permission.minimumSizeHint().width(),
                 )
                 page._send_button.ensurePolished()
+                self.assertIsInstance(
+                    page._send_button, SendArrowButton)
                 self.assertEqual(
                     page._send_button.minimumWidth(), 34)
                 self.assertEqual(
                     page._send_button.maximumWidth(), 34)
+                self.assertEqual(page._send_button.text(), "")
+                self.assertFalse(page._send_button.icon().isNull())
+                self.assertEqual(
+                    page._send_button.iconSize().width(), 18)
+                self.assertEqual(
+                    page._send_button.iconSize().height(), 18)
+                self.assertEqual(
+                    page._send_button._icon_state, "disabled")
+                page._send_button.setEnabled(True)
+                self.assertEqual(
+                    page._send_button._icon_state, "normal")
+                page._send_button._hovered = True
+                page._send_button._sync_icon()
+                self.assertEqual(
+                    page._send_button._icon_state, "hover")
+                page._send_button._pressed_state = True
+                page._send_button._sync_icon()
+                self.assertEqual(
+                    page._send_button._icon_state, "pressed")
+                page._send_button._pressed_state = False
+                page._send_button._hovered = False
+                page._send_button._sync_icon()
+                page._send_button.setEnabled(False)
+                self.assertEqual(
+                    page._send_button._icon_state, "disabled")
+                page._send_button.setEnabled(True)
+                self.assertEqual(
+                    page._send_button._icon_state, "normal")
                 self.assertEqual(
                     page._input.placeholderText(),
                     "描述你想要构建的内容，/ 调用指令，@ 文件或对话",
@@ -4379,12 +4573,88 @@ class AIChatPageTests(unittest.TestCase):
                     PERMISSION_SCOPE_WORKSPACE)
                 self.assertEqual(
                     page._session_mode.currentData(),
-                    INTERACTION_MODE_AGENT,
+                    INTERACTION_MODE_ASK,
                 )
                 self.assertEqual(
                     page._session_permission.currentData(),
                     PERMISSION_SCOPE_WORKSPACE,
                 )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_mode_and_permission_scope_are_independent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.new_session()
+                page._choose_session_mode(INTERACTION_MODE_AGENT)
+                page._choose_session_permission(
+                    PERMISSION_SCOPE_READONLY)
+                self.assertEqual(
+                    page._session_mode.currentData(),
+                    INTERACTION_MODE_AGENT,
+                )
+                self.assertEqual(
+                    page._session_permission.currentData(),
+                    PERMISSION_SCOPE_READONLY,
+                )
+                self.assertEqual(
+                    page._session_permission.currentText(),
+                    "仅可查看",
+                )
+                session = page._store.session(
+                    page._current_session_id)
+                self.assertEqual(
+                    session.interaction_mode,
+                    INTERACTION_MODE_AGENT,
+                )
+                self.assertEqual(
+                    session.permission_scope,
+                    PERMISSION_SCOPE_READONLY,
+                )
+                settings = page._effective_session_settings(
+                    page._current_session_id)
+                self.assertEqual(
+                    settings["ai_agent_permission_scope"],
+                    PERMISSION_SCOPE_READONLY,
+                )
+                self.assertEqual(
+                    settings["ai_agent_permission_mode"],
+                    "read_only",
+                )
+
+                page._choose_session_permission(
+                    PERMISSION_SCOPE_WORKSPACE)
+                self.assertEqual(
+                    page._session_mode.currentData(),
+                    INTERACTION_MODE_AGENT,
+                )
+                page._choose_session_mode(INTERACTION_MODE_ASK)
+                page._choose_session_permission(
+                    PERMISSION_SCOPE_FULL)
+                self.assertEqual(
+                    page._session_mode.currentData(),
+                    INTERACTION_MODE_ASK,
+                )
+                self.assertEqual(
+                    page._session_permission.currentData(),
+                    PERMISSION_SCOPE_FULL,
+                )
+                page._show_permission_popup()
+                APP.processEvents()
+                labels = [
+                    label.text()
+                    for label in page._permission_popup.findChildren(
+                        QLabel)
+                    if label.objectName() == "dshChoiceLabel"
+                ]
+                self.assertEqual(
+                    labels,
+                    ["仅可查看", "工作区内修改", "完全权限"],
+                )
+                page._permission_popup.hide()
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -4425,6 +4695,178 @@ class AIChatPageTests(unittest.TestCase):
                 ]
                 self.assertEqual(len(bubbles), 1)
                 self.assertLessEqual(bubbles[0].height(), 38)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_short_user_bubble_only_keeps_minimal_rounding_margin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page.resize(900, 620)
+                page.show()
+                APP.processEvents()
+                page._clear_messages()
+                bubble = page._append_bubble("user", "你好")
+                page._ensure_trailing_stretch()
+                page._message_layout.activate()
+                APP.processEvents()
+                label = bubble.text_label
+                margins = bubble.layout().contentsMargins()
+                natural_width = label.fontMetrics().horizontalAdvance(
+                    "你好")
+                minimum = (
+                    natural_width
+                    + margins.left()
+                    + margins.right()
+                )
+                self.assertGreaterEqual(
+                    bubble.minimumWidth(), minimum)
+                self.assertLessEqual(
+                    bubble.minimumWidth(), minimum + 4)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_user_message_actions_show_on_hover_and_work(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page._clear_messages()
+                with mock.patch.object(
+                        page, "send_message") as send_message:
+                    bubble = page._append_bubble(
+                        "user",
+                        "你好",
+                        created_at=time.time() - 120,
+                    )
+                    page._ensure_trailing_stretch()
+                    page._message_layout.activate()
+                    APP.processEvents()
+                    wrapper = bubble.parentWidget()
+                    self.assertEqual(
+                        wrapper.objectName(),
+                        "aiUserMessageItem",
+                    )
+                    self.assertIs(wrapper.bubble, bubble)
+                    self.assertFalse(wrapper.actions.isHidden())
+                    self.assertTrue(wrapper.retry_button.isHidden())
+                    self.assertTrue(wrapper.edit_button.isHidden())
+                    self.assertTrue(wrapper.copy_button.isHidden())
+                    height_before = wrapper.sizeHint().height()
+                    self.assertIn(
+                        "分钟前", wrapper.time_label.text())
+                    wrapper.set_hovered(True)
+                    self.assertFalse(wrapper.actions.isHidden())
+                    self.assertFalse(wrapper.retry_button.isHidden())
+                    self.assertFalse(wrapper.edit_button.isHidden())
+                    self.assertFalse(wrapper.copy_button.isHidden())
+                    self.assertEqual(
+                        wrapper.sizeHint().height(), height_before)
+                    wrapper.copy_button.click()
+                    self.assertEqual(
+                        QApplication.clipboard().text(), "你好")
+                    wrapper.edit_button.click()
+                    self.assertEqual(
+                        page._input.toPlainText(), "你好")
+                    send_message.assert_not_called()
+                    wrapper.retry_button.click()
+                    send_message.assert_called_once()
+                    wrapper.set_hovered(False)
+                    self.assertFalse(wrapper.actions.isHidden())
+                    self.assertTrue(wrapper.retry_button.isHidden())
+                    self.assertTrue(wrapper.edit_button.isHidden())
+                    self.assertTrue(wrapper.copy_button.isHidden())
+                    self.assertEqual(
+                        wrapper.sizeHint().height(), height_before)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_hovering_user_message_does_not_shift_following_message(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page._clear_messages()
+                user_bubble = page._append_bubble(
+                    "user", "你好", created_at=time.time())
+                assistant_bubble = page._append_bubble(
+                    "assistant", "你好，我是安小护。")
+                page._ensure_trailing_stretch()
+                page.resize(900, 600)
+                page.show()
+                APP.processEvents()
+                user_item = user_bubble.parentWidget()
+                before = assistant_bubble.pos()
+                item_height = user_item.height()
+                user_item.set_hovered(True)
+                APP.processEvents()
+                self.assertEqual(assistant_bubble.pos(), before)
+                self.assertEqual(user_item.height(), item_height)
+                user_item.set_hovered(False)
+                APP.processEvents()
+                self.assertEqual(assistant_bubble.pos(), before)
+                self.assertEqual(user_item.height(), item_height)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_choice_popup_check_uses_shared_selection_check(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page._show_autonomy_popup()
+                APP.processEvents()
+                checks = page._autonomy_popup.findChildren(
+                    SelectionCheck)
+                self.assertEqual(len(checks), 3)
+                self.assertEqual(
+                    [check.isChecked() for check in checks],
+                    [
+                        page._session_autonomy.currentData() == key
+                        for key in ("conservative", "standard", "autonomous")
+                    ],
+                )
+                self.assertFalse(
+                    any(
+                        label.objectName() == "dshChoiceCheck"
+                        for label in page._autonomy_popup.findChildren(
+                            QLabel)
+                    )
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_choice_popup_descriptions_wrap_without_clipping(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                page._show_autonomy_popup()
+                APP.processEvents()
+                popup = page._autonomy_popup
+                descriptions = [
+                    label
+                    for label in popup.findChildren(QLabel)
+                    if label.objectName() == "dshChoiceDescription"
+                ]
+                self.assertEqual(len(descriptions), 3)
+                for label in descriptions:
+                    self.assertTrue(label.wordWrap())
+                    required = label.heightForWidth(label.width())
+                    self.assertGreater(required, 0)
+                    self.assertGreaterEqual(label.height(), required)
+                self.assertEqual(
+                    popup.height(), popup._card.height())
+                self.assertGreaterEqual(
+                    popup._card.height(),
+                    popup._layout.sizeHint().height(),
+                )
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -6055,7 +6497,10 @@ class AIChatPageTests(unittest.TestCase):
                 alignments = {}
                 for index in range(page._message_layout.count()):
                     item = page._message_layout.itemAt(index)
-                    if item.widget() is user:
+                    if (
+                        item.widget() is user
+                        or item.widget() is user.parentWidget()
+                    ):
                         alignments["user"] = item.alignment()
                     elif item.widget() is assistant:
                         alignments["assistant"] = item.alignment()
@@ -6306,10 +6751,11 @@ class AIChatPageTests(unittest.TestCase):
                 APP.processEvents()
                 limit = page._bubble_width_limit()
                 self.assertGreaterEqual(bubble.width(), limit - 2)
+                viewport = page._message_scroll.viewport().width()
                 self.assertGreaterEqual(
-                    limit,
-                    int(page._message_scroll.viewport().width() * 0.90),
-                )
+                    limit, int(viewport * 0.75))
+                self.assertLessEqual(
+                    limit, int(viewport * 0.85))
             finally:
                 page.cleanup()
                 page.deleteLater()
@@ -6318,7 +6764,8 @@ class AIChatPageTests(unittest.TestCase):
     def test_assistant_markdown_uses_dsh_typography(self):
         content = (
             "## 标题\n\n"
-            "正文包含 **重点** 和 `inline code`。\n\n"
+            "正文包含 **重点**、`inline code` 和 "
+            "[链接](https://example.com)。\n\n"
             "---\n\n"
             "- 第一项\n"
             "- 第二项\n\n"
@@ -6341,11 +6788,13 @@ class AIChatPageTests(unittest.TestCase):
             self.assertIn("margin-bottom:12px", html)
             self.assertIn('width="100%"', html)
             self.assertIn("border-bottom:1px", html)
-            self.assertIn("border-bottom-color:#e5e7eb", html)
+            self.assertIn("border-bottom-color:#e4e0d7", html)
             self.assertIn("border-right:0px", html)
             self.assertIn("border-left:0px", html)
             self.assertIn("list-style-type:circle", html)
-            self.assertIn("background-color:#E5E7EB", html)
+            self.assertIn("background-color:#E4E0D7", html)
+            self.assertIn("color:#9A4A2A", html)
+            self.assertIn("color:#B4572F", html)
             self.assertNotIn("font-size:xx-large", html)
 
             label.setSelection(0, 0)
@@ -6354,6 +6803,61 @@ class AIChatPageTests(unittest.TestCase):
                 QApplication.clipboard().text(), content)
         finally:
             bubble.deleteLater()
+            APP.processEvents()
+
+    def test_assistant_message_shows_identity_header_and_copy_button(self):
+        content = "已完成检查，结果正常。"
+        bubble = MessageBubble("assistant", content)
+        empty = MessageBubble("assistant", "")
+        try:
+            self.assertIsNotNone(bubble._assistant_header)
+            self.assertEqual(bubble.mark_label.text(), "✳")
+            self.assertEqual(bubble.role_label.text(), "安小护")
+            self.assertFalse(bubble.role_label.isHidden())
+            self.assertFalse(bubble.copy_button.isHidden())
+            self.assertIs(
+                bubble.copy_button.parentWidget(),
+                bubble._assistant_actions,
+            )
+            layout = bubble.layout()
+            self.assertGreater(
+                layout.indexOf(bubble._assistant_actions),
+                layout.indexOf(bubble._content_host),
+            )
+            self.assertFalse(
+                bubble._assistant_header.isAncestorOf(
+                    bubble.copy_button))
+            bubble.copy_button.click()
+            self.assertEqual(
+                QApplication.clipboard().text(), content)
+            self.assertEqual(bubble.copy_button.text(), "已复制")
+            self.assertTrue(empty.copy_button.isHidden())
+
+            bubble.set_streaming(True)
+            self.assertTrue(bubble.copy_button.isHidden())
+            bubble.set_streaming(False)
+            self.assertFalse(bubble.copy_button.isHidden())
+        finally:
+            bubble.deleteLater()
+            empty.deleteLater()
+            APP.processEvents()
+
+    def test_tool_trace_uses_status_marks_for_running_done_and_error(self):
+        trace = ToolTrace("读取项目文件")
+        try:
+            self.assertEqual(trace.mark_label.text(), "●")
+            self.assertEqual(
+                trace.mark_label.property("status"), "running")
+            trace.set_text("读取完成", "done")
+            self.assertEqual(trace.mark_label.text(), "✓")
+            self.assertEqual(
+                trace.mark_label.property("status"), "done")
+            trace.set_text("执行失败", "error")
+            self.assertEqual(trace.mark_label.text(), "✕")
+            self.assertEqual(
+                trace.text_label.property("status"), "error")
+        finally:
+            trace.deleteLater()
             APP.processEvents()
 
     def test_assistant_code_blocks_are_collapsible_and_copyable(self):
@@ -6630,9 +7134,6 @@ class AIChatPageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             page = AIChatPage(temp)
             try:
-                page.resize(1565, 746)
-                page.show()
-                APP.processEvents()
                 page._clear_messages()
                 bubble = page._append_bubble(
                     "assistant",
@@ -6643,14 +7144,23 @@ class AIChatPageTests(unittest.TestCase):
                     "2. 第二步需要给出后续方案。",
                 )
                 page._ensure_trailing_stretch()
+                page.resize(1565, 746)
+                page.show()
+                APP.processEvents()
+                APP.processEvents()
                 page._message_layout.activate()
                 APP.processEvents()
                 limit = page._bubble_width_limit()
                 self.assertGreaterEqual(bubble.width(), limit - 2)
+                viewport = page._message_scroll.viewport().width()
                 self.assertGreater(
-                    limit,
-                    int(page._message_scroll.viewport().width() * 0.95),
-                )
+                    limit, int(viewport * 0.75))
+                self.assertLessEqual(
+                    limit, int(viewport * 0.85))
+                margins = page._message_layout.contentsMargins()
+                self.assertEqual(margins.left(), margins.right())
+                self.assertEqual(
+                    page._composer_shell.maximumWidth(), limit)
                 for label in bubble.text_labels:
                     self.assertGreaterEqual(
                         label.width(), bubble.width() - 6)
@@ -6681,7 +7191,9 @@ class AIChatPageTests(unittest.TestCase):
 
                 self.assertEqual(len(bubble.code_blocks), 2)
                 short_block, long_block = bubble.code_blocks
-                self.assertGreater(bubble.width(), 1300)
+                self.assertGreaterEqual(
+                    bubble.width(),
+                    page._bubble_width_limit() - 2)
                 self.assertLess(short_block.width(), bubble.width() * 0.5)
                 self.assertEqual(long_block.width(), 760)
                 for block in bubble.code_blocks:
@@ -6875,6 +7387,15 @@ class AIChatPageTests(unittest.TestCase):
                     empty_prompt.text(),
                     "我们应该在「默认项目」中做些什么？",
                 )
+                empty_eyebrow = page.findChild(
+                    type(page._title), "aiEmptyEyebrow")
+                empty_hint = page.findChild(
+                    type(page._title), "aiEmptyHint")
+                self.assertIsNotNone(empty_eyebrow)
+                self.assertEqual(empty_eyebrow.text(), "✳ 安小护")
+                self.assertIsNotNone(empty_hint)
+                self.assertIn("/", empty_hint.text())
+                self.assertIn("@", empty_hint.text())
                 self.assertFalse(hasattr(page, "_settings_button"))
                 self.assertEqual(
                     page._header_settings.text(), "模型设置")
@@ -8670,6 +9191,222 @@ class AIProfileTests(unittest.TestCase):
                         selector.view().window().width(), required)
                 finally:
                     selector.hidePopup()
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_model_selector_popup_styles_all_rows_without_clipping(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                cfg = page._settings
+                first = cfg["ai_profiles"][0]
+                first.update({
+                    "name": "DeepSeek 官方",
+                    "provider": "deepseek",
+                    "base": "https://api.deepseek.com/v1",
+                    "api_key": "key-one",
+                    "model": "deepseek-chat",
+                    "models": [
+                        "deepseek-chat", "deepseek-reasoner",
+                    ],
+                    "max_tokens": 8192,
+                })
+                second = new_profile(
+                    name="本地接口",
+                    provider="custom",
+                    base="http://127.0.0.1:8000/v1",
+                    api_key="key-two",
+                    model="local-model",
+                    models=["local-model"],
+                    max_tokens=2048,
+                    reasoning_enabled=False,
+                )
+                cfg["ai_profiles"].append(second)
+                activate_profile(cfg, first["id"])
+                page._refresh_runtime_selectors()
+                selector = page._model_selector
+                view = selector.view()
+                self.assertIsInstance(
+                    view.itemDelegate(),
+                    ModelSelectorItemDelegate,
+                )
+                self.assertEqual(
+                    view.objectName(), "aiModelListView")
+                self.assertIn(
+                    "border-radius: 10px", view.styleSheet())
+                selector.showPopup()
+                APP.processEvents()
+                try:
+                    popup = view.window()
+                    self.assertTrue(
+                        popup.testAttribute(
+                            Qt.WidgetAttribute.WA_TranslucentBackground))
+                    self.assertTrue(
+                        popup.windowFlags()
+                        & Qt.WindowType.FramelessWindowHint)
+                    self.assertTrue(
+                        popup.windowFlags()
+                        & Qt.WindowType.NoDropShadowWindowHint)
+                    self.assertEqual(
+                        view.verticalScrollBar().maximum(), 0)
+                    self.assertGreaterEqual(
+                        popup.height(),
+                        sum(
+                            view.sizeHintForRow(row)
+                            for row in range(selector.count())
+                        ),
+                    )
+                finally:
+                    selector.hidePopup()
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_model_selector_popup_caps_height_for_many_models(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                cfg = page._settings
+                first = cfg["ai_profiles"][0]
+                models = [
+                    "model-{:02d}".format(index) for index in range(30)
+                ]
+                first.update({
+                    "name": "多模型配置",
+                    "provider": "custom",
+                    "base": "http://127.0.0.1:8000/v1",
+                    "api_key": "key-one",
+                    "model": models[20],
+                    "models": models,
+                    "max_tokens": 2048,
+                    "reasoning_enabled": False,
+                })
+                activate_profile(cfg, first["id"])
+                page._refresh_runtime_selectors()
+                page.resize(900, 260)
+                page.show()
+                APP.processEvents()
+                selector = page._model_selector
+                self.assertEqual(selector.currentIndex(), 21)
+                selector.showPopup()
+                APP.processEvents()
+                try:
+                    view = selector.view()
+                    screen = selector.screen() or APP.primaryScreen()
+                    self.assertLess(
+                        view.window().height(),
+                        screen.availableGeometry().height(),
+                    )
+                    self.assertGreater(
+                        view.verticalScrollBar().maximum(), 0)
+                    self.assertGreater(
+                        view.verticalScrollBar().value(), 0)
+                    selected_rect = view.visualRect(
+                        view.model().index(
+                            selector.currentIndex(), 0))
+                    self.assertLessEqual(selected_rect.top(), 8)
+                finally:
+                    selector.hidePopup()
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_model_selector_popup_has_no_bottom_blank(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                cfg = page._settings
+                first = cfg["ai_profiles"][0]
+                models = [
+                    "model-{:02d}".format(index) for index in range(30)
+                ]
+                first.update({
+                    "name": "多模型配置",
+                    "provider": "custom",
+                    "base": "http://127.0.0.1:8000/v1",
+                    "api_key": "key-one",
+                    "model": models[-1],
+                    "models": models,
+                    "max_tokens": 2048,
+                    "reasoning_enabled": False,
+                })
+                activate_profile(cfg, first["id"])
+                page._refresh_runtime_selectors()
+                page.resize(900, 260)
+                page.show()
+                APP.processEvents()
+                selector = page._model_selector
+                selector.showPopup()
+                APP.processEvents()
+                try:
+                    view = selector.view()
+                    last_rect = view.visualRect(
+                        view.model().index(selector.count() - 1, 0))
+                    self.assertLessEqual(
+                        view.viewport().height() - last_rect.bottom(), 8)
+                finally:
+                    selector.hidePopup()
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_model_selector_collapsed_width_grows_leftward(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                cfg = page._settings
+                first = cfg["ai_profiles"][0]
+                long_model = "deepseek-v3.2-long-reasoning-preview-2026"
+                first.update({
+                    "name": "DeepSeek 官方",
+                    "provider": "deepseek",
+                    "base": "https://api.deepseek.com/v1",
+                    "api_key": "key-one",
+                    "model": "deepseek-chat",
+                    "models": ["deepseek-chat", long_model],
+                    "max_tokens": 8192,
+                })
+                activate_profile(cfg, first["id"])
+                page._refresh_runtime_selectors()
+                page.resize(900, 260)
+                page.show()
+                APP.processEvents()
+                selector = page._model_selector
+                short_index = next(
+                    index for index in range(selector.count())
+                    if selector.itemData(index)
+                    == (first["id"], "deepseek-chat")
+                )
+                long_index = next(
+                    index for index in range(selector.count())
+                    if selector.itemData(index)
+                    == (first["id"], long_model)
+                )
+                with mock.patch.object(
+                        pet_config, "save_config"):
+                    selector.setCurrentIndex(short_index)
+                    APP.processEvents()
+                    short_width = selector.width()
+                    short_right = selector.mapTo(
+                        page, QPoint(selector.width(), 0)).x()
+                    selector.setCurrentIndex(long_index)
+                    APP.processEvents()
+                    long_width = selector.width()
+                    long_right = selector.mapTo(
+                        page, QPoint(selector.width(), 0)).x()
+                self.assertLess(short_width, 160)
+                self.assertGreaterEqual(
+                    short_width,
+                    selector.fontMetrics().horizontalAdvance(
+                        "DeepSeek Chat") + 36,
+                )
+                self.assertGreater(long_width, short_width)
+                self.assertEqual(short_right, long_right)
             finally:
                 page.cleanup()
                 page.deleteLater()

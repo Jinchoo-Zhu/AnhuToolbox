@@ -19,6 +19,7 @@ from .presets import (
     VIEW_MODES,
     X_AXIS_INDEX,
     X_AXIS_TIME,
+    X_AXIS_TIME_MS,
     normalize_waveform_config,
 )
 from .protocols import create_parser
@@ -44,6 +45,7 @@ __all__ = [
     "WaveformSlice",
     "X_AXIS_INDEX",
     "X_AXIS_TIME",
+    "X_AXIS_TIME_MS",
     "create_parser",
     "normalize_waveform_config",
 ]

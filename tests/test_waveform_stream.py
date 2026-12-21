@@ -404,8 +404,14 @@ class MainWindowWaveformTests(unittest.TestCase):
                     window._stream_workspaces["serial"]._shared_toolbar
                     .isHidden())
                 layout_combo = window.sidebar._stream_layout_combos["serial"]
-                self.assertFalse(layout_combo.isEnabled())
+                self.assertTrue(layout_combo.isEnabled())
                 self.assertEqual(layout_combo.currentData(), "single")
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单图", "双图", "四图"])
+                window_combo = window.sidebar._stream_window_combos["serial"]
+                self.assertTrue(window_combo.isHidden())
                 log_after = page.log_panel._rx_total
                 _dispatch_rx(worker, b"3,4\n", "")
                 APP.processEvents()
@@ -423,6 +429,10 @@ class MainWindowWaveformTests(unittest.TestCase):
                     window._stream_workspaces["serial"]._shared_send_bar
                     .isVisible())
                 self.assertTrue(layout_combo.isEnabled())
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单窗口", "双窗口", "四窗口"])
                 _dispatch_rx(worker, b"5,6\n", "")
                 APP.processEvents()
                 self.assertGreater(page.log_panel._rx_total, log_after)
@@ -463,7 +473,12 @@ class MainWindowWaveformTests(unittest.TestCase):
                     window._applying = False
                 APP.processEvents()
                 self.assertEqual(page.view_mode(), "waveform")
-                self.assertFalse(layout_combo.isEnabled())
+                self.assertTrue(layout_combo.isEnabled())
+                self.assertEqual(layout_combo.currentData(), "single")
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单图", "双图", "四图"])
                 restored = waveform.config()
                 self.assertEqual(restored["x_axis"], "time")
                 self.assertAlmostEqual(restored["dt_ms"], 2.5)
@@ -546,8 +561,13 @@ class MainWindowWaveformTests(unittest.TestCase):
                 self.assertTrue(
                     workspace.view_bar_host.isAncestorOf(page1._view_bar))
                 self.assertEqual(layout_combo.currentData(), "single")
-                self.assertFalse(layout_combo.isEnabled())
-                self.assertIn("单窗口", layout_combo.toolTip())
+                self.assertTrue(layout_combo.isEnabled())
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单图", "双图", "四图"])
+                self.assertTrue(window_combo.isHidden())
+                self.assertIn("独立波形图", layout_combo.toolTip())
                 self.assertFalse(worker1._log_enabled)
                 self.assertTrue(worker0._log_enabled)
                 _dispatch_rx(worker1, b"3,4\n", "")
@@ -558,6 +578,20 @@ class MainWindowWaveformTests(unittest.TestCase):
                 self.assertEqual(page1.log_panel._rx_total, log1_before)
                 self.assertGreater(page0.log_panel._rx_total, log0_before)
 
+                # The sidebar layout controls waveform plots while in
+                # waveform view and never alters the remembered log layout.
+                layout_combo.setCurrentIndex(layout_combo.findData("quad"))
+                APP.processEvents()
+                self.assertEqual(
+                    page1.waveform_page.plot_layout(), "quad")
+                self.assertEqual(workspace.layout_mode, "single")
+                self.assertEqual(page0.view_mode(), "log")
+                self.assertEqual(page1.view_mode(), "waveform")
+                self.assertTrue(page1.waveform_page.isVisible())
+                self.assertEqual(layout_combo.currentData(), "quad")
+                self.assertFalse(worker1._log_enabled)
+                self.assertTrue(worker0._log_enabled)
+
                 # Returning to log restores the dual layout and active pane.
                 QTest.mouseClick(
                     page1._view_buttons["log"],
@@ -567,7 +601,14 @@ class MainWindowWaveformTests(unittest.TestCase):
                 self.assertEqual(workspace.active_index, 1)
                 self.assertEqual(layout_combo.currentData(), "dual")
                 self.assertTrue(layout_combo.isEnabled())
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单窗口", "双窗口", "四窗口"])
+                self.assertFalse(window_combo.isHidden())
                 self.assertEqual(window_combo.currentIndex(), 1)
+                self.assertEqual(
+                    page1.waveform_page.plot_layout(), "quad")
                 self.assertTrue(workspace.frame(0).isVisible())
                 self.assertTrue(workspace.frame(1).isVisible())
                 self.assertIs(workspace._shared_view_bar, page1._view_bar)
@@ -588,6 +629,20 @@ class MainWindowWaveformTests(unittest.TestCase):
                 self.assertEqual(workspace.active_index, 1)
                 self.assertEqual(
                     page1.waveform_session.stats()["frames"], 2)
+                QTest.mouseClick(
+                    page1._view_buttons["waveform"],
+                    Qt.MouseButton.LeftButton)
+                APP.processEvents()
+                self.assertEqual(workspace.layout_mode, "single")
+                self.assertEqual(layout_combo.currentData(), "quad")
+                self.assertEqual(
+                    page1.waveform_page.plot_layout(), "quad")
+                QTest.mouseClick(
+                    page1._view_buttons["log"],
+                    Qt.MouseButton.LeftButton)
+                APP.processEvents()
+                self.assertEqual(workspace.layout_mode, "dual")
+                self.assertEqual(layout_combo.currentData(), "dual")
 
                 # Quad layout behaves the same and restores quad.
                 layout_combo.setCurrentIndex(layout_combo.findData("quad"))
@@ -608,7 +663,17 @@ class MainWindowWaveformTests(unittest.TestCase):
                 self.assertEqual(workspace.active_index, 2)
                 self.assertEqual(page2.view_mode(), "waveform")
                 self.assertEqual(layout_combo.currentData(), "single")
-                self.assertFalse(layout_combo.isEnabled())
+                self.assertTrue(layout_combo.isEnabled())
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单图", "双图", "四图"])
+                layout_combo.setCurrentIndex(layout_combo.findData("dual"))
+                APP.processEvents()
+                self.assertEqual(
+                    page2.waveform_page.plot_layout(), "dual")
+                self.assertEqual(workspace.layout_mode, "single")
+                self.assertEqual(page2.view_mode(), "waveform")
                 QTest.mouseClick(
                     page2._view_buttons["log"],
                     Qt.MouseButton.LeftButton)
@@ -617,9 +682,131 @@ class MainWindowWaveformTests(unittest.TestCase):
                 self.assertEqual(workspace.active_index, 2)
                 self.assertEqual(layout_combo.currentData(), "quad")
                 self.assertTrue(layout_combo.isEnabled())
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单窗口", "双窗口", "四窗口"])
+                self.assertTrue(window_combo.isVisible())
                 self.assertTrue(all(
                     workspace.frame(index).isVisible()
                     for index in range(4)))
+                self.assertEqual(
+                    page2.waveform_page.plot_layout(), "dual")
+            finally:
+                self._close(window)
+
+    def test_sidebar_layout_controls_log_and_waveform_independently(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = self._window(temp)
+            try:
+                workspace = window._stream_workspaces["serial"]
+                layout_combo = window.sidebar._stream_layout_combos["serial"]
+                window_combo = window.sidebar._stream_window_combos["serial"]
+                page = workspace.page(0)
+                waveform = page.waveform_page
+
+                layout_combo.setCurrentIndex(layout_combo.findData("dual"))
+                APP.processEvents()
+                self.assertEqual(workspace.layout_mode, "dual")
+
+                page.set_view_mode("waveform")
+                APP.processEvents()
+                self.assertEqual(page.view_mode(), "waveform")
+                self.assertEqual(workspace.layout_mode, "single")
+                self.assertTrue(layout_combo.isEnabled())
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单图", "双图", "四图"])
+                self.assertEqual(layout_combo.currentData(), "single")
+                self.assertTrue(window_combo.isHidden())
+
+                layout_combo.setCurrentIndex(layout_combo.findData("quad"))
+                APP.processEvents()
+                self.assertEqual(waveform.plot_layout(), "quad")
+                self.assertTrue(all(
+                    waveform._plots[index].isVisible()
+                    for index in range(4)))
+                self.assertEqual(workspace.layout_mode, "single")
+                self.assertEqual(workspace.page(1).view_mode(), "log")
+                self.assertEqual(layout_combo.currentData(), "quad")
+
+                page.set_view_mode("log")
+                APP.processEvents()
+                self.assertEqual(workspace.layout_mode, "dual")
+                self.assertEqual(layout_combo.currentData(), "dual")
+                self.assertTrue(layout_combo.isEnabled())
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单窗口", "双窗口", "四窗口"])
+                self.assertTrue(window_combo.isVisible())
+                self.assertEqual(waveform.plot_layout(), "quad")
+
+                layout_combo.setCurrentIndex(layout_combo.findData("quad"))
+                APP.processEvents()
+                self.assertEqual(workspace.layout_mode, "quad")
+                self.assertEqual(waveform.plot_layout(), "quad")
+
+                page.set_view_mode("waveform")
+                APP.processEvents()
+                self.assertEqual(workspace.layout_mode, "single")
+                self.assertEqual(layout_combo.currentData(), "quad")
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单图", "双图", "四图"])
+                layout_combo.setCurrentIndex(layout_combo.findData("dual"))
+                APP.processEvents()
+                self.assertEqual(waveform.plot_layout(), "dual")
+                self.assertEqual(workspace.layout_mode, "single")
+
+                page.set_view_mode("log")
+                APP.processEvents()
+                self.assertEqual(workspace.layout_mode, "quad")
+                self.assertEqual(layout_combo.currentData(), "quad")
+                self.assertEqual(waveform.plot_layout(), "dual")
+
+                layout_combo.setCurrentIndex(layout_combo.findData("single"))
+                APP.processEvents()
+                self.assertEqual(workspace.layout_mode, "single")
+                page.set_view_mode("waveform")
+                APP.processEvents()
+                self.assertEqual(layout_combo.currentData(), "dual")
+                self.assertEqual(workspace.layout_mode, "single")
+                page.set_view_mode("log")
+                APP.processEvents()
+                self.assertEqual(layout_combo.currentData(), "single")
+                self.assertEqual(
+                    [layout_combo.itemText(i)
+                     for i in range(layout_combo.count())],
+                    ["单窗口", "双窗口", "四窗口"])
+                self.assertTrue(window_combo.isHidden())
+            finally:
+                self._close(window)
+
+    def test_waveform_view_preset_button_toggles_shared_panel(self):
+        with tempfile.TemporaryDirectory() as temp:
+            window = self._window(temp)
+            try:
+                workspace = window._stream_workspaces["serial"]
+                page = workspace.page(0)
+                button = page.btn_toggle_preset
+                page.set_view_mode("waveform")
+                APP.processEvents()
+                self.assertTrue(button.isVisible())
+                self.assertTrue(page._view_bar.isAncestorOf(button))
+                self.assertFalse(window.preset_panel.isVisible())
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                APP.processEvents()
+                self.assertTrue(button.isChecked())
+                self.assertTrue(window.preset_panel.isVisible())
+                self.assertEqual(page.view_mode(), "waveform")
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                APP.processEvents()
+                self.assertFalse(button.isChecked())
+                self.assertFalse(window.preset_panel.isVisible())
+                self.assertEqual(page.view_mode(), "waveform")
             finally:
                 self._close(window)
 
