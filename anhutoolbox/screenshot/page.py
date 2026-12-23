@@ -47,6 +47,7 @@ from .shortcut_config import (
     GLOBAL_SHORTCUTS,
     shortcut_conflicts,
 )
+from .shortcut_edit import HotkeyCaptureEdit
 
 
 _IMAGE_FORMATS = ("PNG", "JPEG", "BMP", "WEBP")
@@ -573,18 +574,21 @@ class ScreenshotPage(QWidget):
         hotkey_card, hotkey_form = _form_card(
             "全局快捷键",
             "可在任何界面使用，支持 F1-F24 与 Ctrl/Alt/Shift/Win 组合；"
+            "点击输入框后直接按下快捷键，按 Backspace 或 Delete 清空；"
             "修改后自动保存并立即应用。",
         )
         for spec in GLOBAL_SHORTCUTS:
-            line = QLineEdit()
-            line.setPlaceholderText(spec.default or "留空停用")
-            line.setClearButtonEnabled(True)
+            line = HotkeyCaptureEdit()
+            line.setPlaceholderText(spec.default or "未设置（按下按键）")
             self._register_field(
                 hotkey_form, spec.setting, spec.label, line)
+            line.capture_rejected.connect(
+                lambda message: self._show_status(message, True))
             line.editingFinished.connect(
                 lambda field=line: self._validate_hotkey_field(field))
         hotkey_form.addRow(_hint_label(
-            "留空表示停用该快捷键。若与其他软件冲突，"
+            "点击输入框后直接按下按键组合，例如 F2 或 Ctrl+Shift+R；"
+            "按 Backspace 或 Delete 清空即停用。若与其他软件冲突，"
             "注册失败信息会显示在设置底部。"
         ))
         self._add_check(
@@ -603,8 +607,9 @@ class ScreenshotPage(QWidget):
 
         editor_card = ToolCard(
             "编辑器快捷键",
-            "仅在截图选区内生效，修改后自动保存并立即应用。"
-            "留空可停用；W、A、S、D 保留给选区移动。",
+            "仅在截图选区内生效，点击输入框后直接按下快捷键；"
+            "按 Backspace 或 Delete 清空即停用。修改后自动保存并立即应用。"
+            "W、A、S、D 保留给选区移动。",
         )
         editor_grid = QGridLayout()
         editor_grid.setContentsMargins(0, 0, 0, 0)
@@ -614,13 +619,14 @@ class ScreenshotPage(QWidget):
             row, column = divmod(index, 2)
             label = _form_label(spec.label)
             label.setMinimumWidth(96)
-            line = QLineEdit()
-            line.setPlaceholderText(spec.default or "留空停用")
-            line.setClearButtonEnabled(True)
+            line = HotkeyCaptureEdit(allow_unmodified=True)
+            line.setPlaceholderText(spec.default or "未设置（按下按键）")
             line.setMinimumWidth(112)
             line.setProperty("shortcutEditor", True)
             self._fields[spec.setting] = line
             self._shortcut_editor_fields.append(line)
+            line.capture_rejected.connect(
+                lambda message: self._show_status(message, True))
             line.editingFinished.connect(
                 lambda field=line: self._validate_hotkey_field(field))
             editor_grid.addWidget(label, row, column * 2)

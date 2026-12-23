@@ -167,6 +167,14 @@ QMenu::item:disabled {{
     background-color: transparent;
     color: {TEXT_MUTED};
 }}
+QMenu::indicator {{
+    width: 15px;
+    height: 15px;
+    margin-left: 4px;
+}}
+QMenu::indicator:checked {{
+    image: url({_CHECK_MARK});
+}}
 QMenu::separator {{
     height: 1px;
     background-color: #E8E8E8;

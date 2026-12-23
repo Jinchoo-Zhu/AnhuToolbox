@@ -539,6 +539,119 @@ class TaskPlanTests(unittest.TestCase):
             AgentVerificationStatus.HOST_VERIFIED.value,
         )
 
+    def test_no_plan_report_error_directs_direct_final_answer(self):
+        error = completion_report_validation_error(
+            None, {"criteria": []}, [])
+        self.assertIn("没有可核对的显式计划", error)
+        self.assertIn("不要为提交报告临时补建计划", error)
+
+    def test_failed_meta_tool_attempt_is_resolved_by_later_valid_report(self):
+        plan = normalize_task_plan(plan_arguments())
+        plan = finish_plan_item(
+            plan, "read", AgentPlanItemStatus.SUCCEEDED, "已读取")
+        plan = finish_plan_item(
+            plan, "report", AgentPlanItemStatus.SUCCEEDED, "已报告")
+        read_step = SimpleNamespace(
+            id="step-read",
+            name="workspace_read",
+            status=AgentStepStatus.SUCCEEDED,
+            arguments={},
+            observation={},
+            updated_at=10,
+        )
+        rejected_report = SimpleNamespace(
+            id="step-report-rejected",
+            name="submit_completion_report",
+            status=AgentStepStatus.FAILED,
+            arguments={"criteria": [{"criterion": "错误引用"}]},
+            observation={"error": "验收证据不能引用计划步骤"},
+            updated_at=20,
+        )
+        valid_report = completion_report(plan, ["step-read"])
+        valid = verify_plan(
+            plan,
+            [read_step, rejected_report, completion_step(valid_report)],
+            now=30,
+        )
+        self.assertEqual(
+            valid.status, AgentVerificationStatus.HOST_VERIFIED.value)
+
+        trailing_rejected = verify_plan(
+            plan,
+            [read_step, completion_step(valid_report), rejected_report],
+            now=40,
+        )
+        self.assertEqual(
+            trailing_rejected.status,
+            AgentVerificationStatus.FAILED.value,
+        )
+
+        failed_acceptance = completion_report(
+            plan, ["step-read"], failed=(plan.acceptance_criteria[1],))
+        unresolved = verify_plan(
+            plan,
+            [
+                read_step,
+                rejected_report,
+                completion_step(failed_acceptance),
+            ],
+            now=50,
+        )
+        self.assertEqual(
+            unresolved.status, AgentVerificationStatus.FAILED.value)
+        self.assertIn("逐条验收报告未通过", unresolved.summary)
+
+    def test_failed_plan_update_is_resolved_by_later_plan_revision(self):
+        failed_plan = SimpleNamespace(
+            id="step-plan-failed",
+            name="update_task_plan",
+            status=AgentStepStatus.FAILED,
+            arguments={"items": []},
+            observation={"error": "计划无效"},
+            updated_at=10,
+        )
+        plan = normalize_task_plan(plan_arguments())
+        plan = finish_plan_item(
+            plan, "read", AgentPlanItemStatus.SUCCEEDED, "已读取")
+        plan = finish_plan_item(
+            plan, "report", AgentPlanItemStatus.SKIPPED, "结论由回复完成")
+        read_step = SimpleNamespace(
+            id="step-read",
+            name="workspace_read",
+            status=AgentStepStatus.SUCCEEDED,
+            arguments={},
+            observation={},
+            updated_at=20,
+        )
+        report = completion_report(plan, ["step-read"])
+        resolved = verify_plan(
+            plan,
+            [
+                failed_plan,
+                read_step,
+                SimpleNamespace(
+                    id="step-plan-ok",
+                    name="update_task_plan",
+                    status=AgentStepStatus.SUCCEEDED,
+                    arguments={"objective": "修订后的计划"},
+                    observation={},
+                    updated_at=25,
+                ),
+                completion_step(report),
+            ],
+            now=30,
+        )
+        self.assertEqual(
+            resolved.status, AgentVerificationStatus.HOST_VERIFIED.value)
+
+        still_failed = verify_plan(
+            plan,
+            [failed_plan, read_step, completion_step(report)],
+            now=40,
+        )
+        self.assertEqual(
+            still_failed.status, AgentVerificationStatus.FAILED.value)
+
     def test_completion_report_parser_is_strict(self):
         plan = normalize_task_plan(plan_arguments())
         report = completion_report(plan, ["step-read"])

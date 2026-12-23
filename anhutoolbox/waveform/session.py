@@ -123,6 +123,10 @@ class WaveformSession:
                     np.full(len(rows), now, dtype=np.float64),
                 )
                 self._ensure_meta(group, buffer.channel_count)
+                # 已保存的通道元数据可能来自更大列数的历史数据；当前
+                # 数据稳定为较少通道时及时截掉多余通道，避免界面一直
+                # 显示无数据的 CHx 行。
+                self._trim_meta(group, buffer.channel_count)
                 if group not in self._group_order:
                     self._group_order.append(group)
                 if not self._user_selected_group and (
@@ -141,9 +145,6 @@ class WaveformSession:
         buffer = self._buffers.get(key)
         if buffer is None:
             buffer = WaveformBuffer(self._capacity)
-            meta = self._channel_meta.get(key)
-            if meta:
-                buffer._ensure_channels(len(meta))
             self._buffers[key] = buffer
             if key not in self._group_order:
                 self._group_order.append(key)
@@ -154,6 +155,14 @@ class WaveformSession:
         meta = self._channel_meta.setdefault(key, [])
         while len(meta) < count and len(meta) < 256:
             meta.append(default_channel_meta(len(meta)))
+        return meta
+
+    def _trim_meta(self, group: str, count: int) -> list[dict]:
+        key = str(group or "")
+        meta = self._channel_meta.setdefault(key, [])
+        count = max(0, min(256, int(count or 0)))
+        if count > 0 and len(meta) > count:
+            del meta[count:]
         return meta
 
     # ---------------- groups / channels ----------------
@@ -333,8 +342,10 @@ class WaveformSession:
     def clear(self) -> None:
         with self._lock:
             self._parser.reset()
-            for buffer in self._buffers.values():
-                buffer.clear()
+            # 清空后重建缓冲区，下一次数据到来时按实际列数重新确定
+            # 通道数量；通道名称/颜色等元数据仍保留用于复用。
+            self._buffers.clear()
+            self._group_order.clear()
             self._rate_events.clear()
             self._last_frame_at = 0.0
 

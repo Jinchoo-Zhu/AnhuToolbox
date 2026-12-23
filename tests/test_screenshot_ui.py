@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -344,11 +345,11 @@ class ScreenshotPageTests(unittest.TestCase):
         )
         self.addCleanup(page.close)
         self.assertTrue(page.focus_settings_section("editor"))
-        page._fields["hotkey_capture"].setText("F2")
+        page._fields["hotkey_capture"].setText("F5")
         page._fields["editor_copy"].setText("X")
         page._fields["editor_undo"].setText("Ctrl+Shift+Z")
         page._settings_save_timer.timeout.emit()
-        self.assertEqual(settings.get("screenshot.hotkey_capture"), "F2")
+        self.assertEqual(settings.get("screenshot.hotkey_capture"), "F5")
         self.assertEqual(settings.get("screenshot.editor_copy"), "X")
         self.assertEqual(
             settings.get("screenshot.editor_undo"),
@@ -862,6 +863,87 @@ class ScreenshotPageTests(unittest.TestCase):
         exported = destination.with_suffix(".tsv")
         self.assertEqual(exported.read_text(encoding="utf-8-sig"), "名称\t值")
         self.assertIn(str(exported), dialog._status.text())
+
+    def test_shortcut_fields_capture_pressed_key_combinations(self) -> None:
+        page = ScreenshotPage(
+            self.temp.name,
+            controller=self.controller,
+        )
+        self.addCleanup(page.close)
+        record = page._fields["hotkey_record"]
+        editor_copy = page._fields["editor_copy"]
+        self.assertTrue(record.isReadOnly())
+        self.assertTrue(editor_copy.isReadOnly())
+
+        record.setText("")
+        QTest.keyClick(record, Qt.Key.Key_Control)
+        QTest.keyClick(record, Qt.Key.Key_Shift)
+        QTest.keyClick(
+            record,
+            Qt.Key.Key_R,
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.ShiftModifier,
+        )
+        self.assertEqual(record.text(), "Ctrl+Shift+R")
+        page._settings_save_timer.timeout.emit()
+        self.assertEqual(
+            settings.get("screenshot.hotkey_record"), "Ctrl+Shift+R")
+
+        record.clear()
+        QTest.keyClick(record, Qt.Key.Key_F2)
+        self.assertEqual(record.text(), "F2")
+        page._settings_save_timer.timeout.emit()
+        self.assertEqual(settings.get("screenshot.hotkey_record"), "F2")
+
+        editor_copy.setText("")
+        QTest.keyClick(editor_copy, Qt.Key.Key_X)
+        self.assertEqual(editor_copy.text(), "X")
+
+        rejected = []
+        record.capture_rejected.connect(rejected.append)
+        record.setText("F2")
+        QTest.keyClick(record, Qt.Key.Key_R)
+        self.assertEqual(record.text(), "F2")
+        self.assertTrue(rejected)
+        self.assertIn("无效", rejected[0])
+
+        QTest.keyClick(record, Qt.Key.Key_Backspace)
+        self.assertEqual(record.text(), "")
+        page._settings_save_timer.timeout.emit()
+        self.assertEqual(settings.get("screenshot.hotkey_record"), "")
+
+    def test_record_shortcut_default_migrates_legacy_value_to_f2(self) -> None:
+        path = Path(self.temp.name) / "settings.json"
+        path.write_text(
+            json.dumps({
+                "screenshot": {
+                    "hotkey_record": "Ctrl+Shift+R",
+                    "editor_record": "Ctrl+Shift+R",
+                },
+            }),
+            encoding="utf-8",
+        )
+        settings.init(str(path))
+        self.assertEqual(settings.get("screenshot.hotkey_record"), "F2")
+        self.assertEqual(settings.get("screenshot.editor_record"), "F2")
+        self.assertTrue(
+            settings.get("screenshot.shortcut_record_f2_migrated"))
+
+    def test_record_shortcut_migration_keeps_later_custom_binding(self) -> None:
+        path = Path(self.temp.name) / "settings.json"
+        path.write_text(
+            json.dumps({
+                "screenshot": {
+                    "hotkey_record": "Ctrl+Shift+R",
+                    "editor_record": "F2",
+                    "shortcut_record_f2_migrated": True,
+                },
+            }),
+            encoding="utf-8",
+        )
+        settings.init(str(path))
+        self.assertEqual(
+            settings.get("screenshot.hotkey_record"), "Ctrl+Shift+R")
 
     @staticmethod
     def _status_label_is_error(page: ScreenshotPage) -> bool:

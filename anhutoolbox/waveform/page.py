@@ -230,6 +230,7 @@ class WaveformPage(QWidget):
         self._y_axis_visible = True
         self._plot_layout = PLOT_LAYOUT_SINGLE
         self._active_plot_index = 0
+        self._implicit_all_cleared: set[int] = set()
         self._protocol_options = {}
         self._synced_group = None
         self._synced_count = -1
@@ -659,7 +660,7 @@ class WaveformPage(QWidget):
                     plot_configs[plot_index]
                     if plot_index < len(plot_configs)
                     else {
-                        "channels": None,
+                        "channels": [],
                         "auto_y": True,
                         "y_decimals": 3,
                         "y_axis_visible": True,
@@ -679,6 +680,7 @@ class WaveformPage(QWidget):
                 plot.set_frozen(False)
                 plot.set_empty_text(empty_text)
             self._active_plot_index = 0
+            self._implicit_all_cleared.clear()
             self._apply_plot_layout(self._plot_layout)
             self._synced_group = None
             self._synced_count = -1
@@ -874,6 +876,7 @@ class WaveformPage(QWidget):
         self._emit_config_changed()
 
     def _on_plot_channels_changed(self, index: int) -> None:
+        self._implicit_all_cleared.discard(index)
         self._plots[index].update()
         self._emit_config_changed()
 
@@ -900,6 +903,21 @@ class WaveformPage(QWidget):
             layout = PLOT_LAYOUT_SINGLE
         if layout == self._plot_layout:
             return
+        previous_layout = self._plot_layout
+        if layout != PLOT_LAYOUT_SINGLE:
+            visible_count = PLOT_LAYOUTS[layout]
+            for plot_index in range(visible_count):
+                plot = self._plots[plot_index]
+                if plot.channel_indices() is None:
+                    plot.set_channel_indices([], notify=False)
+                    self._implicit_all_cleared.add(plot_index)
+        elif previous_layout != PLOT_LAYOUT_SINGLE:
+            if (
+                0 in self._implicit_all_cleared
+                and self._plots[0].channel_indices() == []
+            ):
+                self._plots[0].set_channel_indices(None, notify=False)
+            self._implicit_all_cleared.clear()
         self._apply_plot_layout(layout)
         self._last_plot_key = None
         if emit:

@@ -277,6 +277,79 @@ class AgentReviewTests(unittest.TestCase):
                 allowed_evidence_refs=review_refs(),
             )
 
+    def test_failed_criteria_may_omit_evidence_but_passed_may_not(self):
+        criteria = criteria_for_run(make_plan())
+        failed_value = review_value(
+            verdict="failed",
+            statuses=["failed", "passed"],
+            evidence=[
+                ["[step-1] 测试日志显示 1 个失败"],
+                ["[check-1] 宿主检查确认测试通过"],
+            ],
+        )
+        failed_value["issues"] = ["测试未通过"]
+        del failed_value["criteria"][0]["evidence"]
+        failed = normalize_semantic_review(
+            json.dumps(failed_value, ensure_ascii=False),
+            criteria,
+            allowed_evidence_refs=review_refs(),
+        )
+        self.assertEqual(failed.verdict, "failed")
+        self.assertEqual(failed.criteria[0].status, "failed")
+        self.assertEqual(failed.criteria[0].evidence, ())
+
+        missing_passed_evidence = review_value()
+        del missing_passed_evidence["criteria"][0]["evidence"]
+        with self.assertRaisesRegex(ValueError, "没有任何证据"):
+            normalize_semantic_review(
+                json.dumps(missing_passed_evidence, ensure_ascii=False),
+                criteria,
+                allowed_evidence_refs=review_refs(),
+            )
+
+    def test_criterion_aliases_and_extra_fields_are_tolerated(self):
+        criteria = criteria_for_run(make_plan())
+        aliased = review_value()
+        first = aliased["criteria"][0]
+        first["id"] = first.pop("criterion_id")
+        first["title"] = "模型额外回显的标题"
+        first["reason"] = "理由：" + first.pop("finding")
+        review = normalize_semantic_review(
+            json.dumps(aliased, ensure_ascii=False),
+            criteria,
+            allowed_evidence_refs=review_refs(),
+        )
+        self.assertEqual(review.verdict, "passed")
+        self.assertEqual(review.criteria[0].criterion_id, "acceptance-1")
+        self.assertIn("理由：", review.criteria[0].finding)
+
+        missing_id = review_value()
+        del missing_id["criteria"][0]["criterion_id"]
+        with self.assertRaisesRegex(ValueError, "缺少字段.*criterion_id"):
+            normalize_semantic_review(
+                json.dumps(missing_id, ensure_ascii=False),
+                criteria,
+                allowed_evidence_refs=review_refs(),
+            )
+
+        null_passed_evidence = review_value()
+        null_passed_evidence["criteria"][0]["evidence"] = None
+        with self.assertRaisesRegex(ValueError, "没有任何证据"):
+            normalize_semantic_review(
+                json.dumps(null_passed_evidence, ensure_ascii=False),
+                criteria,
+                allowed_evidence_refs=review_refs(),
+            )
+
+        invalid_evidence = review_value()
+        invalid_evidence["criteria"][0]["evidence"] = "不是数组"
+        with self.assertRaisesRegex(ValueError, "evidence 必须是数组"):
+            normalize_semantic_review(
+                json.dumps(invalid_evidence, ensure_ascii=False),
+                criteria,
+                allowed_evidence_refs=review_refs(),
+            )
+
     def test_passed_review_preserves_host_evidence_and_sets_semantic_status(self):
         criteria = criteria_for_run(make_plan())
         host = make_host_verification()

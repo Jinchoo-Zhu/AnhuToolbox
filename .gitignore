@@ -47,3 +47,6 @@ AGENTS.md
 /git-sanitized-*/
 /.ruff_cache/
 data/.anhu_write_*
+
+# 本地评测报告（体积较大，保留在本机，不提交 Git）
+/report-*.json

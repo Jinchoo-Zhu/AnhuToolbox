@@ -402,19 +402,57 @@ class WaveformPlot(QWidget):
 
     # ---------------- context menu / y-axis controls ----------------
     @staticmethod
-    def _color_dot_icon(color_text: str) -> QIcon:
+    def _color_dot_icon(color_text: str, checked: bool = False) -> QIcon:
         color = QColor(str(color_text or "#0078D4"))
         if not color.isValid():
             color = QColor("#0078D4")
-        pixmap = QPixmap(12, 12)
+        # 原生 QMenu 在带图标的 checkable action 上不会绘制勾选标记，
+        # 因此把颜色圆点和勾选标记合成同一个图标，确保用户能看出该图
+        # 已选择了哪些 Y 轴。
+        pixmap = QPixmap(26, 16)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
-        painter.drawEllipse(QRectF(2.0, 2.0, 8.0, 8.0))
+        painter.drawEllipse(QRectF(2.0, 4.0, 8.0, 8.0))
+        if checked:
+            pen = QPen(QColor(COLOR_PRIMARY), 2.0)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawPolyline(QPolygonF([
+                QPointF(13.0, 8.0),
+                QPointF(16.0, 11.0),
+                QPointF(22.0, 4.0),
+            ]))
         painter.end()
         return QIcon(pixmap)
+
+    def _selected_channels_summary(self, metas) -> str:
+        selected = (
+            set(range(len(metas)))
+            if self._channel_indices is None
+            else set(self._channel_indices)
+        )
+        total = set(range(len(metas)))
+        if not metas or not selected:
+            text = "未选择 Y 轴"
+        elif selected == total:
+            text = "已选 Y 轴：全部"
+        else:
+            names = [
+                str(meta.get("name") or f"CH{index + 1}")
+                for index, meta in enumerate(metas)
+                if index in selected
+            ]
+            if not names:
+                text = "未选择 Y 轴"
+            else:
+                if len(names) > 5:
+                    names = names[:5] + ["…"]
+                text = "已选 Y 轴：" + "、".join(names)
+        return text
 
     def _set_channel_selected(self, index: int, selected: bool) -> None:
         if self._session is None:
@@ -430,7 +468,10 @@ class WaveformPlot(QWidget):
             current.add(index)
         else:
             current.discard(index)
-        if current == set(range(len(meta))):
+        if (
+            current == set(range(len(meta)))
+            and not self._multi_plot
+        ):
             target = None
         else:
             target = sorted(current)
@@ -514,6 +555,10 @@ class WaveformPlot(QWidget):
             selected_channels = set(range(len(metas)))
         else:
             selected_channels = set(self._channel_indices)
+        summary_action = QAction(
+            self._selected_channels_summary(metas), y_menu)
+        summary_action.setEnabled(False)
+        y_menu.addAction(summary_action)
         all_action = QAction("All", y_menu)
         all_action.setCheckable(True)
         all_action.setChecked(
@@ -525,21 +570,46 @@ class WaveformPlot(QWidget):
         )
 
         def toggle_all_channels(checked: bool) -> None:
-            self.set_channel_indices(None if checked else [])
+            if checked:
+                target = (
+                    sorted(range(len(metas)))
+                    if self._multi_plot else None
+                )
+            else:
+                target = []
+            self.set_channel_indices(target)
+            summary_action.setText(
+                self._selected_channels_summary(metas))
 
         all_action.toggled.connect(toggle_all_channels)
         y_menu.addAction(all_action)
         for channel_index, meta in enumerate(metas):
             name = str(
                 meta.get("name") or f"CH{channel_index + 1}")
+            color = meta.get("color")
             action = QAction(
-                self._color_dot_icon(meta.get("color")), name, y_menu)
+                self._color_dot_icon(
+                    color, channel_index in selected_channels),
+                name,
+                y_menu,
+            )
             action.setCheckable(True)
             action.setChecked(channel_index in selected_channels)
             action.setData(channel_index)
-            action.toggled.connect(
-                lambda checked, idx=channel_index:
-                self._set_channel_selected(idx, checked))
+
+            def toggle_channel(
+                    checked: bool,
+                    idx: int = channel_index,
+                    act: QAction = action,
+                    color_text: str = color,
+            ) -> None:
+                act.setIcon(
+                    self._color_dot_icon(color_text, checked))
+                self._set_channel_selected(idx, checked)
+                summary_action.setText(
+                    self._selected_channels_summary(metas))
+
+            action.toggled.connect(toggle_channel)
             y_menu.addAction(action)
 
         auto_action = QAction("自动 Y", menu)

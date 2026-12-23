@@ -44,12 +44,6 @@ _REVIEW_KEYS = {
     "issues",
     "limitations",
 }
-_CRITERION_KEYS = {
-    "criterion_id",
-    "status",
-    "finding",
-    "evidence",
-}
 _EVIDENCE_REF_RE = re.compile(r"^\[([a-z][a-z0-9-]*)\]\s+(.+)$")
 _TRUSTED_EVIDENCE_KINDS = {
     "artifact",
@@ -86,7 +80,8 @@ SEMANTIC_REVIEW_SYSTEM_PROMPT = """\
    中 tool_step、host_check、artifact 或 host_verification 的事实性
    evidence；只引用 user-request、plan 或 final-response 不足以判定通过。
    failed/unverifiable 可以省略 evidence。
-10. 只输出一个 JSON 对象，不要 Markdown 围栏、注释或额外解释。
+10. 只输出一个 JSON 对象，不要 Markdown 围栏、注释或额外解释；
+    criteria 的键名必须使用下方示例中的 criterion_id，不要输出未列出的字段。
 
 JSON 结构必须严格为：
 {
@@ -559,12 +554,30 @@ def normalize_semantic_review(
     for index, raw in enumerate(raw_criteria):
         if not isinstance(raw, dict):
             raise ValueError("复核 criteria 第 {} 项无效。".format(index + 1))
-        unknown_criterion = set(raw) - _CRITERION_KEYS
-        missing_criterion = _CRITERION_KEYS - set(raw)
-        if unknown_criterion or missing_criterion:
-            raise ValueError("复核 criteria 第 {} 项字段无效。".format(
-                index + 1))
-        criterion_id = str(raw.get("criterion_id") or "").strip()
+        criterion_id = str(
+            raw.get("criterion_id")
+            or raw.get("criterionId")
+            or raw.get("id")
+            or ""
+        ).strip()
+        status = str(raw.get("status") or "").strip()
+        finding = str(
+            raw.get("finding")
+            or raw.get("reason")
+            or raw.get("analysis")
+            or raw.get("explanation")
+            or ""
+        ).strip()
+        missing_criterion = []
+        if not criterion_id:
+            missing_criterion.append("criterion_id")
+        if not status:
+            missing_criterion.append("status")
+        if not finding:
+            missing_criterion.append("finding")
+        if missing_criterion:
+            raise ValueError("复核 criteria 第 {} 项缺少字段：{}。".format(
+                index + 1, "、".join(missing_criterion)))
         if criterion_id not in expected:
             raise ValueError("复核结果引用了未知验收标准：{}。".format(
                 criterion_id or "(空)"))
@@ -572,18 +585,15 @@ def normalize_semantic_review(
             raise ValueError("复核结果重复引用验收标准：{}。".format(
                 criterion_id))
         seen.add(criterion_id)
-        status = str(raw.get("status") or "").strip()
         if status not in {"passed", "failed", "unverifiable"}:
             raise ValueError(
                 "复核 criterion {} 的 status 无效。".format(criterion_id))
-        finding = str(raw.get("finding") or "").strip()
-        if not finding:
-            raise ValueError(
-                "复核 criterion {} 缺少 finding。".format(criterion_id))
         if len(finding) > _MAX_FINDING_CHARS:
             raise ValueError(
                 "复核 criterion {} 的 finding 过长。".format(criterion_id))
         raw_evidence = raw.get("evidence")
+        if raw_evidence is None:
+            raw_evidence = []
         if not isinstance(raw_evidence, list):
             raise ValueError(
                 "复核 criterion {} 的 evidence 必须是数组。".format(

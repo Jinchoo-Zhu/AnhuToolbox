@@ -40,6 +40,8 @@ class ShortcutConfigTests(unittest.TestCase):
         defaults = settings.DEFAULTS["screenshot"]
         self.assertEqual(len(shortcut_config.GLOBAL_SHORTCUTS), 11)
         self.assertEqual(len(shortcut_config.EDITOR_SHORTCUTS), 24)
+        self.assertEqual(defaults["hotkey_record"], "F2")
+        self.assertEqual(defaults["editor_record"], "F2")
         for spec in (
             *shortcut_config.GLOBAL_SHORTCUTS,
             *shortcut_config.EDITOR_SHORTCUTS,

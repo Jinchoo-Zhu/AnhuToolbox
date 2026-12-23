@@ -11,7 +11,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QListWidget
 
 from anhutoolbox.anxiaohu.actions import (
     ActionValidationError, parse_tool_calls, tool_definitions,
@@ -481,6 +481,48 @@ class MemoryUiTests(unittest.TestCase):
                     empty_project.deleteLater()
             finally:
                 store.close()
+
+    def test_long_memory_item_wraps_and_scrolls_without_horizontal_clipping(self):
+        content = "\n".join(
+            "{}. {}".format(index, "这是一条很长的记忆内容，用来验证自动换行。" * 4)
+            for index in range(1, 11)
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            store = AIChatStore(os.path.join(temp, "long-memory.db"))
+            dialog = MemoryDialog(store, project_name="项目A")
+            try:
+                store.add_memory(
+                    content, scope=MEMORY_SCOPE_PROJECT,
+                    project_name="项目A")
+                dialog.refresh()
+                dialog.resize(780, 560)
+                dialog.show()
+                APP.processEvents()
+                view = dialog.list_widget
+                self.assertEqual(
+                    view.verticalScrollMode(),
+                    QListWidget.ScrollMode.ScrollPerPixel,
+                )
+                self.assertEqual(view.horizontalScrollBar().maximum(), 0)
+                item = view.item(0)
+                rect = view.visualItemRect(item)
+                min_height = (
+                    (item.text().count("\n") + 1)
+                    * view.fontMetrics().lineSpacing()
+                    + 16
+                )
+                self.assertGreaterEqual(rect.height(), min_height)
+                self.assertGreater(
+                    view.verticalScrollBar().maximum(), 0)
+                view.verticalScrollBar().setValue(
+                    view.verticalScrollBar().maximum())
+                APP.processEvents()
+                self.assertLess(view.visualItemRect(item).top(), 0)
+            finally:
+                dialog.close()
+                dialog.deleteLater()
+                store.close()
+                APP.processEvents()
 
 
 class MemorySuggestionTests(unittest.TestCase):

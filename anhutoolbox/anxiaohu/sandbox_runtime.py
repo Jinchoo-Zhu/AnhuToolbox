@@ -10,6 +10,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 import time
@@ -420,6 +421,78 @@ def _sid_text(sid_bytes):
         _kernel32.LocalFree(text)
 
 
+def _subst_executable():
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = Path(system_root) / "System32" / "subst.exe"
+    if candidate.is_file():
+        return str(candidate)
+    found = shutil.which("subst")
+    if found:
+        return found
+    raise SandboxUnavailable(
+        "未找到 subst.exe，无法建立沙箱工作目录映射。")
+
+
+def _candidate_drive_letters(reserved=()):
+    reserved = {
+        str(item or "").strip().upper().rstrip(":")
+        for item in (reserved or ())
+    }
+    for code in range(ord("Z"), ord("C"), -1):
+        letter = chr(code)
+        if letter in reserved:
+            continue
+        try:
+            exists = Path("{}:\\".format(letter)).exists()
+        except OSError:
+            exists = True
+        if not exists:
+            yield letter
+
+
+def _run_subst(arguments, timeout=5):
+    result = subprocess.run(
+        [_subst_executable(), *arguments],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=timeout,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or b"").decode(
+            "utf-8", errors="replace").strip()
+        raise SandboxUnavailable(
+            "subst 失败（退出码 {}）：{}".format(
+                result.returncode, detail or "未知错误"))
+
+
+def _map_workspace_drive(root, reserved=()):
+    """为 AppContainer 工作区创建临时盘符，避免 PowerShell 遍历祖先 ACL。"""
+
+    last_error = ""
+    for letter in _candidate_drive_letters(reserved):
+        try:
+            _run_subst(["{}:".format(letter), str(root)])
+        except (OSError, subprocess.SubprocessError, SandboxUnavailable) as exc:
+            last_error = str(exc)
+            continue
+        return letter
+    raise SandboxUnavailable(
+        "无法映射沙箱工作区盘符：{}".format(
+            last_error or "没有可用盘符"))
+
+
+def _unmap_workspace_drive(letter):
+    letter = str(letter or "").strip().upper().rstrip(":")
+    if not letter:
+        return
+    try:
+        _run_subst(["{}:".format(letter), "/D"])
+    except (OSError, subprocess.SubprocessError, SandboxUnavailable):
+        pass
+
+
 def _close_handle(handle):
     if handle:
         _kernel32.CloseHandle(handle)
@@ -519,6 +592,8 @@ class AppContainerSandbox:
         self.profile = AppContainerProfile(profile_name)
         self._grants = {}
         self._granted_access = {}
+        self._drive_lock = threading.Lock()
+        self._mapped_drives = set()
         self._lock = threading.RLock()
         self._closed = False
         self.profile_directories = self._prepare_profile_directories()
@@ -560,6 +635,24 @@ class AppContainerSandbox:
 
     def ensure_workspace(self, root):
         return self._ensure_grant(root, _WORKSPACE_ACCESS)
+
+    def acquire_workspace_drive(self, root):
+        with self._drive_lock:
+            if getattr(self, "_closed", False):
+                raise SandboxUnavailable("AppContainer 沙箱已经关闭。")
+            letter = _map_workspace_drive(root, self._mapped_drives)
+            self._mapped_drives.add(letter)
+        return letter, "{}:\\".format(letter)
+
+    def release_workspace_drive(self, letter):
+        letter = str(letter or "").strip().upper().rstrip(":")
+        if not letter:
+            return
+        with self._drive_lock:
+            if letter not in self._mapped_drives:
+                return
+            _unmap_workspace_drive(letter)
+            self._mapped_drives.discard(letter)
 
     def _ensure_grant(self, root, requested_access):
         if self._closed:
@@ -694,6 +787,11 @@ class AppContainerSandbox:
                 errors.append(str(exc))
         self._grants.clear()
         self._granted_access.clear()
+        with self._drive_lock:
+            leftover = list(self._mapped_drives)
+            for letter in leftover:
+                _unmap_workspace_drive(letter)
+            self._mapped_drives.clear()
         if errors:
             raise SandboxUnavailable("；".join(errors))
 
@@ -766,6 +864,7 @@ class SandboxProcess(QObject):
         self._sandbox = sandbox
         self._root = str(root)
         self._environment = dict(environment or {})
+        self._mapped_drive = ""
         self._process_handle = None
         self._thread_handle = None
         self._job_handle = None
@@ -808,6 +907,9 @@ class SandboxProcess(QObject):
         job_handle = wintypes.HANDLE()
         attribute_buffer = None
         try:
+            drive_letter, current_directory = (
+                self._sandbox.acquire_workspace_drive(root))
+            self._mapped_drive = drive_letter
             attributes = _SECURITY_ATTRIBUTES()
             attributes.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
             attributes.lpSecurityDescriptor = None
@@ -919,7 +1021,7 @@ class SandboxProcess(QObject):
                     True,
                     flags,
                     ctypes.cast(environment, wintypes.LPVOID),
-                    root,
+                    current_directory,
                     ctypes.cast(
                         ctypes.byref(startup),
                         ctypes.POINTER(_STARTUPINFOW)),
@@ -1003,6 +1105,7 @@ class SandboxProcess(QObject):
                             attribute_buffer, wintypes.LPVOID))
                 except Exception:
                     pass
+            self._release_workspace_drive()
             self._metadata = self._sandbox.metadata(
                 status="failed", error=str(exc))
             raise SandboxError(str(exc)) from exc
@@ -1090,6 +1193,12 @@ class SandboxProcess(QObject):
         self._release_handles()
         self.finished.emit(self._exit_code, exit_status)
 
+    def _release_workspace_drive(self):
+        letter = self._mapped_drive
+        self._mapped_drive = ""
+        if letter:
+            self._sandbox.release_workspace_drive(letter)
+
     def _release_handles(self):
         _close_handle(self._read_handle)
         if self._job_handle:
@@ -1101,6 +1210,7 @@ class SandboxProcess(QObject):
         self._job_handle = None
         self._thread_handle = None
         self._process_handle = None
+        self._release_workspace_drive()
 
     def readAllStandardOutput(self):
         data = bytes(self._pending_bytes)

@@ -55,7 +55,7 @@ DEFAULTS = {
         "hotkey_pin": "F3",
         "hotkey_toggle_pins": "Shift+F3",
         "hotkey_picker": "",
-        "hotkey_record": "Ctrl+Shift+R",
+        "hotkey_record": "F2",
         "hotkey_ocr": "F4",
         "hotkey_ocr_copy": "Shift+F4",
         "hotkey_long": "Ctrl+Alt+L",
@@ -66,7 +66,7 @@ DEFAULTS = {
         "editor_ocr": "Ctrl+O",
         "editor_ocr_copy": "Ctrl+Shift+C",
         "editor_long": "Ctrl+L",
-        "editor_record": "Ctrl+Shift+R",
+        "editor_record": "F2",
         "editor_gif": "Ctrl+Shift+G",
         "editor_size": "Ctrl+R",
         "editor_undo": "Ctrl+Z",
@@ -99,6 +99,7 @@ DEFAULTS = {
         "ocr_preserve_table": True,
         "block_apps": "",
         "yield_hotkey_fullscreen": False,
+        "shortcut_record_f2_migrated": False,
     },
     "mode": "serial",
     "serial": {
@@ -157,7 +158,8 @@ def init(filepath):
     global SETTINGS_FILE, _settings
     SETTINGS_FILE = filepath
     _settings = copy.deepcopy(DEFAULTS)
-    if os.path.exists(filepath):
+    had_file = os.path.exists(filepath)
+    if had_file:
         try:
             with open(filepath, "r", encoding="utf-8") as f:
                 saved = json.load(f)
@@ -165,6 +167,26 @@ def init(filepath):
         except Exception as e:
             # 配置损坏时回退默认值，但记录原因便于排查
             print("[AnhuToolbox] 读取配置失败，已使用默认值:", e)
+    if had_file:
+        _migrate_record_shortcut_default()
+
+
+def _migrate_record_shortcut_default():
+    """将旧版默认的区域录屏 Ctrl+Shift+R 一次性迁移为 F2。
+
+    仅在用户尚未迁移过且保存值仍是旧默认值时替换；迁移后用户可自由
+    重新绑定 Ctrl+Shift+R。
+    """
+
+    screenshot = _settings.get("screenshot")
+    if not isinstance(screenshot, dict):
+        return
+    if screenshot.get("shortcut_record_f2_migrated"):
+        return
+    for key in ("hotkey_record", "editor_record"):
+        if str(screenshot.get(key) or "").strip().upper() == "CTRL+SHIFT+R":
+            screenshot[key] = "F2"
+    screenshot["shortcut_record_f2_migrated"] = True
 
 def _deep_update(d, u):
     if not isinstance(u, dict):

@@ -508,8 +508,11 @@ class _SessionRuntime:
         self.plan_question_card = None
         self.plan_question_action = None
         self.plan_question_session_id = ""
+        self.question_timeout_action = None
+        self.question_timeout_seconds = 0
         self.approval_card = None
         self.approval_entry = None
+        self.approval_timeout_entry = None
         self.active_run_id = None
         self.active_run_session_id = None
         self.active_step_id = None
@@ -553,6 +556,16 @@ class _SessionRuntime:
         self.stream_timer.timeout.connect(
             lambda sid=self.session_id:
             page._flush_session_chunks(sid))
+        self.approval_timer = QTimer(page)
+        self.approval_timer.setSingleShot(True)
+        self.approval_timer.timeout.connect(
+            lambda sid=self.session_id:
+            page._on_session_approval_timeout(sid))
+        self.question_timer = QTimer(page)
+        self.question_timer.setSingleShot(True)
+        self.question_timer.timeout.connect(
+            lambda sid=self.session_id:
+            page._on_session_question_timeout(sid))
 
 
 def _session_runtime_property(field):
@@ -5166,6 +5179,24 @@ class AIChatSettingsDialog(QDialog):
             "开启后 Cookie 和网页缓存保存在本机；"
             "公共电脑建议关闭。")
         agent_lo.addWidget(self.browser_persist_session)
+        agent_form = make_form()
+        self.approval_timeout = QSpinBox()
+        self.approval_timeout.setRange(0, 86400)
+        self.approval_timeout.setSingleStep(30)
+        self.approval_timeout.setSuffix(" 秒")
+        self.approval_timeout.setSpecialValueText("不超时")
+        self.approval_timeout.setMinimumHeight(CONTROL_HEIGHT)
+        self.approval_timeout.setToolTip(
+            "无人值守时等待人工确认的最长时间（包括工具审批和提问）；"
+            "超时后不执行该操作，自动暂停任务并保留检查点。")
+        agent_form.addRow("人工确认等待超时", self.approval_timeout)
+        self.approval_timeout_hint = make_hint(
+            "等待用户确认或回答超过该时间后不执行该操作，并自动暂停任务"
+            "保留检查点，可在任务记录中恢复；0 表示一直等待。",
+            "approvalTimeoutHint",
+        )
+        agent_form.addRow("", self.approval_timeout_hint)
+        agent_lo.addLayout(agent_form)
         self._load_agent_fields()
         body_lo.addWidget(agent_card)
 
@@ -5271,6 +5302,11 @@ class AIChatSettingsDialog(QDialog):
     def _load_agent_fields(self):
         self.browser_persist_session.setChecked(
             bool(self._settings.get("browser_persist_session", False)))
+        self.approval_timeout.setValue(max(0, min(
+            86400,
+            self._safe_int(
+                self._settings.get("ai_approval_timeout_seconds"), 0),
+        )))
 
     def _set_advanced_expanded(self, expanded):
         expanded = bool(expanded)
@@ -5632,6 +5668,8 @@ class AIChatSettingsDialog(QDialog):
             "ai_active_profile": self._editing_profile_id,
             "browser_persist_session": (
                 self.browser_persist_session.isChecked()),
+            "ai_approval_timeout_seconds": int(
+                self.approval_timeout.value()),
         }
         return values
 
@@ -5732,6 +5770,8 @@ class AIChatPage(QWidget):
         "plan_question_session_id")
     _approval_card = _session_runtime_property("approval_card")
     _approval_entry = _session_runtime_property("approval_entry")
+    _approval_timeout_entry = _session_runtime_property(
+        "approval_timeout_entry")
     _active_agent_run_id = _session_runtime_property(
         "active_run_id")
     _active_agent_run_session_id = _session_runtime_property(
@@ -6515,12 +6555,22 @@ class AIChatPage(QWidget):
             ))
 
     def _pending_action_is_elsewhere(self):
-        return bool(
+        if not (
             self._pending_action is not None
             and self._pending_action_session_id
             and self._pending_action_session_id
             != self._current_session_id
-        )
+        ):
+            return False
+        runtime = self._session_runtimes.get(
+            str(self._pending_action_session_id or ""))
+        if (
+            runtime is not None
+            and runtime.paused_run_id
+            and not runtime.active_run_id
+        ):
+            return False
+        return True
 
     def _on_composer_text_changed(self):
         self._sync_send_enabled()
@@ -7718,6 +7768,9 @@ class AIChatPage(QWidget):
             != self._current_session_id
         ):
             return None
+        runtime = self._session_runtime()
+        if runtime.paused_run_id and not runtime.active_run_id:
+            return None
         if action.name == "ask_user_question":
             return self._present_plan_question(action)
         text = (
@@ -7923,6 +7976,8 @@ class AIChatPage(QWidget):
             return
         if option_index not in {1, 2}:
             return
+        self._clear_approval_timeout(
+            str(entry.get("session_id") or ""), entry)
         approved = option_index == 1
         answer_text = "允许执行" if approved else "拒绝执行"
         browser_context = str(
@@ -7983,6 +8038,8 @@ class AIChatPage(QWidget):
             or entry.get("action") is not action
         ):
             return False
+        self._clear_approval_timeout(
+            str(entry.get("session_id") or ""), entry)
         message = "用户停止了等待确认的工具操作。"
         self._record_agent_approval(
             action.title,
@@ -8026,6 +8083,266 @@ class AIChatPage(QWidget):
         )
         self._dispatch_agent_decision(decision)
         return True
+
+    _APPROVAL_TIMEOUT_MAX_SECONDS = 86400
+
+    def _approval_timeout_seconds(self):
+        try:
+            value = int(
+                self._settings.get(
+                    "ai_approval_timeout_seconds", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            value = 0
+        return max(0, min(self._APPROVAL_TIMEOUT_MAX_SECONDS, value))
+
+    def _schedule_approval_timeout(self, entry, session_id):
+        timeout = self._approval_timeout_seconds()
+        entry["approval_timeout_seconds"] = timeout
+        runtime = self._session_runtime(session_id)
+        runtime.approval_timer.stop()
+        runtime.approval_timeout_entry = entry if timeout > 0 else None
+        if timeout > 0:
+            runtime.approval_timer.start(timeout * 1000)
+
+    def _clear_approval_timeout(self, session_id, entry=None):
+        runtime = self._session_runtimes.get(str(session_id or ""))
+        if runtime is None:
+            return
+        if entry is None or runtime.approval_timeout_entry is entry:
+            runtime.approval_timer.stop()
+            runtime.approval_timeout_entry = None
+
+    def _on_session_approval_timeout(self, session_id):
+        if self._closing:
+            return
+        session_id = str(session_id or "")
+        runtime = self._session_runtimes.get(session_id)
+        if runtime is None or runtime.approval_timeout_entry is None:
+            return
+        entry = runtime.approval_timeout_entry
+        self._run_in_session_runtime(
+            session_id,
+            self._handle_approval_timeout,
+            session_id,
+            entry,
+        )
+
+    def _handle_approval_timeout(self, session_id, entry):
+        if self._closing or not isinstance(entry, dict):
+            return
+        runtime = self._session_runtime(session_id)
+        action = entry.get("action")
+        if (
+            action is None
+            or runtime.approval_timeout_entry is not entry
+            or self._agent.current_action is not action
+        ):
+            if runtime.approval_timeout_entry is entry:
+                runtime.approval_timer.stop()
+                runtime.approval_timeout_entry = None
+            return
+        runtime.approval_timer.stop()
+        runtime.approval_timeout_entry = None
+        timeout = int(entry.get("approval_timeout_seconds") or 0)
+        self._host_action_queue = [
+            item for item in self._host_action_queue
+            if item is not entry
+        ]
+        if runtime.approval_entry is entry:
+            self._remove_approval_card()
+            runtime.approval_entry = None
+        self._discard_host_action_trace(entry)
+        if (
+            str(self._host_action_session_id or "") == session_id
+            and str(self._host_action_call_id or "")
+            == str(getattr(action, "call_id", "") or "")
+        ):
+            self._host_action_session_id = None
+            self._host_action_call_id = ""
+        risk_level = self._action_risk_level(
+            action, entry.get("risk_level"))
+        autonomy = str(
+            entry.get("autonomy") or AUTONOMY_STANDARD)
+        message = (
+            "等待确认超时（{} 秒），该操作未执行；"
+            "任务已暂停并可稍后恢复。".format(timeout)
+        )
+        self._record_agent_approval(
+            action.title,
+            AgentApprovalStatus.TIMED_OUT,
+            details={
+                "description": action.description,
+                "browser_context": str(
+                    entry.get("browser_context") or ""),
+                "risk_level": risk_level,
+                "autonomy": autonomy,
+                "reason": "approval_timeout",
+                "timeout_seconds": timeout,
+            },
+        )
+        run_id = self._active_agent_run_id
+        if run_id:
+            self._store.add_agent_event(
+                run_id,
+                "host_action_approval_timed_out",
+                message,
+                step_id=self._active_agent_step_id,
+                payload={
+                    "tool": action.name,
+                    "risk_level": risk_level,
+                    "autonomy": autonomy,
+                    "timeout_seconds": timeout,
+                },
+            )
+            self._save_agent_checkpoint(run_id)
+            self._store.update_agent_run_status(
+                run_id,
+                AgentRunStatus.PAUSED.value,
+                error=message,
+            )
+            self._store.add_agent_event(
+                run_id,
+                "approval_timeout_paused",
+                message,
+                payload=self._agent.budget_snapshot(),
+            )
+            runtime.paused_run_id = run_id
+            session = self._store.session(session_id)
+            if session is not None:
+                try:
+                    self._store.add_message(
+                        session_id, "assistant", message)
+                except ValueError:
+                    pass
+        self._invalidate_agent_callbacks()
+        runtime.active_run_id = None
+        runtime.active_run_session_id = None
+        runtime.active_step_id = None
+        runtime.active_plan_item_id = None
+        runtime.pause_requested = False
+        runtime.final_answer_fallback_requested = False
+        runtime.final_answer_fallback_active = False
+        self._set_busy(False)
+        if session_id == str(self._current_session_id or ""):
+            self._append_tool_trace(message, "error")
+            self._update_model_status("任务已暂停：等待确认超时")
+            self._reload_sessions(self._current_session_id)
+            self._scroll_to_bottom(force=True)
+        self._start_next_host_action()
+
+    def _schedule_question_timeout(self, action, session_id):
+        timeout = self._approval_timeout_seconds()
+        runtime = self._session_runtime(session_id)
+        runtime.question_timer.stop()
+        runtime.question_timeout_action = (
+            action if timeout > 0 else None)
+        runtime.question_timeout_seconds = timeout if timeout > 0 else 0
+        if timeout > 0:
+            runtime.question_timer.start(timeout * 1000)
+
+    def _clear_question_timeout(self, session_id, action=None):
+        runtime = self._session_runtimes.get(str(session_id or ""))
+        if runtime is None:
+            return
+        if action is None or runtime.question_timeout_action is action:
+            runtime.question_timer.stop()
+            runtime.question_timeout_action = None
+            runtime.question_timeout_seconds = 0
+
+    def _on_session_question_timeout(self, session_id):
+        if self._closing:
+            return
+        session_id = str(session_id or "")
+        runtime = self._session_runtimes.get(session_id)
+        if runtime is None or runtime.question_timeout_action is None:
+            return
+        self._run_in_session_runtime(
+            session_id,
+            self._handle_question_timeout,
+            session_id,
+        )
+
+    def _handle_question_timeout(self, session_id):
+        if self._closing:
+            return
+        runtime = self._session_runtime(session_id)
+        action = runtime.question_timeout_action
+        if (
+            action is None
+            or self._agent.current_action is not action
+            or action.name != "ask_user_question"
+        ):
+            runtime.question_timer.stop()
+            runtime.question_timeout_action = None
+            runtime.question_timeout_seconds = 0
+            return
+        timeout = int(runtime.question_timeout_seconds or 0)
+        runtime.question_timer.stop()
+        runtime.question_timeout_action = None
+        runtime.question_timeout_seconds = 0
+        card = runtime.plan_question_card
+        if card is not None:
+            try:
+                self._release_chat_widget_pin(card)
+                card.hide()
+                card.setParent(None)
+                card.deleteLater()
+            except RuntimeError:
+                pass
+        runtime.plan_question_card = None
+        runtime.plan_question_action = None
+        runtime.plan_question_session_id = ""
+        message = (
+            "等待回答超时（{} 秒），任务已暂停并可稍后恢复。".format(
+                timeout)
+        )
+        run_id = self._active_agent_run_id
+        if run_id:
+            self._store.add_agent_event(
+                run_id,
+                "question_timed_out",
+                message,
+                step_id=self._active_agent_step_id,
+                payload={
+                    "timeout_seconds": timeout,
+                    "question": str(
+                        action.arguments.get("question") or "")
+                    if isinstance(action.arguments, dict) else "",
+                },
+            )
+            self._save_agent_checkpoint(run_id)
+            self._store.update_agent_run_status(
+                run_id,
+                AgentRunStatus.PAUSED.value,
+                error=message,
+            )
+            self._store.add_agent_event(
+                run_id,
+                "question_timeout_paused",
+                message,
+                payload=self._agent.budget_snapshot(),
+            )
+            runtime.paused_run_id = run_id
+            if self._store.session(session_id) is not None:
+                try:
+                    self._store.add_message(
+                        session_id, "assistant", message)
+                except ValueError:
+                    pass
+        self._invalidate_agent_callbacks()
+        runtime.active_run_id = None
+        runtime.active_run_session_id = None
+        runtime.active_step_id = None
+        runtime.active_plan_item_id = None
+        runtime.pause_requested = False
+        runtime.final_answer_fallback_requested = False
+        runtime.final_answer_fallback_active = False
+        self._set_busy(False)
+        if session_id == str(self._current_session_id or ""):
+            self._append_tool_trace(message, "error")
+            self._update_model_status("任务已暂停：等待回答超时")
+            self._reload_sessions(self._current_session_id)
+            self._scroll_to_bottom(force=True)
 
     def _present_plan_question(self, action):
         if (
@@ -8096,6 +8413,8 @@ class AIChatPage(QWidget):
             != self._current_session_id
         ):
             return
+        self._clear_question_timeout(
+            self._current_session_id, action)
         if not isinstance(answer, dict):
             answer = {"kind": "skip"}
         kind = str(answer.get("kind") or "").strip()
@@ -9213,6 +9532,10 @@ class AIChatPage(QWidget):
         worker.chunk.connect(
             lambda text, sid=session_id:
             self._run_in_session_runtime(sid, self._on_chunk, text))
+        worker.restarted.connect(
+            lambda text, sid=session_id:
+            self._run_in_session_runtime(
+                sid, self._on_stream_restarted, text))
         worker.tool_calls.connect(
             lambda calls, sid=session_id:
             self._run_in_session_runtime(
@@ -10039,6 +10362,8 @@ class AIChatPage(QWidget):
 
     def _execute_internal_agent_action(self, action, trace):
         if action.name == "ask_user_question":
+            self._schedule_question_timeout(
+                action, self._agent.session_id)
             self._present_plan_question(action)
             return
         if action.name == "submit_completion_report":
@@ -10343,6 +10668,8 @@ class AIChatPage(QWidget):
     def _cancel_waiting_plan_question(
             self, action, message="用户取消了等待中的提问。"):
         text = str(message or "用户取消了等待中的提问。")
+        self._clear_question_timeout(
+            self._current_session_id, action)
         if (
             self._plan_question_action is action
             and self._plan_question_card is not None
@@ -11358,16 +11685,46 @@ class AIChatPage(QWidget):
         paused = self._store.latest_resumable_agent_run(session_id)
         if paused is None:
             return
+        interrupted_message = "用户已开始新任务，原暂停任务不再恢复。"
         self._store.update_agent_run_status(
             paused.id,
             AgentRunStatus.CANCELLED.value,
-            error="用户已开始新任务。",
+            error=interrupted_message,
         )
         self._store.add_agent_event(
             paused.id,
             "run_superseded",
-            "用户开始了新的任务，原暂停任务不再恢复。",
+            interrupted_message,
         )
+        plan = paused.plan
+        for item in (plan.items if plan is not None else ()):
+            if item.status == AgentPlanItemStatus.RUNNING.value:
+                plan = finish_plan_item(
+                    plan,
+                    item.id,
+                    AgentPlanItemStatus.FAILED.value,
+                    interrupted_message,
+                )
+        if plan is not None and plan is not paused.plan:
+            self._store.set_agent_run_plan(paused.id, plan)
+        for step in self._store.agent_steps(paused.id):
+            status = getattr(step.status, "value", step.status)
+            if status in {
+                AgentStepStatus.RUNNING.value,
+                AgentStepStatus.WAITING_APPROVAL.value,
+            }:
+                self._store.finish_agent_step(
+                    step.id,
+                    AgentStepStatus.INTERRUPTED.value,
+                    message=interrupted_message,
+                    observation={"interrupted": True},
+                )
+                self._store.add_agent_event(
+                    paused.id,
+                    "step_interrupted",
+                    interrupted_message,
+                    step_id=step.id,
+                )
         if paused.id == self._paused_agent_run_id:
             self._paused_agent_run_id = None
 
@@ -11662,6 +12019,9 @@ class AIChatPage(QWidget):
             action is not None
             and action_session == self._current_session_id
         )
+        runtime = self._session_runtime()
+        if runtime.paused_run_id and not runtime.active_run_id:
+            action_here = False
         if action_here:
             self._set_busy(
                 True,
@@ -11795,6 +12155,22 @@ class AIChatPage(QWidget):
             and not self._stream_timer.isActive()
         ):
             self._stream_timer.start()
+
+    def _on_stream_restarted(self, text):
+        if self._closing:
+            return
+        self._stream_timer.stop()
+        self._pending_chunks = ""
+        prefix = str(text or "")
+        self._stream_text = prefix
+        visible = (
+            not self._active_agent_run_id
+            or self._active_run_is_visible()
+        )
+        if visible and self._assistant_bubble is not None:
+            self._assistant_bubble.set_content(prefix)
+            self._assistant_bubble.set_streaming(True)
+            self._scroll_to_bottom()
 
     def _on_tool_calls(self, calls):
         if self._closing:
@@ -12523,7 +12899,7 @@ class AIChatPage(QWidget):
             requires_confirmation=action.requires_confirmation,
             risk_level=risk_level,
         )
-        self._host_action_queue.append({
+        entry = {
             "session_id": session_id,
             "action": action,
             "trace": trace,
@@ -12534,7 +12910,11 @@ class AIChatPage(QWidget):
             "risk_level": risk_level,
             "approval_required": needs_approval,
             "approval_wait_recorded": False,
-        })
+            "approval_timeout_seconds": 0,
+        }
+        if needs_approval:
+            self._schedule_approval_timeout(entry, session_id)
+        self._host_action_queue.append(entry)
         self._save_agent_checkpoint()
         self._start_next_host_action()
 
@@ -12557,6 +12937,7 @@ class AIChatPage(QWidget):
                 )
                 or runtime.agent.current_action is not action
             ):
+                self._clear_approval_timeout(session_id, entry)
                 continue
             requires_confirmation = bool(
                 entry.get("approval_required"))
@@ -12732,16 +13113,21 @@ class AIChatPage(QWidget):
 
     def _cancel_queued_host_action(
             self, session_id, action):
-        before = len(self._host_action_queue)
-        self._host_action_queue = [
+        matched = [
             entry for entry in self._host_action_queue
-            if not (
+            if (
                 str(entry.get("session_id") or "") == session_id
                 and entry.get("action") is action
             )
         ]
-        if len(self._host_action_queue) == before:
+        if not matched:
             return False
+        for entry in matched:
+            self._clear_approval_timeout(session_id, entry)
+        self._host_action_queue = [
+            entry for entry in self._host_action_queue
+            if entry not in matched
+        ]
         message = "用户停止了排队中的工具操作。"
         self._finish_agent_step(
             AgentStepStatus.CANCELLED,
@@ -13329,6 +13715,11 @@ class AIChatPage(QWidget):
         runtime.pending_chunks = ""
         runtime.stream_text = ""
         runtime.pending_tool_calls = []
+        runtime.approval_timer.stop()
+        runtime.approval_timeout_entry = None
+        runtime.question_timer.stop()
+        runtime.question_timeout_action = None
+        runtime.question_timeout_seconds = 0
         runtime.pause_requested = False
         runtime.paused_run_id = None
         runtime.active_run_id = None
@@ -13403,6 +13794,12 @@ class AIChatPage(QWidget):
         self._host_action_queue = []
         self._host_action_session_id = None
         self._host_action_call_id = ""
+        for runtime in self._session_runtimes.values():
+            runtime.approval_timer.stop()
+            runtime.approval_timeout_entry = None
+            runtime.question_timer.stop()
+            runtime.question_timeout_action = None
+            runtime.question_timeout_seconds = 0
         for session_id in list(self._session_runtimes):
             if session_id != current_session_id:
                 self._interrupt_background_runtime(session_id)

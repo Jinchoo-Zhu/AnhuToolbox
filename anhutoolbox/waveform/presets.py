@@ -272,7 +272,7 @@ def normalize_waveform_config(raw: Any = None) -> dict[str, Any]:
         "y_axis_visible": cfg["y_axis_visible"],
     }
     default_plot = {
-        "channels": None,
+        "channels": [],
         "auto_y": True,
         "y_decimals": 3,
         "y_axis_visible": True,
@@ -286,6 +286,16 @@ def normalize_waveform_config(raw: Any = None) -> dict[str, Any]:
             plots.append(dict(legacy_plot))
         else:
             plots.append(dict(default_plot))
+    # 多图布局下每个图默认不选任何 Y 轴，直到用户在右键菜单中为
+    # 该图单独勾选；单图模式保留旧版“默认显示全部通道”的行为。
+    if cfg["plot_layout"] == PLOT_LAYOUT_SINGLE:
+        for plot in plots[1:]:
+            if plot["channels"] is None:
+                plot["channels"] = []
+    else:
+        for plot in plots:
+            if plot["channels"] is None:
+                plot["channels"] = []
     cfg["plots"] = plots
     cfg["auto_y"] = plots[0]["auto_y"]
     cfg["y_decimals"] = plots[0]["y_decimals"]

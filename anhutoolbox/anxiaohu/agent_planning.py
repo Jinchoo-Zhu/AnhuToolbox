@@ -231,7 +231,11 @@ def completion_report_validation_error(plan, report, execution_steps):
     """核对报告是否覆盖计划，并确认引用的是真实成功步骤。"""
 
     if plan is None:
-        return "当前任务没有可核对的显式计划，不能提交完成报告。"
+        return (
+            "当前任务没有可核对的显式计划，不能提交完成报告；"
+            "请直接依据已有工具证据给出最终答复，"
+            "不要为提交报告临时补建计划。"
+        )
     expected = {
         _normalized_criterion(value): str(value)
         for value in plan.acceptance_criteria
@@ -668,6 +672,8 @@ def _step_recovery_key(step):
             str(arguments.get("process_id") or "").strip(),
             str(arguments.get("command") or "").strip(),
         )
+    if name in {"submit_completion_report", "update_task_plan"}:
+        return (name,)
     try:
         serialized = json.dumps(
             arguments, ensure_ascii=False, sort_keys=True,

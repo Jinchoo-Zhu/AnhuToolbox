@@ -4,6 +4,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import ssl
 import threading
 
 import httpx
@@ -58,6 +59,8 @@ SYSTEM_PROMPT = (
     "建立明确目标、验收标准和执行步骤。每项计划必须关联稍后实际"
     "调用的工具；不要为简单问答或单步操作建立计划。计划状态由宿主"
     "根据真实工具结果更新，你不得自行宣称未返回的步骤已经成功。"
+    "没有显式计划时不要调用 submit_completion_report，"
+    "也不要在任务完成后临时补建计划；"
     "准备结束有显式计划的任务前，必须调用 submit_completion_report "
     "逐条核对计划的全部验收标准；passed 项只能引用本次任务中真实成功的"
     "步骤 ID（宿主工具结果中返回的 step_id），"
@@ -88,9 +91,14 @@ SYSTEM_PROMPT = (
     "用户未单独选择项目文件夹时，宿主会自动提供一个真实的默认工作区；"
     "完全权限下也可以访问工作区外路径；"
     "只有在当前对话允许时才能通过 shell_run 执行 PowerShell 命令。"
+    "常规文件写入或修改后的核验优先使用 workspace_read/workspace_list，"
+    "不要为此额外调用 shell_run。"
     "所有路径和命令边界均由宿主强制执行和确认，"
     "不得声称绕过了权限限制。执行修改或命令后应检查结果，"
     "不要凭空宣称测试通过。"
+    "如果某个工具操作被用户拒绝或未获得授权，不要自动重复同一操作"
+    "或反复发起相同的确认请求；应如实说明该操作未获得执行授权、"
+    "任务当前未完成，并在用户明确指示前停止重试。"
     "较早对话可能以状态摘要呈现；应保留其中的用户目标、已完成事项、"
     "关键路径和未完成事项，并从当前状态继续，不要重启已完成的步骤。"
     "收到 PDF、Word、PowerPoint 或文本附件时，提取出的正文就是"
@@ -120,6 +128,11 @@ _MAX_ERROR_CHARS = 4_000
 _MAX_AUTO_CONTINUATIONS = 2
 _RETRYABLE_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 _RETRY_DELAYS = (0.4, 1.0)
+_RETRYABLE_REQUEST_ERRORS = (
+    httpx.TransportError,
+    ssl.SSLError,
+    ConnectionError,
+)
 
 
 @contextmanager
@@ -140,7 +153,7 @@ def _open_stream_with_retry(
                 entered = True
                 yield response
             return
-        except httpx.TransportError:
+        except _RETRYABLE_REQUEST_ERRORS:
             if (
                 entered
                 or cancel.is_set()
@@ -682,6 +695,7 @@ def build_system_prompt(
 
 class AIChatWorker(QThread):
     chunk = Signal(str)
+    restarted = Signal(str)
     tool_calls = Signal(object)
     completed = Signal(str)
     cancelled = Signal(str)
@@ -812,82 +826,145 @@ class AIChatWorker(QThread):
                 for continuation_round in range(
                         _MAX_AUTO_CONTINUATIONS + 1):
                     payload["messages"] = request_messages
-                    self._tool_parts = {}
                     attempts = 0
                     while attempts < 3:
                         attempts += 1
-                        with _open_stream_with_retry(
-                            client,
-                            endpoint_url(config.base_url),
-                            headers=headers,
-                            payload=payload,
-                            cancel=self._cancel,
-                        ) as response:
-                            if response.status_code >= 400:
-                                body = self._error_body(response)
-                                detail = body.strip() or response.reason_phrase
-                                lower_detail = detail.lower()
-                                if (
-                                    "reasoning_effort" in payload
-                                    and response.status_code in (400, 422)
-                                    and any(
-                                        marker in lower_detail
-                                        for marker in (
-                                            "reasoning_effort",
-                                            "unknown parameter",
-                                            "unsupported parameter",
-                                            "unrecognized",
+                        self._tool_parts = {}
+                        attempt_prefix = self._partial_text()
+                        stream_started = False
+                        try:
+                            with _open_stream_with_retry(
+                                client,
+                                endpoint_url(config.base_url),
+                                headers=headers,
+                                payload=payload,
+                                cancel=self._cancel,
+                            ) as response:
+                                stream_started = True
+                                if response.status_code >= 400:
+                                    body = self._error_body(response)
+                                    detail = body.strip() or response.reason_phrase
+                                    lower_detail = detail.lower()
+                                    if (
+                                        "reasoning_effort" in payload
+                                        and response.status_code in (400, 422)
+                                        and any(
+                                            marker in lower_detail
+                                            for marker in (
+                                                "reasoning_effort",
+                                                "unknown parameter",
+                                                "unsupported parameter",
+                                                "unrecognized",
+                                            )
                                         )
-                                    )
-                                ):
-                                    payload.pop("reasoning_effort", None)
-                                    continue
-                                if (
-                                    "tools" in payload
-                                    and response.status_code in (400, 422)
-                                    and any(
-                                        marker in lower_detail
-                                        for marker in (
-                                            "tool_choice",
-                                            "tools",
-                                            "function calling",
-                                            "function-calling",
-                                            "unsupported parameter",
+                                    ):
+                                        payload.pop("reasoning_effort", None)
+                                        continue
+                                    if (
+                                        "tools" in payload
+                                        and response.status_code in (400, 422)
+                                        and any(
+                                            marker in lower_detail
+                                            for marker in (
+                                                "tool_choice",
+                                                "tools",
+                                                "function calling",
+                                                "function-calling",
+                                                "unsupported parameter",
+                                            )
                                         )
-                                    )
-                                ):
-                                    payload.pop("tools", None)
-                                    payload.pop("tool_choice", None)
-                                    continue
-                                if (
-                                    response.status_code
-                                    in _RETRYABLE_STATUS_CODES
-                                    and attempts <= len(_RETRY_DELAYS)
-                                ):
-                                    if self._cancel.wait(
-                                            _RETRY_DELAYS[attempts - 1]):
+                                    ):
+                                        payload.pop("tools", None)
+                                        payload.pop("tool_choice", None)
+                                        continue
+                                    if (
+                                        response.status_code
+                                        in _RETRYABLE_STATUS_CODES
+                                        and attempts <= len(_RETRY_DELAYS)
+                                    ):
+                                        if self._cancel.wait(
+                                                _RETRY_DELAYS[attempts - 1]):
+                                            self._finish_cancelled()
+                                            return
+                                        continue
+                                    raise RuntimeError(
+                                        "API 返回 {}：{}".format(
+                                            response.status_code, detail))
+                                content_type = response.headers.get(
+                                    "content-type", "").lower()
+                                if "text/event-stream" not in content_type:
+                                    raw = bytes(response.read())
+                                    data = json.loads(raw.decode("utf-8"))
+                                    text = extract_response_text(data)
+                                    calls = extract_tool_calls(data)
+                                    finish_reason = extract_finish_reason(data)
+                                    if not text and not calls:
+                                        raise RuntimeError("模型没有返回文本内容")
+                                    if self._cancel.is_set():
                                         self._finish_cancelled()
                                         return
-                                    continue
-                                raise RuntimeError(
-                                    "API 返回 {}：{}".format(
-                                        response.status_code, detail))
-                            content_type = response.headers.get(
-                                "content-type", "").lower()
-                            if "text/event-stream" not in content_type:
-                                raw = bytes(response.read())
-                                data = json.loads(raw.decode("utf-8"))
-                                text = extract_response_text(data)
-                                calls = extract_tool_calls(data)
-                                finish_reason = extract_finish_reason(data)
-                                if not text and not calls:
-                                    raise RuntimeError("模型没有返回文本内容")
+                                    if text:
+                                        self._append_chunk(text)
+                                    calls = calls or self._normalised_tool_calls()
+                                    next_messages = self._continuation_messages(
+                                        request_messages,
+                                        finish_reason,
+                                        calls,
+                                        continuation_round,
+                                    )
+                                    if next_messages is not None:
+                                        request_messages = next_messages
+                                        break
+                                    if finish_reason == "length":
+                                        self._append_chunk(
+                                            self._truncation_notice())
+                                    if calls:
+                                        self.tool_calls.emit(calls)
+                                    self.completed.emit(self._partial_text())
+                                    return
+
+                                finished = False
+                                finish_reason = ""
+                                for raw_line in response.iter_lines():
+                                    if self._cancel.is_set():
+                                        self._finish_cancelled()
+                                        return
+                                    line = raw_line.strip()
+                                    if not line or line.startswith(":"):
+                                        continue
+                                    if line.startswith("data:"):
+                                        line = line[5:].strip()
+                                    if line == "[DONE]":
+                                        finished = True
+                                        break
+                                    try:
+                                        data = json.loads(line)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    choices = data.get("choices")
+                                    if isinstance(choices, list) and choices:
+                                        choice = choices[0]
+                                        if not isinstance(choice, dict):
+                                            continue
+                                        delta = choice.get("delta")
+                                        if isinstance(delta, dict):
+                                            self._append_tool_delta(
+                                                delta.get("tool_calls"))
+                                        reason = choice.get("finish_reason")
+                                        if reason:
+                                            finish_reason = str(reason)
+                                    text = extract_response_text(data)
+                                    if text:
+                                        self._append_chunk(text)
                                 if self._cancel.is_set():
                                     self._finish_cancelled()
                                     return
-                                if text:
-                                    self._append_chunk(text)
-                                calls = calls or self._normalised_tool_calls()
+                                text = self._partial_text()
+                                calls = self._normalised_tool_calls()
+                                if not text and not calls:
+                                    raise RuntimeError(
+                                        "模型没有返回文本内容"
+                                        + ("（流已结束）" if finished else ""))
                                 next_messages = self._continuation_messages(
                                     request_messages,
                                     finish_reason,
@@ -904,65 +981,26 @@ class AIChatWorker(QThread):
                                     self.tool_calls.emit(calls)
                                 self.completed.emit(self._partial_text())
                                 return
-
-                            finished = False
-                            finish_reason = ""
-                            for raw_line in response.iter_lines():
-                                if self._cancel.is_set():
-                                    self._finish_cancelled()
-                                    return
-                                line = raw_line.strip()
-                                if not line or line.startswith(":"):
-                                    continue
-                                if line.startswith("data:"):
-                                    line = line[5:].strip()
-                                if line == "[DONE]":
-                                    finished = True
-                                    break
-                                try:
-                                    data = json.loads(line)
-                                except json.JSONDecodeError:
-                                    continue
-                                choices = data.get("choices")
-                                if isinstance(choices, list) and choices:
-                                    choice = choices[0]
-                                    if not isinstance(choice, dict):
-                                        continue
-                                    delta = choice.get("delta")
-                                    if isinstance(delta, dict):
-                                        self._append_tool_delta(
-                                            delta.get("tool_calls"))
-                                    reason = choice.get("finish_reason")
-                                    if reason:
-                                        finish_reason = str(reason)
-                                text = extract_response_text(data)
-                                if text:
-                                    self._append_chunk(text)
+                        except _RETRYABLE_REQUEST_ERRORS:
+                            if not stream_started:
+                                raise
                             if self._cancel.is_set():
                                 self._finish_cancelled()
                                 return
-                            text = self._partial_text()
-                            calls = self._normalised_tool_calls()
-                            if not text and not calls:
-                                raise RuntimeError(
-                                    "模型没有返回文本内容"
-                                    + ("（流已结束）" if finished else ""))
-                            next_messages = self._continuation_messages(
-                                request_messages,
-                                finish_reason,
-                                calls,
-                                continuation_round,
-                            )
-                            if next_messages is not None:
-                                request_messages = next_messages
-                                break
-                            if finish_reason == "length":
-                                self._append_chunk(
-                                    self._truncation_notice())
-                            if calls:
-                                self.tool_calls.emit(calls)
-                            self.completed.emit(self._partial_text())
-                            return
+                            if attempts < 3:
+                                if (
+                                    len(self._partial_text())
+                                    > len(attempt_prefix)
+                                ):
+                                    with self._state_lock:
+                                        self._partial = attempt_prefix
+                                    self.restarted.emit(attempt_prefix)
+                                if self._cancel.wait(
+                                        _RETRY_DELAYS[attempts - 1]):
+                                    self._finish_cancelled()
+                                    return
+                                continue
+                            raise
                     else:
                         continue
                     # A continuation was prepared; issue the next request.

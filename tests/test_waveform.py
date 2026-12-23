@@ -107,6 +107,22 @@ class WaveformConfigTests(unittest.TestCase):
         cfg = normalize_waveform_config({"view_mode": "split"})
         self.assertEqual(cfg["view_mode"], "log")
 
+    def test_multi_plot_layout_defaults_to_independent_empty_channels(self):
+        cfg = normalize_waveform_config({
+            "plot_layout": "quad",
+            "plots": [{"channels": None} for _index in range(4)],
+        })
+        self.assertEqual(
+            [plot["channels"] for plot in cfg["plots"]],
+            [[], [], [], []],
+        )
+        single = normalize_waveform_config({})
+        self.assertIsNone(single["plots"][0]["channels"])
+        self.assertEqual(
+            [plot["channels"] for plot in single["plots"][1:]],
+            [[], [], []],
+        )
+
     def test_parser_signature_changes_only_for_parser_options(self):
         base = normalize_waveform_config({"protocol": "firewater"})
         changed_ui = normalize_waveform_config({
@@ -409,6 +425,37 @@ class WaveformSessionTests(unittest.TestCase):
             self.assertEqual(stats["buffer_points"], 0)
             # channel metadata survives clear
             self.assertEqual(len(session.channel_meta()), 2)
+        finally:
+            session.cleanup()
+
+    def test_saved_channel_metadata_does_not_add_extra_channels(self):
+        cfg = normalize_waveform_config({
+            "protocol": "firewater",
+            "channel_groups": {
+                "": [
+                    {"name": f"CH{index + 1}", "color": "#0078D4"}
+                    for index in range(11)
+                ],
+            },
+        })
+        session = WaveformSession(cfg)
+        try:
+            self.assertEqual(session.stats()["channels"], 0)
+            session.feed(b"1,2,3,4\n")
+            self.assertEqual(session.stats()["channels"], 4)
+            self.assertEqual(
+                [meta["name"] for meta in session.channel_meta()],
+                ["CH1", "CH2", "CH3", "CH4"],
+            )
+            self.assertEqual(
+                session.latest_values(), [1.0, 2.0, 3.0, 4.0])
+            session.feed(b"1,2,3,4,5,6,7,8,9,10,11\n")
+            self.assertEqual(session.stats()["channels"], 11)
+            session.clear()
+            session.feed(b"1,2,3,4\n")
+            self.assertEqual(session.stats()["channels"], 4)
+            self.assertEqual(
+                len(session.channel_meta()), 4)
         finally:
             session.cleanup()
 
@@ -975,6 +1022,63 @@ class WaveformPageTests(unittest.TestCase):
         finally:
             if page2 is not None:
                 self._dispose(page2)
+            self._dispose(page)
+
+    def test_multi_plot_defaults_empty_and_menu_marks_selected_channels(self):
+        page = self._page()
+        try:
+            page.session.feed(
+                "".join("1,2,3,4\n" for _index in range(40)).encode())
+            page.refresh()
+            self.assertIsNone(page.plot.channel_indices())
+
+            page.set_plot_layout("quad")
+            APP.processEvents()
+            for index in range(4):
+                plot = page._plots[index]
+                self.assertEqual(plot.channel_indices(), [])
+                plot.grab()
+                self.assertEqual(
+                    plot.last_render_info["visible_channels"], [])
+
+            plot1 = page._plots[1]
+            menu = plot1._create_context_menu()
+            y_menu = next(
+                action.menu() for action in menu.actions()
+                if action.text() == "Y轴")
+            summary = next(
+                action for action in y_menu.actions()
+                if not action.isEnabled())
+            self.assertIn("未选择 Y 轴", summary.text())
+            ch1_action = next(
+                action for action in y_menu.actions()
+                if action.data() == 0)
+            self.assertFalse(ch1_action.isChecked())
+            ch1_action.trigger()
+            APP.processEvents()
+            self.assertTrue(ch1_action.isChecked())
+            self.assertEqual(plot1.channel_indices(), [0])
+            self.assertIn("CH1", summary.text())
+            self.assertEqual(page._plots[0].channel_indices(), [])
+
+            menu2 = plot1._create_context_menu()
+            y_menu2 = next(
+                action.menu() for action in menu2.actions()
+                if action.text() == "Y轴")
+            all_action = next(
+                action for action in y_menu2.actions()
+                if action.text() == "All")
+            all_action.trigger()
+            APP.processEvents()
+            self.assertEqual(plot1.channel_indices(), [0, 1, 2, 3])
+            normalized = normalize_waveform_config(page.config())
+            self.assertEqual(
+                normalized["plots"][1]["channels"], [0, 1, 2, 3])
+
+            page.set_plot_layout("single")
+            APP.processEvents()
+            self.assertIsNone(page._plots[0].channel_indices())
+        finally:
             self._dispose(page)
 
     def test_toolbar_scrolls_horizontally_when_narrow(self):

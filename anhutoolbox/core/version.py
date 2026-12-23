@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """应用版本与更新源。"""
 
-__version__ = "1.2.4"
+__version__ = "1.2.5"
 
 GITHUB_OWNER = "Jinchoo-Zhu"
 GITHUB_REPO = "AnhuToolbox"

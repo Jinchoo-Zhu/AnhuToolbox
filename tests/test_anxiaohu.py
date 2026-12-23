@@ -6,6 +6,7 @@ import os
 import shutil
 import socket
 import sqlite3
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -51,6 +52,7 @@ from anhutoolbox.anxiaohu.agent_runtime import (
     search_workspace,
 )
 from anhutoolbox.anxiaohu.sandbox_runtime import _environment_block
+import anhutoolbox.anxiaohu.sandbox_runtime as sandbox_runtime_module
 from anhutoolbox.anxiaohu.browser_policy import (
     BrowserPolicyError, normalize_agent_url, normalize_element_ref,
     normalize_fill_text,
@@ -1284,6 +1286,56 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertNotIn("GITHUB_TOKEN", environment)
         self.assertNotIn("OPENAI_API_KEY", environment)
         self.assertNotIn("must-not-leak", environment)
+
+    def test_sandbox_workspace_drive_mapping_retries_and_unmaps(self):
+        calls = []
+
+        def fake_run(arguments, **_kwargs):
+            calls.append(list(arguments))
+            return mock.Mock(
+                returncode=1 if len(calls) == 1 else 0,
+                stderr=b"drive busy",
+            )
+
+        with mock.patch.object(
+                sandbox_runtime_module,
+                "_subst_executable",
+                return_value="subst.exe"), \
+                mock.patch.object(
+                    sandbox_runtime_module.subprocess,
+                    "run",
+                    side_effect=fake_run), \
+                mock.patch.object(Path, "exists", return_value=False):
+            letter = sandbox_runtime_module._map_workspace_drive(
+                r"C:\work", {"Y"})
+            self.assertEqual(letter, "X")
+            self.assertEqual(calls[0][1:], ["Z:", r"C:\work"])
+            self.assertEqual(calls[1][1:], ["X:", r"C:\work"])
+            sandbox_runtime_module._unmap_workspace_drive("X:")
+            self.assertEqual(calls[-1][1:], ["X:", "/D"])
+
+    def test_sandbox_drive_lifecycle_tracks_active_letters(self):
+        sandbox = object.__new__(
+            sandbox_runtime_module.AppContainerSandbox)
+        sandbox._drive_lock = threading.Lock()
+        sandbox._mapped_drives = set()
+        with mock.patch.object(
+                sandbox_runtime_module,
+                "_map_workspace_drive",
+                return_value="Y") as map_drive, \
+                mock.patch.object(
+                    sandbox_runtime_module,
+                    "_unmap_workspace_drive") as unmap_drive:
+            letter, path = sandbox.acquire_workspace_drive(
+                r"C:\work")
+            self.assertEqual((letter, path), ("Y", "Y:\\"))
+            map_drive.assert_called_once()
+            self.assertIn("Y", sandbox._mapped_drives)
+            sandbox.release_workspace_drive("Y")
+            self.assertNotIn("Y", sandbox._mapped_drives)
+            unmap_drive.assert_called_once_with("Y")
+            sandbox.release_workspace_drive("Y")
+            unmap_drive.assert_called_once_with("Y")
 
     def test_stop_session_processes_releases_sandbox_once(self):
         class FakeSandbox:
@@ -3706,6 +3758,183 @@ class AIChatWorkerTests(unittest.TestCase):
             ):
                 raise httpx.ReadError("connection dropped")
         self.assertEqual(client.calls, 1)
+
+    @staticmethod
+    def _sse_text(text):
+        return "data: " + json.dumps({
+            "choices": [{"delta": {"content": text}}],
+        }, ensure_ascii=False)
+
+    def _make_stream_worker(self, responses, tools=None):
+        responses = list(responses)
+
+        class _FakeResponse:
+            def __init__(self, lines):
+                self.status_code = 200
+                self.headers = {"content-type": "text/event-stream"}
+                self.reason_phrase = "OK"
+                self._lines = list(lines)
+
+            def iter_lines(self):
+                for line in self._lines:
+                    if isinstance(line, BaseException):
+                        raise line
+                    yield line
+
+            def read(self):
+                return b""
+
+        class _StreamContext:
+            def __init__(self, response):
+                self._response = response
+
+            def __enter__(self):
+                return self._response
+
+            def __exit__(self, *_args):
+                return False
+
+        class _FakeClient:
+            def __init__(self):
+                self.calls = 0
+                self.payloads = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def close(self):
+                pass
+
+            def stream(self, *_args, **kwargs):
+                self.calls += 1
+                self.payloads.append(kwargs.get("json"))
+                if not responses:
+                    raise AssertionError("unexpected extra request")
+                return _StreamContext(_FakeResponse(responses.pop(0)))
+
+        client = _FakeClient()
+        worker = AIChatWorker(
+            AIChatConfig(
+                provider="custom",
+                base_url="http://127.0.0.1:1/v1",
+                api_key="test-key",
+                model="demo",
+            ),
+            [{"role": "user", "content": "请回复"}],
+            tools=tools,
+        )
+        self.addCleanup(worker.deleteLater)
+        return worker, client
+
+    def test_mid_stream_transport_error_retries_without_duplicate_text(self):
+        worker, client = self._make_stream_worker([
+            [
+                self._sse_text("前半段"),
+                httpx.ReadError(
+                    "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF"),
+            ],
+            [self._sse_text("完整回复"), "data: [DONE]"],
+        ])
+        chunks = QSignalSpy(worker.chunk)
+        restarted = QSignalSpy(worker.restarted)
+        completed = QSignalSpy(worker.completed)
+        failed = QSignalSpy(worker.failed)
+        with mock.patch(
+                "anhutoolbox.anxiaohu.client.httpx.Client",
+                return_value=client), mock.patch(
+                "anhutoolbox.anxiaohu.client._RETRY_DELAYS", (0.0, 0.0)):
+            worker.start()
+            self.assertTrue(self._wait_for_worker(worker))
+        self.assertEqual(failed.count(), 0)
+        self.assertEqual(completed.count(), 1)
+        self.assertEqual(completed.at(0)[0], "完整回复")
+        self.assertEqual(restarted.count(), 1)
+        self.assertEqual(restarted.at(0)[0], "")
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(client.payloads[0], client.payloads[1])
+        self.assertEqual(chunks.count(), 2)
+
+    def test_mid_stream_error_before_output_retries_and_exhausts(self):
+        worker, client = self._make_stream_worker([
+            [httpx.RemoteProtocolError("EOF before output")],
+            [self._sse_text("恢复成功"), "data: [DONE]"],
+        ])
+        restarted = QSignalSpy(worker.restarted)
+        completed = QSignalSpy(worker.completed)
+        failed = QSignalSpy(worker.failed)
+        with mock.patch(
+                "anhutoolbox.anxiaohu.client.httpx.Client",
+                return_value=client), mock.patch(
+                "anhutoolbox.anxiaohu.client._RETRY_DELAYS", (0.0, 0.0)):
+            worker.start()
+            self.assertTrue(self._wait_for_worker(worker))
+        self.assertEqual(failed.count(), 0)
+        self.assertEqual(completed.at(0)[0], "恢复成功")
+        self.assertEqual(restarted.count(), 0)
+        self.assertEqual(client.calls, 2)
+
+        exhausted, exhausted_client = self._make_stream_worker([
+            [ssl.SSLError("EOF")],
+            [httpx.ReadError("still broken")],
+            [httpx.RemoteProtocolError("still broken")],
+        ])
+        failed = QSignalSpy(exhausted.failed)
+        completed = QSignalSpy(exhausted.completed)
+        with mock.patch(
+                "anhutoolbox.anxiaohu.client.httpx.Client",
+                return_value=exhausted_client), mock.patch(
+                "anhutoolbox.anxiaohu.client._RETRY_DELAYS", (0.0, 0.0)):
+            exhausted.start()
+            self.assertTrue(self._wait_for_worker(exhausted))
+        self.assertEqual(completed.count(), 0)
+        self.assertEqual(failed.count(), 1)
+        self.assertEqual(exhausted_client.calls, 3)
+
+    def test_mid_stream_failure_discards_partial_tool_call_delta(self):
+        partial_tool = "data: " + json.dumps({
+            "choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "workspace_read",
+                    "arguments": '{"path":"a',
+                },
+            }]}}],
+        }, ensure_ascii=False)
+        complete_tool = "data: " + json.dumps({
+            "choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "workspace_read",
+                    "arguments": '{"path":"a.txt"}',
+                },
+            }]}}],
+        }, ensure_ascii=False)
+        worker, client = self._make_stream_worker([
+            [partial_tool, httpx.ReadError("EOF mid tool call")],
+            [complete_tool, "data: [DONE]"],
+        ])
+        tool_calls = QSignalSpy(worker.tool_calls)
+        completed = QSignalSpy(worker.completed)
+        failed = QSignalSpy(worker.failed)
+        with mock.patch(
+                "anhutoolbox.anxiaohu.client.httpx.Client",
+                return_value=client), mock.patch(
+                "anhutoolbox.anxiaohu.client._RETRY_DELAYS", (0.0, 0.0)):
+            worker.start()
+            self.assertTrue(self._wait_for_worker(worker))
+        self.assertEqual(failed.count(), 0)
+        self.assertEqual(completed.count(), 1)
+        self.assertEqual(tool_calls.count(), 1)
+        call = tool_calls.at(0)[0][0]
+        self.assertEqual(call["name"], "workspace_read")
+        self.assertEqual(call["arguments"], '{"path":"a.txt"}')
 
     def test_model_list_worker_fetches_openai_compatible_models(self):
         server = ThreadingHTTPServer(

@@ -7,11 +7,12 @@ from pathlib import Path
 import tempfile
 import time
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QFontMetricsF, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton,
-    QVBoxLayout,
+    QStyledItemDelegate, QVBoxLayout,
 )
 
 from ..ui.dialogs import ask_yes_no
@@ -275,6 +276,53 @@ class MemoryEditDialog(QDialog):
         return dict(self._values)
 
 
+def _wrapped_text_height(text, font, width):
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    line_width = max(1.0, float(width))
+    total = 0.0
+    for paragraph in str(text or "").split("\n"):
+        layout = QTextLayout(paragraph, font)
+        layout.setTextOption(option)
+        layout.beginLayout()
+        created = False
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            created = True
+            line.setLineWidth(line_width)
+            total += line.height()
+        layout.endLayout()
+        if not created:
+            total += QFontMetricsF(font).lineSpacing()
+    return int(round(total))
+
+
+class _WrappedListDelegate(QStyledItemDelegate):
+    """让列表项按换行后的实际文字高度撑开，避免长记忆只显示几行。"""
+
+    _HORIZONTAL_PADDING = 34
+    _VERTICAL_PADDING = 22
+
+    def sizeHint(self, option, index):
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        width = 0
+        widget = option.widget
+        if widget is not None and hasattr(widget, "viewport"):
+            width = int(widget.viewport().width())
+        if width <= 0:
+            width = int(option.rect.width())
+        if width <= 0:
+            width = 600
+        content_width = max(80, width - self._HORIZONTAL_PADDING)
+        height = _wrapped_text_height(text, option.font, content_width)
+        return QSize(
+            width,
+            max(48, height + self._VERTICAL_PADDING),
+        )
+
+
 class MemoryDialog(QDialog):
     """查看、编辑、删除和导出安小护长期记忆。"""
 
@@ -284,7 +332,7 @@ class MemoryDialog(QDialog):
         self._project_name = str(project_name or "").strip()
         self.setObjectName("aiMemoryDialog")
         self.setWindowTitle("安小护长期记忆")
-        self.resize(780, 560)
+        self.resize(820, 700)
         self.setStyleSheet(_DIALOG_STYLE)
 
         root = QVBoxLayout(self)
@@ -327,6 +375,15 @@ class MemoryDialog(QDialog):
         self.list_widget = QListWidget()
         self.list_widget.setObjectName("aiMemoryList")
         self.list_widget.setWordWrap(True)
+        self.list_widget.setItemDelegate(
+            _WrappedListDelegate(self.list_widget))
+        self.list_widget.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.setVerticalScrollMode(
+            QListWidget.ScrollMode.ScrollPerPixel)
+        self.list_widget.setResizeMode(
+            QListWidget.ResizeMode.Adjust)
+        self.list_widget.setMinimumHeight(180)
         self.list_widget.setSelectionMode(
             QListWidget.SelectionMode.SingleSelection)
         self.list_widget.currentRowChanged.connect(
@@ -340,6 +397,14 @@ class MemoryDialog(QDialog):
         self.suggestion_list = QListWidget()
         self.suggestion_list.setObjectName("aiMemoryList")
         self.suggestion_list.setWordWrap(True)
+        self.suggestion_list.setItemDelegate(
+            _WrappedListDelegate(self.suggestion_list))
+        self.suggestion_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.suggestion_list.setVerticalScrollMode(
+            QListWidget.ScrollMode.ScrollPerPixel)
+        self.suggestion_list.setResizeMode(
+            QListWidget.ResizeMode.Adjust)
         self.suggestion_list.setFixedHeight(108)
         self.suggestion_list.setSelectionMode(
             QListWidget.SelectionMode.SingleSelection)
@@ -398,6 +463,12 @@ class MemoryDialog(QDialog):
         root.addLayout(button_row)
 
         self.refresh()
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        for view in (self.list_widget, self.suggestion_list):
+            view.scheduleDelayedItemsLayout()
+            view.viewport().update()
 
     def visible_memories(self):
         scope_filter = str(self.filter_combo.currentData() or "all")

@@ -71,6 +71,7 @@ class AgentApprovalStatus(str, Enum):
     APPROVED = "approved"
     DENIED = "denied"
     CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
 
 
 class AgentPlanItemStatus(str, Enum):

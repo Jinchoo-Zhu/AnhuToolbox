@@ -11,6 +11,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QObject, Signal
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from anhutoolbox.anxiaohu.actions import ProposedAction
@@ -32,7 +33,7 @@ from anhutoolbox.anxiaohu.agent_planning import (
 from anhutoolbox.anxiaohu.agent_policy import (
     INTERACTION_MODE_AGENT, INTERACTION_MODE_PLAN,
 )
-from anhutoolbox.anxiaohu.page import AIChatPage
+from anhutoolbox.anxiaohu.page import AIChatPage, AIChatSettingsDialog
 from anhutoolbox.anxiaohu.store import AIChatStore
 
 
@@ -2016,6 +2017,276 @@ class AgentPageRunTests(unittest.TestCase):
                 self.assertEqual(
                     snapshots[0]["active_run_id"],
                     background_run.id)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_stream_restart_replaces_partial_bubble_and_clears_pending_chunks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = AIChatPage(temp)
+            try:
+                session = page._store.create_session(
+                    "流式重试", project_name=page._project_name)
+                page._current_session_id = session.id
+                page._load_current_session()
+                bubble = page._append_bubble("assistant", "部分输出")
+                bubble.set_streaming(True)
+                page._assistant_bubble = bubble
+                page._stream_text = "部分输出"
+                page._pending_chunks = "未刷新输出"
+                page._on_stream_restarted("保留前缀")
+                self.assertEqual(bubble.content, "保留前缀")
+                self.assertEqual(page._stream_text, "保留前缀")
+                self.assertEqual(page._pending_chunks, "")
+                self.assertTrue(bubble._streaming)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_approval_timeout_setting_roundtrips_in_settings_dialog(self):
+        dialog = AIChatSettingsDialog({
+            "ai_approval_timeout_seconds": 90,
+        })
+        try:
+            self.assertEqual(dialog.approval_timeout.value(), 90)
+            self.assertEqual(
+                dialog.values()["ai_approval_timeout_seconds"], 90)
+            dialog.approval_timeout.setValue(300)
+            values = dialog.values()
+            self.assertEqual(values["ai_approval_timeout_seconds"], 300)
+            self.assertIn("approvalTimeoutHint",
+                          dialog.approval_timeout_hint.objectName())
+        finally:
+            dialog.deleteLater()
+            APP.processEvents()
+
+    def test_approval_timeout_pauses_run_and_resume_marks_action_interrupted(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = self._make_page(temp)
+            try:
+                session_id = page._current_session_id
+                page._settings["ai_approval_timeout_seconds"] = 30
+                message = page._store.add_message(
+                    session_id, "user", "运行项目测试")
+                run = page._store.create_agent_run(
+                    session_id, message.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session_id
+                page._agent.start_model_turn(
+                    session_id,
+                    [{"role": "user", "content": "运行项目测试"}],
+                )
+                page._set_busy(True)
+                emitted = []
+                page.action_requested.connect(
+                    lambda name, args: emitted.append(name))
+                page._handle_tool_calls([{
+                    "id": "call-check",
+                    "name": "workspace_check",
+                    "arguments": json.dumps({"kind": "tests"}),
+                }])
+                APP.processEvents()
+                self.assertEqual(emitted, [])
+                self.assertIsNotNone(page._approval_card)
+                entry = page._approval_entry
+                self.assertEqual(entry["approval_timeout_seconds"], 30)
+                runtime = page._session_runtimes[session_id]
+                self.assertTrue(runtime.approval_timer.isActive())
+                self.assertIs(runtime.approval_timeout_entry, entry)
+
+                runtime.approval_timer.start(1)
+                QTest.qWait(30)
+                APP.processEvents()
+
+                self.assertFalse(runtime.approval_timer.isActive())
+                self.assertIsNone(runtime.approval_timeout_entry)
+                self.assertIsNone(page._approval_card)
+                self.assertEqual(emitted, [])
+                self.assertEqual(page._host_action_queue, [])
+                self.assertFalse(page._host_action_session_id)
+                self.assertIsNone(page._active_agent_run_id)
+                self.assertFalse(runtime.busy)
+                self.assertEqual(runtime.paused_run_id, run.id)
+                self.assertIsNotNone(runtime.agent.current_action)
+                stored = page._store.agent_run(run.id)
+                self.assertEqual(
+                    stored.status, AgentRunStatus.PAUSED.value)
+                self.assertIsNotNone(stored.checkpoint)
+                self.assertIn("等待确认超时", stored.error)
+                approvals = page._store.agent_approvals(run.id)
+                self.assertEqual(len(approvals), 1)
+                self.assertEqual(
+                    approvals[0].status,
+                    AgentApprovalStatus.TIMED_OUT.value,
+                )
+                self.assertEqual(
+                    approvals[0].details["reason"],
+                    "approval_timeout",
+                )
+                event_kinds = [
+                    event.kind
+                    for event in page._store.agent_events(run.id)
+                ]
+                self.assertIn(
+                    "host_action_approval_timed_out", event_kinds)
+                self.assertIn("approval_timeout_paused", event_kinds)
+                messages = page._store.messages(session_id, limit=20)
+                self.assertIn("等待确认超时", messages[-1].content)
+
+                other = page._store.create_session(
+                    "切换后的会话", project_name=page._project_name)
+                page.select_session(other.id)
+                page.select_session(session_id)
+                APP.processEvents()
+                self.assertFalse(runtime.busy)
+                self.assertIsNone(page._pending_action_trace)
+                self.assertIsNone(page._approval_card)
+
+                with mock.patch.object(
+                        page, "_continue_agent_browser") as continue_model:
+                    self.assertTrue(page.resume_agent_run(run.id))
+                    APP.processEvents()
+                    continue_model.assert_called_once_with()
+                self.assertEqual(emitted, [])
+                steps = page._store.agent_steps(run.id)
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(
+                    steps[0].status,
+                    AgentStepStatus.INTERRUPTED.value,
+                )
+                self.assertTrue(steps[0].observation["interrupted"])
+                self.assertEqual(
+                    page._store.agent_run(run.id).status,
+                    AgentRunStatus.RUNNING.value,
+                )
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_question_timeout_pauses_run_without_switching(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = self._make_page(temp)
+            try:
+                session_id = page._current_session_id
+                page._settings["ai_approval_timeout_seconds"] = 30
+                message = page._store.add_message(
+                    session_id, "user", "请询问我选择哪个方案")
+                run = page._store.create_agent_run(
+                    session_id, message.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = session_id
+                page._agent.start_model_turn(
+                    session_id,
+                    [{"role": "user", "content": "请询问我选择哪个方案"}],
+                )
+                action = make_action(
+                    "call-question",
+                    "ask_user_question",
+                    {
+                        "question": "选择方案 A 还是方案 B？",
+                        "options": [
+                            {"label": "方案 A"},
+                            {"label": "方案 B"},
+                        ],
+                    },
+                )
+                page._agent.queue_actions([action])
+                page._set_busy(True)
+                page._run_next_tool_action()
+                APP.processEvents()
+                self.assertIsNotNone(page._plan_question_card)
+                runtime = page._session_runtimes[session_id]
+                self.assertTrue(runtime.question_timer.isActive())
+                self.assertIs(runtime.question_timeout_action, action)
+                self.assertEqual(runtime.question_timeout_seconds, 30)
+
+                runtime.question_timer.start(1)
+                QTest.qWait(30)
+                APP.processEvents()
+
+                self.assertFalse(runtime.question_timer.isActive())
+                self.assertIsNone(runtime.question_timeout_action)
+                self.assertIsNone(page._plan_question_card)
+                self.assertIsNone(page._plan_question_action)
+                self.assertIsNone(page._active_agent_run_id)
+                self.assertFalse(runtime.busy)
+                self.assertEqual(runtime.paused_run_id, run.id)
+                self.assertIs(runtime.agent.current_action, action)
+                stored = page._store.agent_run(run.id)
+                self.assertEqual(
+                    stored.status, AgentRunStatus.PAUSED.value)
+                self.assertIsNotNone(stored.checkpoint)
+                self.assertIn("等待回答超时", stored.error)
+                event_kinds = [
+                    event.kind
+                    for event in page._store.agent_events(run.id)
+                ]
+                self.assertIn("question_timed_out", event_kinds)
+                self.assertIn("question_timeout_paused", event_kinds)
+                messages = page._store.messages(session_id, limit=20)
+                self.assertIn("等待回答超时", messages[-1].content)
+
+                other = page._store.create_session(
+                    "切换后的会话", project_name=page._project_name)
+                page.select_session(other.id)
+                page.select_session(session_id)
+                APP.processEvents()
+                self.assertFalse(runtime.busy)
+                self.assertIsNone(page._plan_question_card)
+            finally:
+                page.cleanup()
+                page.deleteLater()
+                APP.processEvents()
+
+    def test_background_approval_timeout_pauses_origin_without_switching(self):
+        with tempfile.TemporaryDirectory() as temp:
+            page = self._make_page(temp)
+            try:
+                origin_id = page._current_session_id
+                other = page._store.create_session(
+                    "前台会话", project_name=page._project_name)
+                page._settings["ai_approval_timeout_seconds"] = 30
+                message = page._store.add_message(
+                    origin_id, "user", "运行项目测试")
+                run = page._store.create_agent_run(
+                    origin_id, message.id)
+                page._active_agent_run_id = run.id
+                page._active_agent_run_session_id = origin_id
+                page._agent.start_model_turn(
+                    origin_id,
+                    [{"role": "user", "content": "运行项目测试"}],
+                )
+                page._set_busy(True)
+                page.select_session(other.id)
+                page._run_in_session_runtime(
+                    origin_id,
+                    page._handle_tool_calls,
+                    [{
+                        "id": "call-check",
+                        "name": "workspace_check",
+                        "arguments": json.dumps({"kind": "tests"}),
+                    }],
+                )
+                APP.processEvents()
+                runtime = page._session_runtimes[origin_id]
+                self.assertTrue(runtime.approval_timer.isActive())
+                self.assertEqual(
+                    len(page._host_action_queue), 1)
+                page._on_session_approval_timeout(origin_id)
+                APP.processEvents()
+                self.assertFalse(runtime.approval_timer.isActive())
+                self.assertEqual(page._host_action_queue, [])
+                self.assertEqual(
+                    page._current_session_id, other.id)
+                stored = page._store.agent_run(run.id)
+                self.assertEqual(
+                    stored.status, AgentRunStatus.PAUSED.value)
+                self.assertIsNotNone(stored.checkpoint)
+                messages = page._store.messages(origin_id, limit=20)
+                self.assertIn("等待确认超时", messages[-1].content)
             finally:
                 page.cleanup()
                 page.deleteLater()
